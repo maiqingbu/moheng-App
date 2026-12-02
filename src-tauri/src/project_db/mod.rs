@@ -1067,6 +1067,107 @@ impl ProjectManager {
         result
     }
 
+    /// Recover only registered restore operations before the desktop serves reads.
+    pub fn recover_interrupted_restores(&self) -> Result<Vec<String>, ManagerError> {
+        if !self.paths.catalog_db().is_file() {
+            return Ok(Vec::new());
+        }
+        let catalog = CatalogRepository::open(&self.paths, DEFAULT_NOW)?;
+        let now = crate::repositories::support::backend_utc_now(&catalog)
+            .map_err(|error| ManagerError::ProjectCommand(error.to_string()))?;
+        let mut recovered = Vec::new();
+        for row in CatalogRepository::list_projects(&catalog)? {
+            let directory = Path::new(&row.project_path);
+            if !matches!(row.lifecycle.as_str(), "ACTIVE" | "ARCHIVED")
+                || !directory.starts_with(self.paths.projects_dir())
+                || !(directory.join("project.db.restore-in-progress").is_file()
+                    || directory.join("project.db.pre-restore").is_file()
+                    || directory.join("project.db.restore.tmp").is_file())
+            {
+                continue;
+            }
+            if self.writers.acquire(&row.project_id, false).is_err() {
+                continue;
+            }
+            let result = (|| {
+                let _maintenance = self.begin_maintenance(&row.project_id)?;
+                {
+                    let mut pool = self
+                        .read_pool
+                        .lock()
+                        .map_err(|_| ManagerError::WriterLockPoisoned)?;
+                    if pool.checked_out_len(&row.project_id) != 0 {
+                        return Err(ManagerError::ProjectCommand("READ_POOL_BUSY".into()));
+                    }
+                    pool.invalidate_project(&row.project_id);
+                }
+                Self::recover_restore_files(directory, &row.project_id, &now)
+            })();
+            self.release_writer(&row.project_id);
+            match result {
+                Ok(()) => recovered.push(format!("{}:restore-recovered", row.project_id)),
+                Err(error) => eprintln!("PROJECT_RESTORE_RECOVERY:{}:{error}", row.project_id),
+            }
+        }
+        Ok(recovered)
+    }
+
+    fn restore_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        name.into()
+    }
+
+    fn recover_restore_files(
+        directory: &Path,
+        project_id: &str,
+        now: &str,
+    ) -> Result<(), ManagerError> {
+        let database = directory.join("project.db");
+        let previous = database.with_extension("db.pre-restore");
+        if !database.is_file() {
+            if !previous.is_file() {
+                return Err(ManagerError::ProjectNotFound);
+            }
+            // If the primary rename was interrupted, old sidecars may still
+            // have their original names. Move back only the ones already parked.
+            for suffix in ["-wal", "-shm"] {
+                let parked = Self::restore_sidecar(&previous, suffix);
+                let live = Self::restore_sidecar(&database, suffix);
+                if parked.exists() {
+                    if live.exists() {
+                        return Err(ManagerError::ProjectCommand(
+                            "RESTORE_SIDECAR_CONFLICT".into(),
+                        ));
+                    }
+                    std::fs::rename(parked, live)?;
+                }
+            }
+            std::fs::rename(&previous, &database)?;
+        }
+        let connection = open_connection(&database, false)?;
+        quick_check(&connection)?;
+        let changed = connection.execute(
+            "UPDATE project_meta SET maintenance_state='READY', updated_at=?1 WHERE project_id=?2 AND maintenance_state IN ('MAINTENANCE','READY')",
+            libsql_rusqlite::params![now, project_id],
+        )?;
+        if changed != 1 {
+            return Err(ManagerError::ProjectCommand(
+                "RESTORE_PROJECT_IDENTITY_INVALID".into(),
+            ));
+        }
+        drop(connection);
+        let staging = directory.join("project.db.restore.tmp");
+        for path in [staging, previous] {
+            let _ = std::fs::remove_file(&path);
+            for suffix in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(Self::restore_sidecar(&path, suffix));
+            }
+        }
+        let _ = std::fs::remove_file(directory.join("project.db.restore-in-progress"));
+        Ok(())
+    }
+
     /// Performs a formal, checksum-gated project restore. The project enters
     /// MAINTENANCE before the old writer is closed, the staged database must
     /// pass quick/FK/deep integrity plus identity checks, and only then is the
@@ -1084,16 +1185,23 @@ impl ProjectManager {
             let directory = self.resolve_registered_project_path(spec.project_id)?;
             let database = directory.join("project.db");
             let staging = directory.join("project.db.restore.tmp");
+            let marker = directory.join("project.db.restore-in-progress");
             let mark_ready = || -> Result<(), ManagerError> {
                 let connection = open_connection(&database, false)?;
                 connection.execute(
                     "UPDATE project_meta SET maintenance_state='READY', updated_at=?1 WHERE project_id=?2",
                     libsql_rusqlite::params![spec.now, spec.project_id],
                 )?;
+                std::fs::remove_file(&marker)?;
                 Ok(())
             };
             {
                 let connection = open_connection(&database, false)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&marker)?
+                    .sync_all()?;
                 connection.execute(
                     "UPDATE project_meta SET maintenance_state='MAINTENANCE', updated_at=?1 WHERE project_id=?2",
                     libsql_rusqlite::params![spec.now, spec.project_id],
@@ -1158,57 +1266,33 @@ impl ProjectManager {
                         |_| Ok(report.clone()),
                     )
                     .map_err(manager_error_from_commit)?;
-                let _ = connection
-                    .execute_batch("PRAGMA wal_checkpoint(FULL); PRAGMA journal_mode = DELETE;");
+                connection
+                    .execute_batch("PRAGMA wal_checkpoint(FULL); PRAGMA journal_mode = DELETE;")?;
                 drop(connection);
                 // FX-19: the replaced database's WAL/SHM must leave with it;
                 // left behind, SQLite replays them into the restored file.
-                let sidecar = |path: &Path, suffix: &str| {
-                    std::path::PathBuf::from(format!("{}{suffix}", path.display()))
-                };
                 let previous = database.with_extension("db.pre-restore");
-                if let Ok(live) = open_connection(&database, false) {
-                    let _ = live.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                }
-                std::fs::rename(&database, &previous)?;
-                for suffix in ["-wal", "-shm"] {
-                    let file = sidecar(&database, suffix);
-                    if file.exists() {
-                        std::fs::rename(&file, sidecar(&previous, suffix))?;
-                    }
-                }
-                if let Err(error) = std::fs::rename(&staging, &database) {
-                    let _ = std::fs::rename(&previous, &database);
-                    for suffix in ["-wal", "-shm"] {
-                        let _ =
-                            std::fs::rename(sidecar(&previous, suffix), sidecar(&database, suffix));
-                    }
-                    return Err(error.into());
-                }
-                let ready = open_connection(&database, false)?;
-                ready.execute(
-                    "UPDATE project_meta SET maintenance_state='READY', updated_at=?1 WHERE project_id=?2",
-                    libsql_rusqlite::params![spec.now, spec.project_id],
-                )?;
-                let state: String = ready.query_row(
-                    "SELECT maintenance_state FROM project_meta WHERE project_id=?1",
-                    [spec.project_id],
-                    |row| row.get(0),
-                )?;
-                if state != "READY" {
+                if previous.exists() {
                     return Err(ManagerError::ProjectCommand(
-                        "RESTORE_NOT_READY_AFTER_REPLACE".into(),
+                        "RESTORE_RECOVERY_REQUIRED".into(),
                     ));
                 }
-                let _ = std::fs::remove_file(&previous);
+                let live = open_connection(&database, false)?;
+                live.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+                drop(live);
+                std::fs::rename(&database, &previous)?;
                 for suffix in ["-wal", "-shm"] {
-                    let _ = std::fs::remove_file(sidecar(&previous, suffix));
+                    let file = Self::restore_sidecar(&database, suffix);
+                    if file.exists() {
+                        std::fs::rename(&file, Self::restore_sidecar(&previous, suffix))?;
+                    }
                 }
+                std::fs::rename(&staging, &database)?;
+                Self::recover_restore_files(&directory, spec.project_id, spec.now)?;
                 Ok(outcome)
             })();
             if outcome.is_err() {
-                let _ = std::fs::remove_file(&staging);
-                let _ = mark_ready();
+                let _ = Self::recover_restore_files(&directory, spec.project_id, spec.now);
             }
             outcome
         })();
@@ -1528,9 +1612,9 @@ impl ProjectManager {
     /// Reconciles the catalog against the on-disk project/trash directories after
     /// an interrupted duplicate/delete, restoring path consistency.
     pub fn reconcile(&self, now: &str) -> Result<Vec<String>, ManagerError> {
+        let mut repaired = self.recover_interrupted_restores()?;
         let catalog = CatalogRepository::open(&self.paths, now)?;
         let rows = CatalogRepository::list_projects(&catalog)?;
-        let mut repaired = Vec::new();
         for row in &rows {
             let canonical = self.paths.project_dir(&row.project_id)?;
             let trash = self.paths.trash_dir().join(&row.project_id);

@@ -1022,6 +1022,7 @@ export interface VolumeLifecycleProjection {
   route: PlanningRouteProjection
   latestClose: Record<string, unknown> | null
   latestHandoff: Record<string, unknown> | null
+  volumeDirectionRetryAvailable?: boolean
   routeReplans: Record<string, unknown>[]
   owner: string
 }
@@ -1152,6 +1153,7 @@ export type CommandType =
   | 'volume_close'
   | 'volume_replan_route'
   | 'volume_handoff'
+  | 'volume_retry_direction'
   | 'decision_submit'
   | 'thread_responsibility_adjust'
   | 'thread_withdraw_decide'

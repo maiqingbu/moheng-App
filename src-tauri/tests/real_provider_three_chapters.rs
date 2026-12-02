@@ -276,7 +276,14 @@ fn real_state() -> (AppPaths, KernelState) {
     );
     let secret_store =
         OsKeychainSecretStore::new("com.moheng.ai-novel-production", "provider-api-key");
-    let secret = secret_store.get("openai-compatible").unwrap();
+    let key = ai_novel_production_system_core::provider::ProviderConfig::credential_key(
+        settings["providerId"]
+            .as_str()
+            .expect("configured provider"),
+        EXPECTED_ENDPOINT,
+    )
+    .expect("configured endpoint");
+    let secret = secret_store.get(&key).expect("重新保存当前接口的访问密钥");
     assert!(!secret.trim().is_empty());
     drop(secret);
 
@@ -824,9 +831,10 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
         .unwrap();
     let completed_runs: i64 = connection
         .query_row(
-            // Chapter prose may use the configured writing model (renderModelId).
-            "SELECT COUNT(*) FROM model_runs WHERE project_id=?1 AND provider='openai-compatible' AND (model=?2 OR capability='RENDER_CHAPTER') AND capability IN ('PLAN_STRATEGY','RENDER_CHAPTER','AUDIT_EXTRACT') AND status='COMPLETED'",
-            libsql_rusqlite::params![project_id, EXPECTED_MODEL],
+            // Plan, render and audit may each use their own configured model
+            // (owner decisions 2026-10-17/18), so count by capability.
+            "SELECT COUNT(*) FROM model_runs WHERE project_id=?1 AND provider='openai-compatible' AND capability IN ('PLAN_STRATEGY','RENDER_CHAPTER','AUDIT_EXTRACT') AND status='COMPLETED'",
+            [&project_id],
             |row| row.get(0),
         )
         .unwrap();
@@ -849,9 +857,11 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
     assert!(receipts >= expected_chapters);
     assert!(completed_runs >= if expected_chapters == 4 { 13 } else { 9 });
     assert!(word_counts.len() >= expected_chapters as usize);
+    // The work targets 番茄: 1800-2200, with the FX-18 allowance of 10% past
+    // the maximum.
     assert!(word_counts
         .iter()
-        .all(|count| (2000..=3300).contains(count)));
+        .all(|count| (1800..=2420).contains(count)));
     println!(
         "REAL_THREE_CHAPTER_RESULT projectId={} finalChapters={} productionReceipts={} completedModelRuns={} wordCounts={:?} status=PASS",
         project_id, committed, receipts, completed_runs, word_counts
@@ -1228,7 +1238,10 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(word_counts.len(), 10, "{word_counts:?}");
+    assert!(
+        word_counts.iter().map(|(chapter, _)| *chapter).eq(1..=10),
+        "{word_counts:?}"
+    );
     // The work targets 番茄: 1800-2200, with the FX-18 allowance of 10% past
     // the maximum.
     assert!(
@@ -1237,12 +1250,61 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
             .all(|(_, count)| (1800..=2420).contains(count)),
         "{word_counts:?}"
     );
+    let verified_bindings: i64 = connection.query_row(
+        "SELECT COUNT(DISTINCT c.chapter_id)
+         FROM chapters c
+         JOIN artifact_payloads f ON f.artifact_id=c.final_artifact_id AND f.version=c.final_version
+         JOIN canonical_heads h ON h.project_id=c.project_id AND h.artifact_type='ProductionReceipt'
+         JOIN artifact_payloads r ON r.artifact_id=h.artifact_id AND r.version=h.version AND r.payload_hash=h.payload_hash
+         JOIN artifact_payloads a ON a.artifact_id=json_extract(r.payload_json,'$.auditRef.artifactId')
+             AND a.version=json_extract(r.payload_json,'$.auditRef.version')
+             AND a.payload_hash=json_extract(r.payload_json,'$.auditRef.payloadHash')
+         JOIN artifact_payloads p ON p.artifact_id=json_extract(r.payload_json,'$.chapterPlanRef.artifactId')
+             AND p.version=json_extract(r.payload_json,'$.chapterPlanRef.version')
+             AND p.payload_hash=json_extract(r.payload_json,'$.chapterPlanRef.payloadHash')
+         WHERE c.project_id=?1 AND c.status='COMMITTED' AND c.chapter_no BETWEEN 1 AND 10
+             AND json_extract(r.payload_json,'$.chapterId')=c.chapter_id
+             AND json_extract(r.payload_json,'$.finalChapterRef.artifactId')=f.artifact_id
+             AND json_extract(r.payload_json,'$.finalChapterRef.version')=f.version
+             AND json_extract(r.payload_json,'$.finalChapterRef.payloadHash')=f.payload_hash
+             AND json_extract(f.payload_json,'$.auditRef')=json_extract(r.payload_json,'$.auditRef')
+             AND json_extract(f.payload_json,'$.chapterPlanRef')=json_extract(r.payload_json,'$.chapterPlanRef')",
+        [&project_id], |row| row.get(0),
+    ).unwrap();
+    let acceptance = ten_chapter_acceptance(verified_bindings);
     if let Ok(out) = std::env::var("MOHENG_CRAFT_LAB_OUT") {
-        write_ten_chapter_evidence(&connection, &project_id, std::path::Path::new(&out));
+        let out = std::path::Path::new(&out);
+        write_ten_chapter_evidence(&connection, &project_id, out);
+        std::fs::write(
+            out.join("acceptance.json"),
+            serde_json::to_vec_pretty(&acceptance).unwrap(),
+        )
+        .unwrap();
     }
     println!(
-        "REAL_TEN_CHAPTER_RESULT projectId={project_id} wordCounts={word_counts:?} modelRuns={runs} status=PASS"
+        "REAL_TEN_CHAPTER_RESULT projectId={project_id} wordCounts={word_counts:?} modelRuns={runs} acceptance={acceptance}"
     );
+    assert_eq!(verified_bindings, 10, "{acceptance}");
+}
+
+fn ten_chapter_acceptance(verified_bindings: i64) -> serde_json::Value {
+    json!({
+        "flowStatus":"PASS",
+        "evidenceBindingStatus": if verified_bindings == 10 { "PASS" } else { "FAIL" },
+        "verifiedReceiptBindings":verified_bindings,
+        "evidenceStatus": if verified_bindings == 10 { "REVIEW_REQUIRED" } else { "FAIL" },
+        "proseQualityStatus":"REVIEW_REQUIRED",
+        "overallStatus": if verified_bindings == 10 { "REVIEW_REQUIRED" } else { "FAIL" },
+    })
+}
+
+#[test]
+fn ten_committed_chapters_do_not_certify_story_evidence_or_prose_quality() {
+    assert_eq!(
+        ten_chapter_acceptance(10)["overallStatus"],
+        "REVIEW_REQUIRED"
+    );
+    assert_eq!(ten_chapter_acceptance(9)["evidenceStatus"], "FAIL");
 }
 
 /// For evaluation: each chapter's prose, and per chapter the plan revision,

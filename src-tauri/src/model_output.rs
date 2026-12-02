@@ -134,7 +134,7 @@ pub fn prompt_section(capability: &str) -> Option<String> {
 mod tests {
     /// Model steps without an output spec, and why their replies cannot
     /// fail a run unnoticed.
-    const UNSPECIFIED_STEPS: [(&str, &str); 13] = [
+    const UNSPECIFIED_STEPS: [(&str, &str); 14] = [
         (
             "PLAN_STRATEGY",
             "r1 plans: the plan contract sends a reply back to the planner",
@@ -166,6 +166,10 @@ mod tests {
         (
             "COMPOSE_ASSISTANT_ANSWER",
             "every sentence must cite a returned record; a failed reply keeps the diagnostic finding",
+        ),
+        (
+            "CHECK_ASSISTANT_ANSWER",
+            "only positively reviewed sentences with returned records can be displayed",
         ),
         (
             "DRAFT_SETUP_CHANGE",

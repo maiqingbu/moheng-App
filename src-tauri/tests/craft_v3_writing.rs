@@ -35,6 +35,8 @@ struct CraftGateway {
     continuity_outcome_unknown: bool,
     /// Every passage rewrite call fails.
     rewrite_fails: bool,
+    /// The first rewrite (not the continuity repair) fails.
+    fail_initial_rewrite: bool,
     /// Every chapter has `COUGH_LINE`, and its first rewrite adds a simile.
     cough_line: bool,
     cough_rewrites: AtomicUsize,
@@ -312,6 +314,11 @@ impl ProductionModelGateway for CraftGateway {
                 if self.replay_in_polish && self.chapters_written.load(Ordering::SeqCst) == 2 =>
             {
                 json!({"edits":[{"quote":TROPE_SENTENCE,"replacement":REPEATED_EVENT}]})
+            }
+            "REWRITE_PASSAGES"
+                if self.fail_initial_rewrite && input["continuityRepair"] != true =>
+            {
+                return Err("P01_PROVIDER_HTTP_STATUS:503".into());
             }
             "REWRITE_PASSAGES" if self.rewrite_fails => {
                 return Err("P01_PROVIDER_HTTP_STATUS:503".into());
@@ -1224,6 +1231,43 @@ fn a_replayed_event_is_repaired_against_the_committed_previous_chapter() {
     assert!(body.contains(CONTINUED_EVENT), "{review}");
     assert!(!body.contains(REPEATED_EVENT));
     assert_eq!(checks.len(), 3);
+}
+
+#[test]
+fn round13_a_failed_first_rewrite_still_gets_the_continuity_repair() {
+    // Round 13 remaining defect: when the first rewrite applied no edit, the
+    // continuity-only pass was skipped and the replay went straight to
+    // confirmation.
+    let (_temp, state, gateway, project_id) = project_ready_to_write_with(
+        "retry-replay",
+        CraftGateway {
+            repeated_event: true,
+            fail_initial_rewrite: true,
+            ..CraftGateway::default()
+        },
+    );
+    write_next_chapter(&state, &project_id, "retry-replay:production:1");
+    write_next_chapter(&state, &project_id, "retry-replay:production:2");
+    let calls = gateway.calls.lock().unwrap();
+    assert!(
+        inputs(&calls, "REWRITE_PASSAGES")
+            .iter()
+            .any(|input| input["continuityRepair"] == true
+                && input["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| finding["code"] == "repeated_event")),
+        "the continuity repair must run even when the first rewrite applied nothing"
+    );
+    drop(calls);
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    let body: String = connection.query_row(
+        "SELECT json_extract(p.payload_json,'$.body') FROM chapters c JOIN artifact_payloads p ON p.artifact_id=c.final_artifact_id AND p.version=c.final_version WHERE c.project_id=?1 AND c.chapter_no=2 AND c.status='COMMITTED'",
+        [&project_id], |row| row.get(0),
+    ).unwrap();
+    assert!(body.contains(CONTINUED_EVENT), "{body}");
+    assert!(!body.contains(REPEATED_EVENT));
 }
 
 #[test]

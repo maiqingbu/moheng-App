@@ -77,7 +77,7 @@ watch(() => route.fullPath, () => {
       </nav>
 
       <main ref="workspaceEl" class="prototype-workspace"><WriteLockBanner :locked="inWorkspace && store.writeLocked" /><div v-if="inWorkspace && store.loadError" class="prototype-panel"><strong>暂时无法读取作品</strong><p>{{ productErrorMessage(store.loadError, '请返回作品库后重试。') }}</p><button class="prototype-btn" type="button" @click="store.refresh">重试</button></div><LoadingBlock v-else-if="inWorkspace && store.loading && !store.overview" class="prototype-panel" caption="正在读取作品记录…" /><template v-else><nav v-if="currentTabs.length > 1" class="area-tabs" aria-label="本区页面"><RouterLink v-for="tab in currentTabs" :key="tab.name" :to="`/projects/${id}${tab.path}`" class="area-tab" :class="{ active: tabActive(tab) }" :aria-current="tabActive(tab) ? 'page' : undefined">{{ tab.label }}<span v-if="tab.name === 'decisions' && pendingDecisions" class="area-tab-count">{{ pendingDecisions }}</span></RouterLink></nav><slot /></template></main>
-      <ProjectAssistantDock v-if="inWorkspace" :collapsed="assistantCollapsed" @toggle="assistantCollapsed = !assistantCollapsed" />
+      <ProjectAssistantDock v-if="inWorkspace" :key="route.params.id as string" :collapsed="assistantCollapsed" @toggle="assistantCollapsed = !assistantCollapsed" />
     </div>
   </div>
 </template>

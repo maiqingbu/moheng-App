@@ -1267,6 +1267,53 @@ fn b11_assistant_repair_plan_uses_h03_authorization_and_postverify() {
 }
 
 #[test]
+fn p5_rebuild_fts_repair_is_planned_authorized_and_verified() {
+    let state = state();
+    let project_id = create_idea_fixture(&state, "cmd:p5:repair-fts");
+    let plan = query_assistant_repair_plan_impl(
+        &state,
+        json!({"projectId":project_id,"scope":"assistant","question":"重建全文索引","requestedAt":NOW}),
+    )
+    .unwrap();
+    assert_eq!(plan["action"], "EXECUTABLE");
+    assert_eq!(plan["proposedOperations"][0]["operation"], "rebuild_fts");
+    assert_eq!(plan["targetAuthorityOwner"], "B04::FTSMaintenanceOwner");
+    assert_eq!(
+        plan["expectedPostconditions"][0]["kind"],
+        "projection_current"
+    );
+
+    let revision = query_project_overview_impl(&state, json!({"projectId":project_id})).unwrap()
+        ["project"]["revision"]
+        .as_i64()
+        .unwrap();
+    let plan_receipt = execute_command_impl(&state, json!({
+        "type":"repair_plan_create","commandId":"cmd:p5:fts-plan","idempotencyKey":"cmd:p5:fts-plan:key",
+        "projectId":project_id,"expectedRevision":revision,"requestedAt":NOW,
+        "payload":{"findingRefs":plan["findingRefs"],"requestedOperationKinds":["rebuild_fts"]}
+    })).unwrap();
+    assert_eq!(plan_receipt["finalStatus"], "committed");
+    let generated_plan = &plan_receipt["result"]["repairPlan"];
+    assert_eq!(generated_plan["operationDigest"], plan["operationDigest"]);
+    let authorization_id = format!(
+        "assistant-authorization:{}",
+        generated_plan["repairPlanId"].as_str().unwrap()
+    );
+    execute_command_impl(&state, json!({
+        "type":"repair_authorize","commandId":"cmd:p5:fts-auth","idempotencyKey":"cmd:p5:fts-auth:key",
+        "projectId":project_id,"expectedRevision":revision,"requestedAt":NOW,
+        "payload":{"repairPlanId":generated_plan["repairPlanId"],"operationDigest":generated_plan["operationDigest"]}
+    })).unwrap();
+    let executed = execute_command_impl(&state, json!({
+        "type":"repair_execute","commandId":"cmd:p5:fts-execute","idempotencyKey":"cmd:p5:fts-execute:key",
+        "projectId":project_id,"expectedRevision":revision,"requestedAt":NOW,
+        "payload":{"repairPlanId":generated_plan["repairPlanId"],"authorizationId":authorization_id}
+    })).unwrap();
+    assert_eq!(executed["finalStatus"], "committed");
+    assert_eq!(executed["receipt"]["status"], "REPAIR_VERIFIED");
+}
+
+#[test]
 fn b11_regeneration_creates_a_new_candidate_generation_and_merge_requires_explicit_selection() {
     let state = state();
     let project_id = create_idea_fixture(&state, "cmd:b11:regenerate");

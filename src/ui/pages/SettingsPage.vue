@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watchEffect } from 'vue'
+import { computed, onMounted, reactive, ref, watch, watchEffect } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import CommandFeedback from '../components/CommandFeedback.vue'
@@ -30,6 +30,13 @@ const modelsMessage=ref('')
 const presetId=ref('custom')
 const preset=computed(()=>PROVIDER_PRESETS.find(item=>item.id===presetId.value) ?? CUSTOM_PRESET)
 const modelOptions=computed(()=>modelChoices(preset.value,models.value))
+let modelsRequest=0
+watch(() => form.endpoint, () => {
+  apiKey.value=''
+  models.value=[]
+  modelsMessage.value=''
+  modelsRequest++
+}, { flush:'sync' })
 function choosePreset(event:Event){
   presetId.value=(event.target as HTMLSelectElement).value
   models.value=[]
@@ -39,8 +46,10 @@ function choosePreset(event:Event){
   void loadModels()
 }
 async function loadModels(){
+  const request=++modelsRequest
   modelsMessage.value='正在获取模型列表…'
   const listed=await libraryStore.listProviderModels(providerSettings()).catch(()=>({models:[] as string[]}))
+  if(request!==modelsRequest) return
   models.value=listed.models
   modelsMessage.value=listed.models.length ? `找到 ${listed.models.length} 个模型，可以在下面三个框里选，也可以照常手填。` : preset.value.models.length ? '没读到服务商的完整模型列表（填好密钥后可再点一次），先列出了常用模型，也可以直接填写模型名。' : '没有读到模型列表，请直接填写模型名。'
 }
@@ -162,7 +171,7 @@ function resetForm(){ const source=isProjectSettings.value ? projectStore.settin
       <main>
         <section id="setting-model" class="setting-section">
           <div class="card-head"><div><h2 class="card-title">模型配置</h2><p class="card-subtitle">可在这里测试模型服务连接。应用设置作为默认配置，单个作品可以使用独立的模型设置。</p></div></div>
-          <div class="setting-grid"><label class="field" data-provider-preset><span class="field-label">模型服务商</span><select :value="presetId" class="select" @change="choosePreset"><option v-for="item in PROVIDER_PRESETS" :key="item.id" :value="item.id">{{ item.label }}</option></select><span class="help">选好服务商会自动填接口地址，并读取它的模型列表；列表外的模型名也可以直接填。</span></label><label class="field"><span class="field-label">默认创作模型</span><input v-model="form.model" class="input" list="provider-models" /></label><label class="field" data-render-model><span class="field-label">写正文模型（可选）</span><input v-model="form.renderModelId" class="input" list="provider-models" /><span class="help">只用于写章节正文和修改正文，不用于规划和审核；留空则沿用默认创作模型。使用前请在下方填写它的价格。</span></label><label class="field" data-audit-model><span class="field-label">审核模型（可选）</span><input v-model="form.auditModelId" class="input" list="provider-models" /><span class="help">用于新流程的章节计划，以及写完后的事实提取与审核；留空则沿用默认创作模型。使用前请在下方填写它的价格。</span></label><label class="field" style="grid-column:1/-1"><span class="field-label">接口地址（API Endpoint）</span><input v-model="form.endpoint" class="input" @change="presetId=presetForEndpoint(form.endpoint).id" /></label><label class="field" style="grid-column:1/-1"><span class="field-label">访问密钥（API Key）</span><input v-model="apiKey" class="input" type="password" autocomplete="new-password" /><span class="help">密钥会安全保存在系统凭据存储中，不会写入作品数据或操作记录。留空表示继续使用已保存的密钥。</span></label></div>
+          <div class="setting-grid"><label class="field" data-provider-preset><span class="field-label">模型服务商</span><select :value="presetId" class="select" @change="choosePreset"><option v-for="item in PROVIDER_PRESETS" :key="item.id" :value="item.id">{{ item.label }}</option></select><span class="help">选好服务商会自动填接口地址，并读取它的模型列表；列表外的模型名也可以直接填。</span></label><label class="field"><span class="field-label">默认创作模型</span><input v-model="form.model" class="input" list="provider-models" /></label><label class="field" data-render-model><span class="field-label">写正文模型（可选）</span><input v-model="form.renderModelId" class="input" list="provider-models" /><span class="help">只用于写章节正文和修改正文，不用于规划和审核；留空则沿用默认创作模型。使用前请在下方填写它的价格。</span></label><label class="field" data-audit-model><span class="field-label">审核模型（可选）</span><input v-model="form.auditModelId" class="input" list="provider-models" /><span class="help">用于新流程的章节计划，以及写完后的事实提取与审核；留空则沿用默认创作模型。使用前请在下方填写它的价格。</span></label><label class="field" style="grid-column:1/-1"><span class="field-label">接口地址（API Endpoint）</span><input v-model="form.endpoint" class="input" @change="presetId=presetForEndpoint(form.endpoint).id" /></label><label class="field" style="grid-column:1/-1"><span class="field-label">访问密钥（API Key）</span><input v-model="apiKey" class="input" type="password" autocomplete="new-password" /><span class="help">密钥会安全保存在系统凭据存储中，不会写入作品数据或操作记录。留空时只使用当前接口已保存的密钥。旧配置首次使用时需要为当前接口重新保存密钥。</span></label></div>
           <div class="actions" style="margin-top:10px"><button class="btn" @click="loadModels">获取模型列表</button><span v-if="modelsMessage" class="help">{{ modelsMessage }}</span></div>
           <datalist id="provider-models"><option v-for="model in modelOptions" :key="model" :value="model" /></datalist>
           <div class="setting-grid" data-thinking style="margin-top:10px">

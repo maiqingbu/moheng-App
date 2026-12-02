@@ -53,6 +53,25 @@ const DIRECTION_CHARS: usize = 50;
 /// goal is stated in (real run round 12: goals of 80-120 characters
 /// scripted the place, the tool and what each step proves).
 const GOAL_CHARS: usize = 40;
+/// Round 13 remaining defect: how many telling pairs the shorter device use
+/// must have before a near match counts, and how many in ten of them the
+/// other must share. A changed prop (麻绳→木箱) still shares most pairs.
+const DEVICE_USE_PAIRS: usize = 4;
+const DEVICE_USE_TENTHS: usize = 6;
+
+/// Whether `planned` uses the device much as `earlier` did: the same words,
+/// or most of the same telling pairs. Comparing the words alone let a plan
+/// change one prop and pass as a new use.
+fn device_use_repeats(earlier: &str, planned: &str) -> bool {
+    if earlier == planned {
+        return true;
+    }
+    let earlier = crate::chapter_craft::telling_pairs(earlier);
+    let planned = crate::chapter_craft::telling_pairs(planned);
+    earlier.len().min(planned.len()) >= DEVICE_USE_PAIRS
+        && crate::chapter_craft::pairs_overlap(&earlier, &planned, DEVICE_USE_TENTHS)
+}
+
 /// What is wrong with the device a plan uses, against the earlier uses.
 fn device_problems(planned: &Value, ledger: &Value) -> Vec<String> {
     let mut problems = Vec::new();
@@ -76,10 +95,10 @@ fn device_problems(planned: &Value, ledger: &Value) -> Vec<String> {
     }
     if earlier_uses
         .iter()
-        .any(|item| text(&item["howUsed"]) == text(&planned["howUsed"]))
+        .any(|item| device_use_repeats(text(&item["howUsed"]), text(&planned["howUsed"])))
     {
         problems.push(format!(
-            "异常手法「{device}」的用法和之前一模一样，需要新的变化"
+            "异常手法「{device}」的用法和之前几乎一样，需要新的变化"
         ));
     }
     problems
@@ -311,7 +330,7 @@ pub(crate) fn scene_events(craft: &Value) -> impl Iterator<Item = &str> {
 /// chapter (a device used the same way, an event done again, a goal or
 /// ending like a recent one). Left on the last round, these reach the writer.
 pub fn is_repetition_problem(problem: &str) -> bool {
-    problem.contains("一模一样")
+    problem.contains("几乎一样")
         || problem.contains(REDONE_LIKE)
         || is_repeated_goal(problem)
         || (problem.starts_with(HOOK_LIKE) && problem.contains("太接近"))
@@ -442,7 +461,7 @@ const NEAR_PAIRS: usize = 8;
 
 /// Whether `current` covers much the same ground as `earlier`: 3 in 10 of the
 /// telling pairs of the shorter one, and at least `NEAR_PAIRS` of them.
-fn nearly_repeats(earlier: &str, current: &BTreeSet<(char, char)>) -> bool {
+pub(crate) fn nearly_repeats(earlier: &str, current: &BTreeSet<(char, char)>) -> bool {
     let earlier = crate::chapter_craft::telling_pairs(earlier);
     earlier.intersection(current).count() >= NEAR_PAIRS
         && crate::chapter_craft::pairs_overlap(&earlier, current, 3)
@@ -1176,6 +1195,7 @@ impl ChapterPlanner {
                 plan["horizonPreview"].as_array().map_or(0, Vec::len)
             ));
         }
+        problems.extend(crate::advisory_diagnostics::plan_layout_problems(plan));
         craft_result(problems)
     }
 

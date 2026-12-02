@@ -3880,6 +3880,8 @@ pub fn query_volume_lifecycle_impl(state: &KernelState, request: Value) -> Resul
                 "route": route,
                 "latestClose": close,
                 "latestHandoff": handoff,
+                "volumeDirectionRetryAvailable": volume_direction_retry_available(connection, project_id, volume_id, handoff.as_ref())
+                    .map_err(ManagerError::ProjectCommand)?,
                 "routeReplans": replans,
                 "owner": "B09::VolumeLifecycleOwner"
             }))
@@ -5544,9 +5546,12 @@ impl SupportRunner<'_> {
                     };
                     let result = match self.executor.execute(&adapter, &call) {
                         Ok(result) => result,
-                        // A planned step the capability cannot take is skipped,
-                        // not the whole session.
-                        Err(_) if self.model_planned => {
+                        // An invalid planned step may be skipped. Read failures
+                        // remain visible rather than looking like empty records.
+                        Err(error)
+                            if self.model_planned
+                                && error.starts_with("CAPABILITY_INPUT_INVALID:") =>
+                        {
                             step.status = crate::harness::SupportStepStatus::SKIPPED;
                             continue;
                         }
@@ -5634,17 +5639,25 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
                 })
         })
         .flatten();
-    let model_planned = directory.as_ref().and_then(|directory| {
-        crate::assistant_answer::plan_with_model(
-            state,
-            project_id,
-            question,
-            directory,
-            None,
-            requested_at,
-        )
-        .ok()
-    });
+    let model_configured = state.production_gateway.plans_assistant_answers()
+        || state.production_gateway.classifies_assistant_intent();
+    // One writer lease serves PLAN, CLASSIFY, COMPOSE and CHECK.
+    let (model_session, model_session_error) = if model_configured {
+        match crate::assistant_intent::AssistantModelSession::open(state, project_id, requested_at)
+        {
+            Ok(session) => (Some(session), None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    let model_planned = match (&directory, &model_session) {
+        (Some(directory), Some(session)) => {
+            crate::assistant_answer::plan_with_model_in_session(session, question, directory, None)
+                .ok()
+        }
+        _ => None,
+    };
     // A plan the model made needs no separate guess at the question's kind.
     let intent = if model_planned.is_some() {
         crate::assistant_intent::IntentResolution::keyword(
@@ -5652,13 +5665,19 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
             question,
             "MODEL_PLANNED",
         )
-    } else {
-        crate::assistant_intent::resolve_intent(
-            state,
-            project_id,
+    } else if let Some(session) = &model_session {
+        crate::assistant_intent::resolve_intent_in_session(
+            session,
             crate::assistant_intent::AssistantEntry::Diagnose,
             question,
-            requested_at,
+        )
+    } else {
+        crate::assistant_intent::IntentResolution::keyword(
+            crate::assistant_intent::AssistantEntry::Diagnose,
+            question,
+            model_session_error
+                .as_deref()
+                .unwrap_or("MODEL_NOT_CONFIGURED"),
         )
     };
     let mut plan = crate::harness::plan_support_for_context(
@@ -5690,16 +5709,15 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
     runner.run(&mut plan.steps, &mut run)?;
     // HFR-007: one follow-up round, at most two steps, when the planned
     // queries all came back empty.
-    if let (Some(directory), Some(_)) = (&directory, &model_planned) {
+    if let (Some(directory), Some(_), Some(session)) = (&directory, &model_planned, &model_session)
+    {
         if run.nothing_found() {
             let earlier = run.prompt_views();
-            if let Ok(more) = crate::assistant_answer::plan_with_model(
-                state,
-                project_id,
+            if let Ok(more) = crate::assistant_answer::plan_with_model_in_session(
+                session,
                 question,
                 directory,
                 Some(&earlier),
-                requested_at,
             ) {
                 let mut extra = planned_support_steps(&more, plan.steps.len());
                 runner.run(&mut extra, &mut run)?;
@@ -5862,30 +5880,59 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
         // Nothing came back: the answer is that, without asking the model.
         let reply = if nothing_found {
             Ok(json!({"sentences":[]}))
+        } else if let Some(session) = &model_session {
+            crate::assistant_answer::compose_with_model_in_session(session, question, &result_views)
         } else {
-            crate::assistant_answer::compose_with_model(
-                state,
-                project_id,
-                question,
-                &result_views,
-                requested_at,
-            )
+            Err("ASSISTANT_MODEL_SESSION_UNAVAILABLE".into())
         };
-        if let Ok(reply) = reply {
-            let available = source_refs
+        let composition_failed = reply.is_err();
+        let reply = reply.unwrap_or(Value::Null);
+        {
+            let available = result_views
                 .iter()
-                .cloned()
+                .flat_map(|result| {
+                    result["sourceRefs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                })
                 .chain(
                     calls
                         .iter()
-                        .filter(|call| !crate::assistant_answer::is_empty_result(&call.result))
+                        .filter(|call| {
+                            call.source_refs.is_empty()
+                                && !crate::assistant_answer::is_empty_result(&call.result)
+                        })
                         .map(|call| call.call_id.clone()),
                 )
                 .collect::<BTreeSet<_>>();
-            let (sentences, status) =
-                crate::assistant_answer::grounded_answer(&reply, &available, conflicting_result);
+            let verification = match &model_session {
+                Some(session) => crate::assistant_answer::verify_with_model_in_session(
+                    session,
+                    question,
+                    &result_views,
+                    &reply,
+                    &available,
+                ),
+                None => Err("ASSISTANT_MODEL_SESSION_UNAVAILABLE".into()),
+            }
+            .unwrap_or(Value::Null);
+            let (sentences, status) = crate::assistant_answer::grounded_answer(
+                &reply,
+                &available,
+                &verification,
+                conflicting_result,
+            );
             finding.claim = if sentences.is_empty() {
-                "现有作品记录里查不到能回答这个问题的内容。".into()
+                if nothing_found {
+                    "现有作品记录里查不到能回答这个问题的内容。".into()
+                } else if composition_failed || verification.is_null() {
+                    "已查到作品记录，暂时无法核对回答。".into()
+                } else {
+                    "查到的作品记录尚不足以支持拟答。".into()
+                }
             } else {
                 sentences
                     .iter()
@@ -5921,11 +5968,25 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
         pending_authorization_ref: None,
         created_at: requested_at.into(),
     };
-    let handle = state
-        .manager
-        .open(project_id, "", requested_at)
-        .map_err(|e| e.to_string())?;
-    crate::repositories::support::save_checkpoint(&handle, &checkpoint)
+    // Reuse the session's writer for the checkpoint; only open one when no
+    // model session was configured.
+    let checkpoint_handle = if model_session.is_none() {
+        Some(
+            state
+                .manager
+                .open(project_id, "", requested_at)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let connection = match &model_session {
+        Some(session) => session.connection(),
+        None => checkpoint_handle
+            .as_ref()
+            .expect("checkpoint handle opened when no model session"),
+    };
+    crate::repositories::support::save_checkpoint(connection, &checkpoint)
         .map_err(|e| e.to_string())?;
     let receipt = SupportSessionReceipt {
         session_id: checkpoint.session_id.clone(),
@@ -7115,6 +7176,47 @@ fn execute_volume_lifecycle_command(
 /// volume's intent and route are compiled again from it; otherwise the
 /// handoff's plan stays, with a reminder when planning failed. Returns
 /// `PLANNED`, `TEMPLATE` or null (a gateway that plans no directions).
+fn volume_direction_retry_available(
+    connection: &libsql_rusqlite::Connection,
+    project_id: &str,
+    volume_id: &str,
+    handoff: Option<&Value>,
+) -> Result<bool, String> {
+    use crate::repositories::narrative::NarrativeRepository;
+    use crate::repositories::volume_lifecycle::VolumeLifecycleRepository;
+    if !handoff.is_some_and(|handoff| {
+        handoff["toVolumeId"] == volume_id && handoff["handoffStatus"] == "ELIGIBLE"
+    }) {
+        return Ok(false);
+    }
+    let volume = VolumeLifecycleRepository::volume_metadata(connection, project_id, volume_id)
+        .map_err(|error| error.to_string())?;
+    if !volume.is_some_and(|volume| !matches!(volume.status.as_str(), "CLOSED" | "LOCKED"))
+        || VolumeLifecycleRepository::has_volume_chapters(connection, project_id, volume_id)
+            .map_err(|error| error.to_string())?
+    {
+        return Ok(false);
+    }
+    let route = NarrativeRepository::volume_plan_route(connection, project_id, volume_id)
+        .map_err(|error| error.to_string())?;
+    let payload = match route {
+        Some(reference) => {
+            NarrativeRepository::artifact_payload_by_ref(connection, project_id, &reference)
+                .map_err(|error| error.to_string())?
+        }
+        None => None,
+    };
+    Ok(!payload.is_some_and(|route| {
+        route["tasks"].as_array().is_some_and(|tasks| {
+            tasks.iter().any(|task| {
+                task["taskId"]
+                    .as_str()
+                    .is_some_and(crate::production::is_required_stage_step)
+            })
+        })
+    }))
+}
+
 #[doc(hidden)]
 pub fn direct_volume(
     state: &KernelState,
@@ -7124,8 +7226,28 @@ pub fn direct_volume(
     idempotency_key: &str,
     requested_at: &str,
 ) -> Result<Value, String> {
+    direct_volume_inner(
+        state,
+        project_id,
+        volume_id,
+        (command_id, idempotency_key, requested_at),
+        None,
+    )
+}
+
+fn direct_volume_inner(
+    state: &KernelState,
+    project_id: &str,
+    volume_id: &str,
+    (command_id, idempotency_key, requested_at): (&str, &str, &str),
+    retry_revision: Option<i64>,
+) -> Result<Value, String> {
     if !state.production_gateway.plans_book_direction() {
-        return Ok(Value::Null);
+        return if retry_revision.is_some() {
+            Err("MODEL_CONFIG_MISSING:volume_direction".into())
+        } else {
+            Ok(Value::Null)
+        };
     }
     let handle = state
         .manager
@@ -7137,6 +7259,38 @@ pub fn direct_volume(
     let current = crate::signing::approved_book_plan_ref(&handle, project_id)?
         .ok_or("GOAL_CONTRACT_BOOK_PLAN_APPROVED_REQUIRED")?;
     crate::signing::require_current_signing_for_long_form_if_present(&handle, project_id)?;
+    if let Some(expected) = retry_revision {
+        use crate::repositories::volume_lifecycle::VolumeLifecycleRepository;
+        if expected != revision {
+            return Err("REVISION_CONFLICT".into());
+        }
+        let handoff = VolumeLifecycleRepository::latest_handoff(&handle, project_id, volume_id)
+            .map_err(|error| error.to_string())?;
+        if !volume_direction_retry_available(&handle, project_id, volume_id, handoff.as_ref())? {
+            return Err("VOLUME_DIRECTION_RETRY_UNAVAILABLE".into());
+        }
+        let volume = VolumeLifecycleRepository::volume_metadata(&handle, project_id, volume_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("VOLUME_NOT_FOUND")?;
+        let plan = NarrativeRepository::artifact_payload_by_ref(&handle, project_id, &current)
+            .map_err(|error| error.to_string())?
+            .ok_or("GOAL_CONTRACT_BOOK_PLAN_APPROVED_REQUIRED")?;
+        let has_direction = crate::planning::volume_seeds(&plan, volume.volume_no).any(|seed| {
+            seed["stages"]
+                .as_array()
+                .is_some_and(|stages| !stages.is_empty())
+        });
+        if has_direction {
+            drop(handle);
+            return compile_volume_direction(
+                state,
+                project_id,
+                volume_id,
+                (command_id, idempotency_key, requested_at),
+                revision,
+            );
+        }
+    }
     let planned = crate::book_direction::plan_volume(
         &handle,
         state.production_gateway.as_ref(),
@@ -7173,11 +7327,26 @@ pub fn direct_volume(
     )?;
     let artifact: ArtifactEnvelope = serde_json::from_value(json!({"artifactId":artifact_id,"projectId":project_id,"artifactType":"BookPlan","scope":{"level":"PROJECT"},"version":version,"schemaVersion":"m0a.artifact.v1","artifactStatus":"CANDIDATE","payload":book_plan,"payloadHash":hash,"dependencyRefs":[current],"provenance":{"createdBy":"B07::PlanningOwner","commandId":commit_id,"modelRunId":planned.model_run_id},"createdAt":requested_at})).map_err(|e| e.to_string())?;
     let bundle: CommitBundle = serde_json::from_value(json!({"commitId":format!("commit:{commit_id}"),"projectId":project_id,"commandId":commit_id,"idempotencyKey":format!("{idempotency_key}:volume-direction"),"expectedProjectRevision":revision,"contractVersion":"m0a.v1","createdAt":requested_at,"artifacts":[artifact],"headUpdates":[{"artifactType":"BookPlan","scope":{"level":"PROJECT"},"artifactId":artifact_id,"version":version,"payloadHash":hash}],"obligationDelta":(!mysteries.is_empty()).then_some(mysteries)})).map_err(|e| e.to_string())?;
-    let mut expected = CommitService::commit(&handle, &bundle, requested_at)
+    let expected = CommitService::commit(&handle, &bundle, requested_at)
         .map_err(|e| e.to_string())?
         .after_revision;
-    // The planning commands open the project themselves.
     drop(handle);
+    compile_volume_direction(
+        state,
+        project_id,
+        volume_id,
+        (command_id, idempotency_key, requested_at),
+        expected,
+    )
+}
+
+fn compile_volume_direction(
+    state: &KernelState,
+    project_id: &str,
+    volume_id: &str,
+    (command_id, idempotency_key, requested_at): (&str, &str, &str),
+    mut expected: i64,
+) -> Result<Value, String> {
     for (step, command_type) in [
         ("volume-intent", "planning_create_volume_intent"),
         ("volume-plan", "planning_create_volume_plan"),
@@ -8993,11 +9162,14 @@ fn save_provider_settings(
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty() && !value.starts_with('•'))
     {
+        let key =
+            crate::provider::ProviderConfig::credential_key(&config.provider_id, &config.endpoint)
+                .ok_or("P01_MODEL_ENDPOINT_INVALID")?;
         crate::repositories::runtime::OsKeychainSecretStore::new(
             "com.moheng.ai-novel-production",
             "provider-api-key",
         )
-        .set(&config.provider_id, api_key)
+        .set(&key, api_key)
         .map_err(|error| format!("P01_SECRET_STORE:{error}"))?;
     }
     if let Some(project_id) = project_id {
@@ -9667,6 +9839,56 @@ pub fn execute_command_impl(state: &KernelState, request: Value) -> Result<Value
                 expected_revision,
                 requested_at,
             )
+        }
+        "volume_retry_direction" => {
+            let id = project_id.ok_or("IPC_INVALID:projectId")?;
+            let volume_id = required_string(&request["payload"], "volumeId")?;
+            let expected = expected_revision.ok_or("IPC_INVALID:expectedRevision")?;
+            if let Some(mut replayed) =
+                replayed_project_command(state, id, idempotency_key, &digest)?
+            {
+                replayed["volumeDirection"] = json!("PLANNED");
+                return Ok(replayed);
+            }
+            let outcome = direct_volume_inner(
+                state,
+                id,
+                volume_id,
+                (command_id, idempotency_key, requested_at),
+                Some(expected),
+            )?;
+            let revision = state
+                .manager
+                .project_revision(id)
+                .map_err(|e| e.to_string())?;
+            if outcome != "PLANNED" {
+                return Ok(json!({
+                    "commandId":command_id,"projectId":id,"finalStatus":"blocked",
+                    "volumeDirection":outcome,"beforeRevision":expected,"afterRevision":revision,
+                    "message":"本次未生成本卷方向，可以再次尝试。"
+                }));
+            }
+            let receipt = state
+                .manager
+                .commit_project_command(
+                    project_command_spec(
+                        id,
+                        id,
+                        command_id,
+                        idempotency_key,
+                        command_type,
+                        &digest,
+                        Some(revision),
+                        requested_at,
+                        false,
+                    ),
+                    |_| Ok(()),
+                )
+                .map_err(|error| error.to_string())?;
+            let mut response = project_command_response(&outcome_receipt(receipt));
+            response["volumeDirection"] = json!("PLANNED");
+            response["message"] = json!("本卷方向与路线已重新生成。");
+            Ok(response)
         }
         "volume_replan_route" | "volume_close" | "volume_handoff" => {
             let id = project_id.ok_or_else(|| "IPC_INVALID:projectId".to_string())?;
@@ -10664,7 +10886,10 @@ fn apply_provider_status(settings: &mut Value, secret_store: &dyn SecretStore) {
         .get("providerId")
         .and_then(Value::as_str)
         .unwrap_or("openai-compatible");
-    let has_secret = secret_store.contains(provider_id);
+    let has_secret = settings["endpoint"]
+        .as_str()
+        .and_then(|endpoint| crate::provider::ProviderConfig::credential_key(provider_id, endpoint))
+        .is_some_and(|key| secret_store.contains(&key));
     settings["secretStatus"] = json!(if has_secret {
         "AVAILABLE"
     } else {
@@ -10726,7 +10951,9 @@ fn validate_test_provider_response(raw_response: &str) -> Result<Value, String> 
 
 /// The API key typed in the form, else the one saved in the keychain; never
 /// returned or printed.
-fn provider_secret(settings: &Value, provider_id: &str) -> Result<String, String> {
+fn provider_secret(settings: &Value, provider_id: &str, endpoint: &str) -> Result<String, String> {
+    let key = crate::provider::ProviderConfig::credential_key(provider_id, endpoint)
+        .ok_or("P01_MODEL_ENDPOINT_INVALID")?;
     settings
         .get("apiKey")
         .and_then(Value::as_str)
@@ -10737,7 +10964,7 @@ fn provider_secret(settings: &Value, provider_id: &str) -> Result<String, String
                 "com.moheng.ai-novel-production",
                 "provider-api-key",
             )
-            .get(provider_id)
+            .get(&key)
             .ok()
         })
         .ok_or_else(|| "P01_AUTHENTICATION_ERROR:provider secret unavailable".to_string())
@@ -10757,7 +10984,7 @@ fn provider_list_models_sync(settings: Value) -> Value {
     let listed = if text("providerId").is_empty() || text("endpoint").is_empty() {
         Err("P01_PROVIDER_NOT_CONFIGURED".to_string())
     } else {
-        provider_secret(&settings, text("providerId")).and_then(|secret| {
+        provider_secret(&settings, text("providerId"), text("endpoint")).and_then(|secret| {
             crate::provider::OpenAiCompatibleProvider::new(text("endpoint"))
                 .list_models(&secret)
                 .map_err(|error| format!("P01_{}:{}", error.kind.code(), error.detail))
@@ -10774,7 +11001,7 @@ fn test_provider_sync(settings: Value) -> Result<Value, String> {
     if !config.enabled || config.endpoint.is_empty() {
         return Err("P01_PROVIDER_NOT_CONFIGURED".into());
     }
-    let secret = provider_secret(&settings, &config.provider_id)?;
+    let secret = provider_secret(&settings, &config.provider_id, &config.endpoint)?;
     let response = crate::provider::OpenAiCompatibleProvider::new(config.endpoint.clone())
         .invoke(
             &crate::provider::ProviderRequest {
@@ -11081,6 +11308,22 @@ mod c1_settings_secret_tests {
     }
 
     #[test]
+    fn unbound_legacy_credentials_do_not_enable_a_service() {
+        use crate::repositories::runtime::MemorySecretStore;
+        let store = MemorySecretStore::new();
+        store.put("openai-compatible", "fixture").unwrap();
+        let mut settings = json!({
+            "providerId":"openai-compatible",
+            "enabled":true,
+            "endpoint":"https://provider.invalid/v1"
+        });
+
+        apply_provider_status(&mut settings, &store);
+
+        assert_eq!(settings["secretStatus"], "NOT_CONFIGURED");
+    }
+
+    #[test]
     fn settings_status_uses_presence_check_without_reading_secret_data() {
         let store = CountingSecretStore {
             get_calls: AtomicUsize::new(0),
@@ -11104,6 +11347,10 @@ mod c1_settings_secret_tests {
     fn settings_query_waiting_on_keychain_keeps_async_work_responsive() {
         let temp = tempfile::tempdir().unwrap();
         let state = KernelState::new(AppPaths::new(temp.path()));
+        crate::repositories::provider::ProviderSettingsRepository::write_global(
+            &state.paths,
+            &json!({"endpoint":"https://provider.invalid/v1","providerId":"openai-compatible","modelId":"fixture"}),
+        ).unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let secret_store = Arc::new(BlockingSecretStore {
@@ -11131,6 +11378,39 @@ mod c1_settings_secret_tests {
             let settings = query.await.unwrap().unwrap();
             assert_eq!(settings["secretStatus"], "AVAILABLE");
         });
+    }
+}
+
+#[cfg(test)]
+mod p5_assistant_session_tests {
+    use super::*;
+
+    #[test]
+    fn p5_assistant_model_session_holds_and_releases_one_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path());
+        let manager = crate::project_db::ProjectManager::new(paths.clone());
+        drop(
+            manager
+                .create("p5-session", "P5 session", "2026-12-02T00:00:00Z")
+                .unwrap(),
+        );
+        let state = KernelState::new(paths);
+        let session = crate::assistant_intent::AssistantModelSession::open(
+            &state,
+            "p5-session",
+            "2026-12-02T00:00:00Z",
+        )
+        .unwrap();
+        assert!(matches!(
+            state.manager.open("p5-session", "", "2026-12-02T00:00:00Z"),
+            Err(crate::project_db::ManagerError::AlreadyOpen)
+        ));
+        drop(session);
+        assert!(state
+            .manager
+            .open("p5-session", "", "2026-12-02T00:00:00Z")
+            .is_ok());
     }
 }
 

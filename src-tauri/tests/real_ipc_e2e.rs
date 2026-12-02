@@ -120,7 +120,7 @@ fn desktop_provider_config() -> ProviderConfig {
     assert!(config.enabled, "configured provider must be enabled");
     let secrets = OsKeychainSecretStore::new("com.moheng.ai-novel-production", "provider-api-key");
     let canary_check = secrets
-        .get(&config.provider_id)
+        .get(&ProviderConfig::credential_key(&config.provider_id, &config.endpoint).unwrap())
         .expect("configured provider secret must be available in Keychain");
     assert!(!canary_check.trim().is_empty());
     drop(canary_check);
@@ -2269,7 +2269,12 @@ fn r2_registered_async_production_and_export_keep_runtime_canary_private() {
         worker: server,
     } = r2_spawn_local_provider_server(canary.clone(), "task:actual".into(), expected_requests);
     let secret_store = MemorySecretStore::new();
-    secret_store.put("fixture", &canary).unwrap();
+    secret_store
+        .put(
+            &ProviderConfig::credential_key("fixture", &endpoint).unwrap(),
+            &canary,
+        )
+        .unwrap();
     let gateway = Arc::new(ConfiguredProductionGateway::new(
         ProviderConfig {
             provider_id: "fixture".into(),
@@ -2764,7 +2769,12 @@ fn r2_registered_next_chapter_prepare_then_compile_uses_real_async_provider() {
         worker: server,
     } = r2_spawn_local_provider_server(canary.clone(), "task:actual".into(), 1);
     let secrets = MemorySecretStore::new();
-    secrets.put("fixture", &canary).unwrap();
+    secrets
+        .put(
+            &ProviderConfig::credential_key("fixture", &endpoint).unwrap(),
+            &canary,
+        )
+        .unwrap();
     let gateway = Arc::new(ConfiguredProductionGateway::new(
         ProviderConfig {
             provider_id: "fixture".into(),

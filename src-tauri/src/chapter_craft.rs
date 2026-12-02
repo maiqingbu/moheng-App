@@ -198,6 +198,18 @@ pub fn plan_feedback(code: &str) -> Option<Value> {
             "problems":problems.split('；').collect::<Vec<_>>()
         }));
     }
+    // Owner decision 2026-12-02: a plan's explicit layout numbers must agree
+    // before the writer builds prose on them.
+    if let Some(problems) = code
+        .strip_prefix(PLAN_LAYOUT_ERROR)
+        .and_then(|rest| rest.strip_prefix(':'))
+    {
+        return Some(json!({
+            "rejectedFor":PLAN_LAYOUT_ERROR,
+            "instruction":"上一版计划的排数、每排位数和位号自相矛盾：按 problems 修正布局数字，返回完整的新计划。",
+            "problems":problems.split('；').collect::<Vec<_>>()
+        }));
+    }
     // QC-1 (fourth acceptance run): any contract violation the checks above
     // missed is sent back too, so a new schema rule never fails a chapter
     // without a replan. Validator messages can quote the whole plan; the end
@@ -229,6 +241,9 @@ pub fn plan_feedback(code: &str) -> Option<Value> {
 /// How much of a plan contract violation goes back to the planner.
 const PLAN_VIOLATION_CHARACTERS: usize = 160;
 
+/// A plan whose explicit layout numbers contradict each other.
+const PLAN_LAYOUT_ERROR: &str = "B08_PLAN_LAYOUT_CONFLICT";
+
 /// Adds the craft planning inputs to a planner request.
 pub fn extend_planning_input(
     input: &mut Value,
@@ -258,7 +273,12 @@ pub fn check_plan(
     recent_chapters: &[Value],
 ) -> Result<(), String> {
     crate::chapter_length::validate_plan_length(plan, range)?;
-    validate_plan_craft(plan, recent_chapters)
+    validate_plan_craft(plan, recent_chapters)?;
+    let layout = crate::advisory_diagnostics::plan_layout_problems(plan);
+    if !layout.is_empty() {
+        return Err(format!("{PLAN_LAYOUT_ERROR}:{}", layout.join("；")));
+    }
+    Ok(())
 }
 
 /// LD-2: prose with a paragraph over 300 characters, a chapter barely
@@ -2088,11 +2108,18 @@ pub(crate) fn recurring_outcome_candidates(
         .collect()
 }
 
+/// Round 13 remaining defect: a replayed short action (塞底片、跳校验码) shares
+/// only three telling pairs a sentence, so the fixed eight never offered it
+/// to the check and the fixed six missed it until confirmation. Three still
+/// needs a near-identical four-character run.
+pub(crate) const REPLAY_SENTENCE_PAIRS: usize = 3;
+
 /// A scene with two material beats in the same order merits a local rewrite
 /// even when they are not among the fixed physical transition verbs.
 pub(crate) fn replayed_passage_findings(prior: &[Value], body: &str) -> Vec<Value> {
     let spans = sentence_spans(body);
-    let mut matches = recurring_outcome_candidates(prior, &numbered_body_sentences(body), 6);
+    let mut matches =
+        recurring_outcome_candidates(prior, &numbered_body_sentences(body), REPLAY_SENTENCE_PAIRS);
     matches.sort_by_key(|hit| hit.sentence);
     let mut findings = Vec::new();
     let mut next = 0;
@@ -2136,7 +2163,7 @@ pub(crate) fn replayed_passage_findings(prior: &[Value], body: &str) -> Vec<Valu
             let last_quote = earlier_quote(second.prior_sentence);
             let mut finding = rule_finding("repeated_event", "HIGH", quote,
                 format!("第 {} 章已依次写过「{first_quote}」和「{last_quote}」。请核对这段是否重演了同一组动作或结果。", first.chapter),
-                "从已经发生的场面之后写起，保留这里新增的行动、证据或后果。若是有意重试，写清新的触发原因。");
+                "从已经发生的场面之后写起，保留这里新增的行动、证据或后果。只换同义词不算改：删去重演的动作，从它的结果写起。若是有意重试，写清新的触发原因。");
             finding["comparison"] = json!({
                 "chapter":first.chapter,"firstSentence":first.prior_sentence,"lastSentence":second.prior_sentence
             });
@@ -3299,6 +3326,31 @@ mod tests {
             "“小的手不抖。”他伸出手，拇指按在桌沿，压出两道印。\n\n",
             "力道、间距、深浅，跟今早门框上那两道分毫不差。柳管事瞳孔缩了一下，袖口的麻线结绷紧，勒进肉里。\n\n",
             "柳管事盯他三息。炭盆里余烬爆了声轻响。",
+        );
+        let prior = [json!({"chapterNo":3,"sentences":numbered_body_sentences(earlier)})];
+        let findings = replayed_passage_findings(&prior, current);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding["code"] == "repeated_event"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn round13_short_action_replays_are_flagged_before_confirmation() {
+        // Chapter 3's short operations shared only three telling pairs a
+        // sentence; the old eight/six thresholds left them to the model
+        // confirmation.
+        let earlier = concat!(
+            "他把底片塞进卡槽。\n\n",
+            "他跳过校验码，敲下十六位。\n\n",
+            "屏幕浮出画面。",
+        );
+        let current = concat!(
+            "她把底片塞进卡槽。\n\n",
+            "她跳过校验码，敲下十六位。\n\n",
+            "屏幕浮出画面。",
         );
         let prior = [json!({"chapterNo":3,"sentences":numbered_body_sentences(earlier)})];
         let findings = replayed_passage_findings(&prior, current);

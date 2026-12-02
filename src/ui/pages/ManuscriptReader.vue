@@ -55,6 +55,7 @@ function exportErrorMessage(error: unknown) {
     EXPORT_PROJECT_MISMATCH: '导出回执与当前作品或请求不匹配，未显示该回执。',
     EXPORT_ALREADY_RUNNING: '这项导出仍在处理中，请稍后查看进度。',
     EXPORT_PROJECT_NOT_READY: '作品当前不可导出，请完成恢复或维护后重试。',
+    EXPORT_FILE_UNAVAILABLE: '此前导出的文件已不可用，可以重新导出。',
     EXPORT_FINALIZE_FAILED: '导出文件未能正式完成，请重试。',
     NO_CURRENT_FINAL_CHAPTERS: '当前作品还没有可导出的正式章节。',
   }

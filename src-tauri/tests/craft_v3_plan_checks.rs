@@ -1,7 +1,8 @@
 //! CRAFT v3 step 2b: deterministic r2 plan checks, the creation ledger and
 //! the skill → plan-field decisions (CRAFT_V3_DESIGN §4.2–4.3).
 
-use ai_novel_production_system_core::chapter_craft::plan_feedback;
+use ai_novel_production_system_core::chapter_craft::{check_plan, plan_feedback};
+use ai_novel_production_system_core::chapter_length::ChapterLengthRange;
 use ai_novel_production_system_core::craft_plan::{
     check_craft_plan, creation_ledger, drop_unchosen_beats, is_repetition_problem,
     last_appearances, plan_problems, shape_reminder, skill_decisions,
@@ -90,7 +91,7 @@ fn devices_must_be_new_or_a_real_escalation_of_an_earlier_one() {
     let ledger = creation_ledger(&prior, &bible());
     let repeated = plan_problems(&plan(), 2, &bible(), &ledger);
     assert!(has(&repeated, "之前已经用过"), "{repeated:?}");
-    assert!(has(&repeated, "用法和之前一模一样"), "{repeated:?}");
+    assert!(has(&repeated, "用法和之前几乎一样"), "{repeated:?}");
 
     let mut escalated = plan();
     escalated["craft"]["device"] =
@@ -107,6 +108,27 @@ fn devices_must_be_new_or_a_real_escalation_of_an_earlier_one() {
         &plan_problems(&fake, 1, &bible(), &creation_ledger(&[], &bible())),
         "之前没用过"
     ));
+}
+
+#[test]
+fn a_device_use_with_one_prop_changed_is_still_the_same_use() {
+    // Round 13 remaining defect: changing 货箱 to 木箱 kept every other
+    // word, so the word-for-word check let the same use through.
+    let ledger = creation_ledger(&[(1, plan()["craft"].clone())], &bible());
+    let mut next = plan();
+    next["craft"]["device"] = json!({"name":"听旧物","status":"ESCALATED","howUsed":"摸到木箱上的麻绳，听见调包人的说话声"});
+    let problems = plan_problems(&next, 2, &bible(), &ledger);
+    assert!(has(&problems, "用法和之前几乎一样"), "{problems:?}");
+}
+
+#[test]
+fn a_device_use_with_another_action_is_left_alone() {
+    let ledger = creation_ledger(&[(1, plan()["craft"].clone())], &bible());
+    let mut next = plan();
+    next["craft"]["device"] =
+        json!({"name":"听旧物","status":"ESCALATED","howUsed":"握住旧物，看见它上一任主人的死状"});
+    let problems = plan_problems(&next, 2, &bible(), &ledger);
+    assert!(!has(&problems, "用法和之前几乎一样"), "{problems:?}");
 }
 
 #[test]
@@ -292,7 +314,7 @@ fn the_planner_sees_a_bounded_ledger_while_checks_use_the_whole_history() {
         json!({"name":"听旧物","status":"ESCALATED","howUsed":"第2次的用法"});
     assert!(has(
         &plan_problems(&early, 16, &bible(), &ledger),
-        "用法和之前一模一样"
+        "用法和之前几乎一样"
     ));
 }
 
@@ -377,7 +399,7 @@ fn round131_an_event_redoing_one_of_the_last_two_chapters_is_sent_back() {
         .iter()
         .any(|problem| problem.contains("已经做完的") && is_repetition_problem(problem)));
     assert!(is_repetition_problem(
-        "异常手法「听旧物」的用法和之前一模一样，需要新的变化"
+        "异常手法「听旧物」的用法和之前几乎一样，需要新的变化"
     ));
     assert!(!is_repetition_problem("需要 1 到 3 个场景，现在有 4 个"));
 }
@@ -601,4 +623,35 @@ fn goals_that_share_only_their_people_are_not_near() {
     let ledger = creation_ledger(&[(4, earlier)], &bible());
     let problems = plan_problems(&fresh, 5, &bible(), &ledger);
     assert!(!has(&problems, "太接近"), "{problems:?}");
+}
+
+/// Owner decision 2026-12-02: explicit layout numbers are checked before
+/// the writer turns them into prose.
+#[test]
+fn check_plan_rejects_an_impossible_layout_number() {
+    let plan = json!({
+        "chapterRole":"普通",
+        "chapterGoal":"一共十二枚开关，分三排。",
+        "sceneExecution":[
+            {"estimatedCharacters":1000,"event":"他蹲在配电间里数开关。"},
+            {"estimatedCharacters":1000,"event":"他拨到第三排第六位。"}
+        ]
+    });
+    let error = check_plan(
+        &plan,
+        ChapterLengthRange {
+            min: 1800,
+            max: 2200,
+        },
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "B08_PLAN_LAYOUT_CONFLICT:plan写每排4位，却出现第3排第6位"
+    );
+    assert_eq!(
+        plan_feedback(&error).unwrap()["rejectedFor"],
+        "B08_PLAN_LAYOUT_CONFLICT"
+    );
 }

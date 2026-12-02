@@ -622,7 +622,12 @@ fn retained_external_injection_stays_in_market_data_and_does_not_expand_provider
     let server = thread::spawn(move || capture_provider_http_request(listener, model_output));
     let requests = Arc::new(Mutex::new(Vec::<ProviderRequest>::new()));
     let secrets = MemorySecretStore::new();
-    secrets.put("r2-fixture-provider", CANARY).unwrap();
+    secrets
+        .put(
+            &ProviderConfig::credential_key("r2-fixture-provider", &endpoint).unwrap(),
+            CANARY,
+        )
+        .unwrap();
     let gateway = Arc::new(ConfiguredProductionGateway::new(
         ProviderConfig {
             provider_id: "r2-fixture-provider".into(),

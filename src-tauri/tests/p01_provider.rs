@@ -81,7 +81,10 @@ fn p01_provider_adapter_maps_usage_and_typed_errors() {
 fn p01_configured_gateway_requires_secret_and_never_returns_it() {
     let secret_store = MemorySecretStore::new();
     secret_store
-        .put("fixture", "fixture-token-not-output")
+        .put(
+            &ProviderConfig::credential_key("fixture", "http://127.0.0.1:1").unwrap(),
+            "fixture-token-not-output",
+        )
         .unwrap();
     let gateway = ConfiguredProductionGateway::new(
         ProviderConfig {
@@ -1091,7 +1094,12 @@ fn formal_spec(command: &str, budget_id: Option<&str>, predicted_cost_cents: i64
 fn formal_gateway(provider: FormalProvider) -> (ConfiguredProductionGateway, Arc<Mutex<usize>>) {
     let calls = Arc::clone(&provider.calls);
     let secrets = MemorySecretStore::new();
-    secrets.put("fixture", "fixture-token-formal").unwrap();
+    secrets
+        .put(
+            &ProviderConfig::credential_key("fixture", "http://fixture.invalid").unwrap(),
+            "fixture-token-formal",
+        )
+        .unwrap();
     let gateway = ConfiguredProductionGateway::new(
         ProviderConfig {
             provider_id: "fixture".into(),
@@ -1403,7 +1411,12 @@ fn p01_formal_real_openai_compatible_usage_settles_after_exact_raw_persist() {
     let (endpoint, calls) = local_provider_server_with_calls(200, body);
     let secrets = MemorySecretStore::new();
     let canary = runtime_secret_canary();
-    secrets.put("fixture", &canary).unwrap();
+    secrets
+        .put(
+            &ProviderConfig::credential_key("fixture", &endpoint).unwrap(),
+            &canary,
+        )
+        .unwrap();
     let gateway = ConfiguredProductionGateway::new(
         ProviderConfig {
             provider_id: "fixture".into(),

@@ -69,7 +69,7 @@ pub fn craft_plan(input: &Value, chapter: i64, vague: bool) -> Value {
             "bigTurn":format!("第{chapter}章林满发现彭三的人动过货单"),
             "smallDiscovery":format!("第{chapter}章老董的账本上写着“欠彭三”"),
             "protagonistWin":format!("第{chapter}章林满当众把假账揪了出来"),
-            "device":{"name":"听旧物","status":if chapter == 1 {"NEW"} else {"ESCALATED"},"howUsed":format!("第{chapter}次摸到旧物，听见的声音比上次更清楚")},
+            "device":{"name":"听旧物","status":if chapter == 1 {"NEW"} else {"ESCALATED"},"howUsed":format!("第{chapter}次{}", ["摸到货箱上的麻绳，听见调包人的说话声","隔着一层木板，听见旧物里的回声","把旧物贴在耳边，听见三天前的脚步","握住旧物，看见上一任主人的手势","旧物压在掌心，听见船底的划水声"][((chapter - 1) as usize) % 5])},
             "warmth":if vague {"温暖".to_string()} else {format!("第{chapter}章姑妈在灶上给他留了一碗面")},
             "emotionalBeat":format!("第{chapter}章他看见姑妈围裙上又多了一块补丁"),
             "situationChange":{"before":format!("第{chapter}章开头只管记账"),"after":format!("第{chapter}章结尾被彭三盯上")},

@@ -306,6 +306,20 @@ impl VolumeLifecycleRepository {
         .map_err(Into::into)
     }
 
+    pub fn has_volume_chapters(
+        connection: &Connection,
+        project_id: &str,
+        volume_id: &str,
+    ) -> Result<bool, VolumeLifecycleRepositoryError> {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chapters WHERE project_id=?1 AND volume_id=?2)",
+                libsql_rusqlite::params![project_id, volume_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
     pub fn latest_handoff(
         connection: &Connection,
         project_id: &str,

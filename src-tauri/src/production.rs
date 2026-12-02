@@ -437,7 +437,11 @@ impl ConfiguredProductionGateway {
         input: &Value,
     ) -> Result<ProviderResponse, ProviderError> {
         Self::validate_config(config)?;
-        let secret = self.secret_store.get(&config.provider_id).map_err(|_| {
+        let credential_key = ProviderConfig::credential_key(&config.provider_id, &config.endpoint)
+            .ok_or_else(|| {
+                ProviderError::new(ProviderErrorKind::Configuration, "MODEL_ENDPOINT_INVALID")
+            })?;
+        let secret = self.secret_store.get(&credential_key).map_err(|_| {
             ProviderError::new(
                 ProviderErrorKind::Authentication,
                 "provider secret unavailable",
@@ -2249,6 +2253,9 @@ fn revalidate_chapter_gate_on_current_snapshot(
     }
     let mut extraction: AuditExtraction = serde_json::from_value(audit_payload.clone())
         .map_err(|error| format!("B08_AUDIT_INCOMPLETE:{error}"))?;
+    // A resumed chapter re-reads the stored audit; normalize its entity ids
+    // exactly as the first pass does, so the bundle stays contract-valid.
+    extraction.normalize_opaque_ids();
     validate_audit_completeness(&audit_payload, &extraction)?;
     let body = candidate
         .payload
@@ -4180,9 +4187,12 @@ fn run_chapter_production_inner(
                 input["possibleRepeatedTransitions"] = json!(
                     crate::chapter_craft::recurring_transition_candidates(history, &numbered)
                 );
-                input["possibleReusedPassages"] = json!(
-                    crate::chapter_craft::recurring_outcome_candidates(history, &numbered, 8)
-                );
+                input["possibleReusedPassages"] =
+                    json!(crate::chapter_craft::recurring_outcome_candidates(
+                        history,
+                        &numbered,
+                        crate::chapter_craft::REPLAY_SENTENCE_PAIRS,
+                    ));
                 input["bodySentences"] = json!(numbered);
                 input["phraseCandidates"] = json!(candidates);
                 (input, sentences)
@@ -4570,7 +4580,13 @@ fn run_chapter_production_inner(
                 }
             }
         }
-        if rewritten && (!left.is_empty() || !narrative_left.is_empty()) && room_for_polish(2)? {
+        // Round 13 remaining defect: a first rewrite that applied no edit
+        // still needs the continuity-specific pass; skipping it sent the
+        // replay straight to confirmation.
+        if (rewritten || craft_writing.is_some())
+            && (!left.is_empty() || !narrative_left.is_empty())
+            && room_for_polish(2)?
+        {
             let remaining = left.len() + narrative_left.len();
             let mut repair_findings = narrative_left.clone();
             repair_findings.extend(crate::chapter_craft::contradiction_findings(&left, &body));
@@ -4853,6 +4869,14 @@ fn run_chapter_production_inner(
         }
         review["errors"] = json!(errors);
     }
+    // Read-only diagnostics: recorded for the next run's analysis and never
+    // read by the rewrite loop or the commit gate.
+    craft_skills["advisoryDiagnostics"] = crate::advisory_diagnostics::evaluate(
+        chapter_number,
+        &plan_payload,
+        &body,
+        &chapter_history.bodies,
+    );
     let body_digest = sha256_canonical(&json!(body)).map_err(|e| e.to_string())?;
     validate_candidate_evidence_range(&body, 0, body.chars().count())?;
     update_stage(manager, connection, &project_id, &job_id, "CANDIDATE", &now)?;
@@ -5084,6 +5108,7 @@ fn run_chapter_production_inner(
     let validate_audit = |audit_payload: &Value| -> Result<AuditExtraction, String> {
         let mut extraction: AuditExtraction = serde_json::from_value(audit_payload.clone())
             .map_err(|error| format!("B08_AUDIT_INCOMPLETE:{error}"))?;
+        extraction.normalize_opaque_ids();
         validate_audit_completeness(audit_payload, &extraction)?;
         validate_actual_extraction(
             connection,
@@ -7735,17 +7760,19 @@ fn evaluate_stage_step(
         .collect::<BTreeSet<_>>();
     let mut new_proofs = Vec::new();
     for citation in citations {
-        let historical = if let Some(number) = citation.get("sourceChapter") {
-            let Some(source) = historical_sources
+        let source_number = citation["sourceChapter"].as_i64();
+        let historical = historical_sources
+            .iter()
+            .find(|source| source_number == Some(source.chapter_no));
+        // Old prose that is present but was not selected for verification
+        // cannot be used as a current-chapter proof.
+        if historical.is_none()
+            && previous_prose
                 .iter()
-                .find(|source| number.as_i64() == Some(source.chapter_no))
-            else {
-                continue;
-            };
-            Some(source)
-        } else {
-            None
-        };
+                .any(|(number, _)| source_number == Some(*number))
+        {
+            continue;
+        }
         let prose = historical.map_or(body, |source| source.body.as_str());
         let Some(mut proof) =
             grounded_stage_step_parts(prose, &stage.objective, citation, second_look)
@@ -7968,6 +7995,52 @@ struct AuditExtraction {
     /// New fact id -> further open facts with the same value it replaces.
     #[serde(default)]
     canon_duplicate_transitions: BTreeMap<String, Vec<String>>,
+}
+
+/// Round 13 real run: the audit model named an object with spaces
+/// ("TEAC A-3340S") and used it as `subjectId`; the commit contract's opaque
+/// ids forbid whitespace. The id joins the words, the canonical name keeps
+/// the display form, and every later audit derives the same id.
+fn opaque_id(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+/// `objectJson` values that name another entity, made opaque with the rest.
+fn opaque_object_ids(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "objectId",
+        "locationId",
+        "itemId",
+        "relationId",
+        "entityId",
+        "subjectId",
+        "knowerId",
+    ] {
+        if let Some(text) = object.get(key).and_then(Value::as_str) {
+            object.insert(key.into(), json!(opaque_id(text)));
+        }
+    }
+}
+
+impl AuditExtraction {
+    fn normalize_opaque_ids(&mut self) {
+        for item in &mut self.canon_candidates {
+            item.subject_id = opaque_id(&item.subject_id);
+            if let Some(entity) = item.entity_id.as_mut() {
+                *entity = opaque_id(entity);
+            }
+            if let Some(relation) = item.relation_id.as_mut() {
+                *relation = opaque_id(relation);
+            }
+            opaque_object_ids(&mut item.object_json);
+        }
+        for item in &mut self.knowledge_candidates {
+            item.knower_id = opaque_id(&item.knower_id);
+        }
+    }
 }
 
 fn validate_audit_candidate_binding(
@@ -8271,6 +8344,7 @@ fn normalize_audit_model_output(mut payload: Value, body: &str) -> Value {
     ];
     let mut dropped = serde_json::Map::new();
     let mut without_evidence = Vec::new();
+    let mut unsupported_item_facts = BTreeSet::new();
     for (field, required) in candidate_requirements {
         let Some(items) = payload.get_mut(field).and_then(Value::as_array_mut) else {
             continue;
@@ -8293,6 +8367,12 @@ fn normalize_audit_model_output(mut payload: Value, body: &str) -> Value {
                 }
             }
             if !required.iter().all(|key| object.contains_key(*key)) {
+                return false;
+            }
+            if field == "knowledgeCandidates"
+                && object.get("factId").and_then(Value::as_str)
+                    .is_some_and(|fact| unsupported_item_facts.contains(fact))
+            {
                 return false;
             }
             if field == "continuityCandidates" {
@@ -8326,6 +8406,19 @@ fn normalize_audit_model_output(mut payload: Value, body: &str) -> Value {
             let Some(evidence) = object.get("evidence").and_then(normalize_evidence) else {
                 return false;
             };
+            if field == "canonCandidates"
+                && object.get("predicate").and_then(Value::as_str) == Some("owns_item")
+                && object.get("authorityLevel").and_then(Value::as_str) == Some("A")
+                && object.get("objectJson").and_then(|value| value["itemId"].as_str())
+                    .is_some_and(|item| !item.trim().is_empty() && !item.contains(':')
+                        && !evidence["quote"].as_str().is_some_and(|quote| quote.contains(item)))
+            {
+                if let Some(fact) = object.get("factId").and_then(Value::as_str) {
+                    unsupported_item_facts.insert(fact.to_owned());
+                }
+                without_evidence.push(json!({"field":field,"id":object.get("factId"),"reason":"ITEM_MISSING_FROM_QUOTE"}));
+                return false;
+            }
             if evidence.get("rebound").and_then(Value::as_bool) == Some(true) {
                 rebound_evidence += 1;
             }
@@ -8537,6 +8630,23 @@ const MAX_EDITS: usize = 8;
 /// whose replacement adds no model habit (an edit of a quote in `additions`
 /// may), each spliced at its own span; returns the new body and how many
 /// applied.
+fn adjacent_sentence_repeats(body: &str) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for pair in crate::chapter_craft::sentence_spans(body).windows(2) {
+        let first = &body[pair[0].0..pair[0].1];
+        let second = &body[pair[1].0..pair[1].1];
+        let trailing_clause = first
+            .rsplit(['，', '；', '：', ',', ';', ':'])
+            .next()
+            .unwrap_or(first)
+            .trim();
+        if first == second || (second.chars().count() >= 4 && trailing_clause == second) {
+            *counts.entry(second).or_default() += 1;
+        }
+    }
+    counts
+}
+
 fn apply_unique_edits(body: &str, rewrite: &Value, additions: &[String]) -> (String, usize) {
     let mut revised = body.to_string();
     let mut applied = 0;
@@ -8564,7 +8674,15 @@ fn apply_unique_edits(body: &str, rewrite: &Value, additions: &[String]) -> (Str
         if let Some((start, end)) = locate_unique_quote(&revised, quote) {
             let mut chars = revised.chars().collect::<Vec<_>>();
             chars.splice(start..end, replacement.chars());
-            revised = chars.into_iter().collect();
+            let candidate: String = chars.into_iter().collect();
+            let prior_repeats = adjacent_sentence_repeats(&revised);
+            if adjacent_sentence_repeats(&candidate)
+                .into_iter()
+                .any(|(sentence, count)| count > prior_repeats.get(sentence).copied().unwrap_or(0))
+            {
+                continue;
+            }
+            revised = candidate;
             applied += 1;
         }
     }
@@ -11034,6 +11152,36 @@ mod tests {
     }
 
     #[test]
+    fn round133_a_citation_naming_a_chapter_without_prior_text_is_read_from_this_chapter() {
+        // Real run round 13: chapter 4 wrote the refusal and cited it, but
+        // the second look named chapter 1, whose text the check did not
+        // have; the step stayed open and chapter 5 wrote the refusal again.
+        let stage = PlannedStageStep {
+            task_id: "task:required:goal:vol:1:step:1:1:1".into(),
+            objective: "守门人拒绝开门，只重复‘钟停了’".into(),
+            progress: None,
+            recent_unverified_attempts: Vec::new(),
+        };
+        let body = "门上只有一块铁板，上面用粉笔写着：钟停了。沈砚抬手敲了三下。门后那个声音说：“钟停了。”";
+        let citation = json!({"evidenceParts":[{"condition":1,"firstSentence":0,"outcomeSentence":2,
+            "actionQuote":"门上只有一块铁板，上面用粉笔写着：钟停了。",
+            "outcomeQuote":"门后那个声音说：“钟停了。”","sourceChapter":1}]});
+        let proof = evaluate_stage_step(
+            &stage,
+            body,
+            &[],
+            &[],
+            &citation,
+            "chapter:four",
+            "run:look",
+            true,
+        )
+        .unwrap();
+        assert_eq!(proof.status(), "SATISFIED");
+        assert!(proof.has_current_evidence());
+    }
+
+    #[test]
     fn a_comparison_that_proves_different_origins_cannot_complete_a_common_origin_goal() {
         let objective = "陆照比对松脂纽扣和蚀骨粉的纹路，确认二者同源";
         let body = "陆照比对了纽扣背面的刻痕和蚀骨粉纹路，确认二者并非同源。";
@@ -11678,6 +11826,33 @@ mod tests {
             "PLAN_STRATEGY"
         )
         .is_err());
+    }
+
+    #[test]
+    fn round13_audit_entity_ids_with_spaces_are_made_opaque() {
+        // Real run: the audit used "TEAC A-3340S" as subjectId/entityId and
+        // the commit contract rejected the whitespace.
+        let mut extraction: AuditExtraction = serde_json::from_value(json!({
+            "qualityFindings":[],
+            "canonCandidates":[{
+                "factId":"fact:1","subjectId":"TEAC A-3340S","entityId":"TEAC A-3340S",
+                "canonicalName":"TEAC A-3340S","entityType":"OBJECT","predicate":"location",
+                "objectJson":{"locationId":"B-7 密室","placeName":"地下一层"},
+                "authorityLevel":"A","evidence":{"start":0,"end":2,"quote":"你好"}
+            }],
+            "knowledgeCandidates":[],"continuityCandidates":[],
+            "taskProgressCandidates":[],"revealedReservationRefs":[],
+            "evidenceRanges":[],"auditCompleteness":"COMPLETE_WITH_DELTA",
+            "unresolvedHard":false
+        }))
+        .unwrap();
+        extraction.normalize_opaque_ids();
+        let fact = &extraction.canon_candidates[0];
+        assert_eq!(fact.subject_id, "TEAC-A-3340S");
+        assert_eq!(fact.entity_id.as_deref(), Some("TEAC-A-3340S"));
+        assert_eq!(fact.canonical_name.as_deref(), Some("TEAC A-3340S"));
+        assert_eq!(fact.object_json["locationId"], "B-7-密室");
+        assert_eq!(fact.object_json["placeName"], "地下一层");
     }
 
     #[test]
@@ -12534,6 +12709,23 @@ mod tests {
     }
 
     #[test]
+    fn round133_an_edit_that_doubles_the_next_sentence_is_not_applied() {
+        // Real run round 13: a replacement ending in 「下面空着。」 sat right
+        // before the draft's own 「下面空着。」 and the chapter said it twice.
+        let body = "他翻到抄点划的那一页。短长短，停。下面空着。他握着笔停住。";
+        let rewrite = json!({"edits":[
+            {"quote":"他翻到抄点划的那一页。短长短，停。","replacement":"他翻到抄点划的那一页。上面那行记号还在，下面空着。"},
+            {"quote":"他握着笔停住。","replacement":"他握着笔，在空行上停住。"}
+        ]});
+        let (revised, applied) = apply_unique_edits(body, &rewrite, &[]);
+        assert_eq!(applied, 1);
+        assert_eq!(
+            revised,
+            "他翻到抄点划的那一页。短长短，停。下面空着。他握着笔，在空行上停住。"
+        );
+    }
+
+    #[test]
     fn rewrite_edits_that_add_model_habits_are_not_applied() {
         let body = "他没点保存键。门开了。";
         let rewrite = json!({"edits":[
@@ -12580,6 +12772,24 @@ mod tests {
             normalized["normalization"]["droppedCandidates"]["canonCandidates"],
             0
         );
+    }
+
+    #[test]
+    fn audit_drops_authoritative_item_fact_whose_quote_does_not_name_the_item() {
+        let normalized = normalize_audit_model_output(
+            json!({"canonCandidates":[
+                {"factId":"fact:unsupported","subjectId":"吴敏","predicate":"owns_item",
+                 "objectJson":{"itemId":"U盘"},"authorityLevel":"A",
+                 "evidence":{"quote":"我帮你查调职档案。"}},
+                {"factId":"fact:supported","subjectId":"吴敏","predicate":"owns_item",
+                 "objectJson":{"itemId":"U盘"},"authorityLevel":"A",
+                 "evidence":{"quote":"吴敏从口袋里摸出U盘。"}}
+            ]}),
+            "我帮你查调职档案。吴敏从口袋里摸出U盘。",
+        );
+        let facts = normalized["canonCandidates"].as_array().unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["factId"], "fact:supported");
     }
 
     #[test]

@@ -27,6 +27,7 @@ const planningState = computed(() => lifecycle.value?.planningState ?? {})
 const tasks = computed(() => planRoute.value?.tasks ?? [])
 const state = computed(() => store.commandState('volume-build'))
 const closeState = computed(() => store.commandState('volume-close'))
+const directionState = computed(() => store.commandState('volume-retry-direction'))
 const locked = computed(() => detail.value?.volume.status === 'LOCKED')
 const chapterActionsAvailable = computed(() => !!detail.value && !locked.value && detail.value.volume.status !== 'CLOSED' && !workspaceError.value && planRoute.value?.truncated !== true)
 const taskReality = computed(() => planRoute.value?.taskReality ?? [])
@@ -117,6 +118,18 @@ const realityEvidence = (task: Record<string, unknown>) => {
   const value = task.value as Record<string, unknown> | undefined
   const refs = value?.evidenceRefs ?? task.evidenceRefs
   return Array.isArray(refs) && refs.length ? refs.map(ref => String(ref)).join('、') : '尚无证据'
+}
+
+async function retryVolumeDirection() {
+  if (!lifecycle.value?.volumeDirectionRetryAvailable || chapterPlanningBusy(directionState.value.status)) return
+  const id = volumeId.value
+  try {
+    await store.runCommand('volume-retry-direction', {
+      type: 'volume_retry_direction', payload: { volumeId: id },
+    })
+  } finally {
+    if (id === volumeId.value) await loadWorkspace(true)
+  }
 }
 
 async function closeVolume() {
@@ -270,6 +283,9 @@ onUnmounted(() => {
       <div v-if="responsibilities.length" class="section-subgroup" style="margin-top:14px"><strong>未完成的跨卷事项</strong><div class="timeline"><div v-for="item in responsibilities" :key="String(item.threadRef)" class="timeline-item"><div class="timeline-marker">T</div><div><strong>相关剧情线</strong><div class="muted" style="font-size:12px">{{ statusLabel(item.status ?? 'OPEN') }} · 需要在后续卷继续核对</div></div></div></div></div>
       <div v-if="routeReplans.length" class="section-subgroup" style="margin-top:14px"><strong>规划调整记录</strong><div class="timeline"><div v-for="item in routeReplans" :key="String(item.replanId)" class="timeline-item"><div class="timeline-marker">R</div><div><strong>第 {{ String(item.newVersion) }} 次调整 · {{ statusLabel(item.validationStatus ?? 'UNKNOWN') }}</strong><div class="muted" style="font-size:12px">{{ sanitizeProductText(item.reason, '调整原因已记录。') }}</div></div></div></div></div>
       <div class="section-subgroup" style="margin-top:14px"><strong>下一卷交接</strong><div v-if="lifecycle.latestHandoff" class="muted">{{ statusLabel(lifecycle.latestHandoff.handoffStatus ?? 'UNKNOWN') }} · 下一卷安排已记录</div><div v-else class="muted">当前卷尚无交接记录；关闭并满足条件后才可创建。</div></div>
+      <button v-if="lifecycle.volumeDirectionRetryAvailable && directionState.confirmation !== 'pending'" class="btn" type="button"
+        :disabled="chapterPlanningBusy(directionState.status)" @click="performAction(retryVolumeDirection)">重新生成本卷方向</button>
+      <CommandFeedback :state="directionState" @confirm="store.confirmCommandResult('volume-retry-direction')" />
       <CommandFeedback :state="closeState" @confirm="store.confirmCommandResult('volume-close')" />
       <div class="actions" style="margin-top:14px"><button class="btn primary" :disabled="!closeReady || !chapterActionsAvailable || chapterPlanningBusy(closeState.status)" @click="performAction(closeVolume)">生成本卷退出记录并关闭本卷</button><span class="muted" style="font-size:12px">关闭与退出记录会在同一流程中提交；失败会完整回滚。</span></div>
     </section>

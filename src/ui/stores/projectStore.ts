@@ -147,7 +147,7 @@ export const useProjectStore = defineStore('project-projection', () => {
   const globalCommandTypes = new Set(['project_create_from_idea', 'project_create_from_market', 'global_settings_save'])
   const modelBusyCommandTypes = new Set([
     'production_start', 'story_directions_generate', 'pitch_regenerate', 'story_bible_generate',
-    'opening_evaluate', 'book_plan_revise', 'planning_prepare_next_chapter',
+    'opening_evaluate', 'book_plan_revise', 'planning_prepare_next_chapter', 'volume_retry_direction',
   ])
   async function withProjectBusy<T>(work: () => Promise<T>, projectId = currentProjectId.value): Promise<T> {
     if (!projectId) return work()

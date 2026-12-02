@@ -169,6 +169,25 @@ fn tidy_seed(seed: &mut Value, room: i64, bible: &Value) {
             stages.push(stage);
         }
     }
+    let mut earlier_steps = Vec::<String>::new();
+    for stage in stages.iter_mut() {
+        if let Some(steps) = stage.get_mut("steps").and_then(Value::as_array_mut) {
+            steps.retain(|step| {
+                let current = text(step);
+                let pairs = crate::chapter_craft::telling_pairs(current);
+                !earlier_steps.iter().any(|earlier| {
+                    earlier == current || crate::craft_plan::nearly_repeats(earlier, &pairs)
+                })
+            });
+            earlier_steps.extend(
+                steps
+                    .iter()
+                    .map(text)
+                    .filter(|step| !step.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
     // VD-1j (real run round 22): a person outside the bible is new cast.
     let known = known_names(bible);
     if !known.is_empty() {
@@ -1116,7 +1135,6 @@ fn run_direction(
                "sentences":crate::chapter_craft::numbered_body_sentences(text(&chapter["body"]))})
         })
         .collect::<Vec<_>>();
-    let pressure_repair_attempted = Cell::new(false);
     let accepted_repair_run = Cell::new(None);
     let accept = |mut direction: Value, lenient: bool| {
         tidy(&mut direction, &input);
@@ -1138,16 +1156,26 @@ fn run_direction(
                 .flatten()
                 .find(|seed| seed["volumeNo"] == 1);
             if let Some(stages) = first.and_then(|seed| seed["stages"].as_array_mut()) {
-                // Review 2026-11-27: one repair a run, whatever its round; a
-                // gap it leaves, or one in a later round, goes back to the
-                // planner.
-                if let Some(gap) = pressure_shortfall(stages, antagonist)
-                    .filter(|gap| gap.problem == found[0])
-                    .filter(|_| !pressure_repair_attempted.replace(true))
+                // Round 14 real run: regenerating the direction for a
+                // continuation finding replaced the repaired stages, and the
+                // one-repair budget then failed the setup on a gap it had
+                // already closed. Each candidate direction gets one repair;
+                // a gap the repair cannot close still goes to the planner.
+                if let Some(gap) =
+                    pressure_shortfall(stages, antagonist).filter(|gap| gap.problem == found[0])
                 {
+                    // The repair run is keyed by the stages it sees: a
+                    // regenerated direction gets a fresh repair, while the
+                    // same direction replays the recorded one.
+                    let digest = crate::hash::sha256_canonical(&json!(stages))
+                        .map_err(|error| error.to_string())?;
                     let repair = ModelRunSpec {
                         capability: REPAIR_BOOK_PRESSURE.into(),
-                        ..crate::production::follow_up_spec(&spec, ":pressure-repair", 1)?
+                        ..crate::production::follow_up_spec(
+                            &spec,
+                            &format!(":pressure-repair:{digest}"),
+                            1,
+                        )?
                     };
                     let (run_id, outcome) =
                         crate::production::execute_production_model_with_profile_recorded(
@@ -2285,8 +2313,9 @@ mod tests {
 
     #[test]
     fn round130_a_pressure_gap_the_repair_cannot_close_goes_back_to_the_planner() {
-        // Review 2026-11-27: a repair that did not take, or a gap in a later
-        // round, failed the setup at once with rounds left.
+        // Round 14: each candidate direction gets one repair; a repair that
+        // cannot close the gap still goes back to the planner, and the setup
+        // fails once the rounds are spent.
         use crate::project_db::{paths::AppPaths, ProjectManager};
 
         let mut original = direction();
@@ -2317,6 +2346,10 @@ mod tests {
         assert!(failed.starts_with("反派裴砚舟只在"), "{failed}");
         let calls = gateway.calls.lock().unwrap();
         let count = |name: &str| calls.iter().filter(|(called, _)| called == name).count();
+        // The repair run is keyed by the stages it reads: the fixture replies
+        // with the same direction every round, so later rounds replay the one
+        // recorded repair. A regenerated direction gets its own repair; either
+        // way the gap goes back to the planner.
         assert_eq!(count("REPAIR_BOOK_PRESSURE"), 1);
         assert!(count(PLAN_BOOK_DIRECTION) > 1);
         assert!(calls.iter().any(|(name, input)| name == PLAN_BOOK_DIRECTION
@@ -2375,6 +2408,33 @@ mod tests {
             "openingQuote":"陆照翻开账本","reason":"x".repeat(400)
         }]});
         crate::model_output::check(CHECK_BOOK_CONTINUATION, &reply).unwrap();
+    }
+
+    #[test]
+    fn round133_a_later_step_that_restates_an_earlier_one_is_dropped() {
+        // Real run round 13: stage 2 opened with stage 1's third and fourth
+        // steps reworded, and chapter 10 found again what chapter 7 found.
+        let mut direction = direction();
+        let stages = &mut direction["volumeIntentSeeds"][0]["stages"];
+        stages[0]["steps"] = json!([
+            "陆照翻开旧账本",
+            "吴敏确认饮水机主板是灰度覆写调用源",
+            "赵工交出最短胶片，边缘有桂花糕锡纸压痕"
+        ]);
+        stages[1]["steps"] = json!([
+            "吴敏识别出灰度覆写调用源IP指向饮水机主板",
+            "赵工取出最短胶片，胶片边缘有桂花糕锡纸压痕",
+            "穹顶积尘震落，露出旧通风口",
+            "通风口内壁刻满摩斯密码"
+        ]);
+        stages[2]["steps"] = json!(["柳漪当众拿出原件", "裴砚舟认下改约", "陆照签下新约"]);
+        tidy(&mut direction, &direction_input());
+        let stages = &direction["volumeIntentSeeds"][0]["stages"];
+        assert_eq!(stages[0]["steps"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            stages[1]["steps"],
+            json!(["穹顶积尘震落，露出旧通风口", "通风口内壁刻满摩斯密码"])
+        );
     }
 
     #[test]

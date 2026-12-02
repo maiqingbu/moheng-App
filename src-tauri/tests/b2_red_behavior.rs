@@ -530,13 +530,13 @@ impl ProductionModelGateway for BehaviorGateway {
                     change();
                 }
                 let room = input["volume"]["chapters"].as_i64().unwrap();
-                let stage = |goal: &str, chapters: i64| json!({"goal":goal,"pressure":"旧秩序的人抢先烧掉账页","cast":[],"turn":"账本的主人现身","estimatedChapters":chapters,"steps":["先找线人","再查底册","最后对质"]});
+                let stage = |goal: &str, chapters: i64, steps: [&str; 3]| json!({"goal":goal,"pressure":"旧秩序的人抢先烧掉账页","cast":[],"turn":"账本的主人现身","estimatedChapters":chapters,"steps":steps});
                 let mut direction = json!({
                     "description":"林舟离开县城，去府城追查账本的来路",
                     "stages":[
-                        stage("林舟进府城找到当年的账房", room / 3),
-                        stage("林舟拿到账本的底册", room / 3),
-                        stage("林舟当堂对质", room - 2 * (room / 3))
+                        stage("林舟进府城找到当年的账房", room / 3, ["先找线人","再查底册","最后对质"]),
+                        stage("林舟拿到账本的底册", room / 3, ["找到借契","追回原印","辨出欠款人"]),
+                        stage("林舟当堂对质", room - 2 * (room / 3), ["证人改口","县令认账","商号撤诉"])
                     ],
                     "climax":"林舟在府衙当堂对质"
                 });
@@ -556,7 +556,7 @@ fn direction_reply(input: &Value) -> Value {
     let room = input["firstVolume"]["chaptersAfterOpening"]
         .as_i64()
         .unwrap();
-    let stage = |goal: &str, chapters: i64| json!({"goal":goal,"pressure":"旧秩序的人抢先烧掉账页","cast":[],"turn":"缺页的主人现身","estimatedChapters":chapters,"steps":["先找线人","再查底册","最后对质"]});
+    let stage = |goal: &str, chapters: i64, steps: [&str; 3]| json!({"goal":goal,"pressure":"旧秩序的人抢先烧掉账页","cast":[],"turn":"缺页的主人现身","estimatedChapters":chapters,"steps":steps});
     json!({
         "protagonistMacroDirection":"林舟从躲债的学徒走到替全城重算旧账的人",
         "mustAchieve":[{"volumeNo":1,"description":"林舟找回失踪账本的缺页"}],
@@ -564,9 +564,9 @@ fn direction_reply(input: &Value) -> Value {
         "majorMysteryGoals":[{"layer":1,"answerInVolume":1,"description":"缺页记的是谁的债"}],
         "futureReservations":[{"description":"账本的来源","notBeforeVolumeNo":2}],
         "volumeIntentSeeds":[{"volumeNo":1,"description":"追回缺页，逼出改账的人","stages":[
-            stage("林舟查清缺页落在谁手里", room / 3),
-            stage("林舟拿到改账的证据", room / 3),
-            stage("林舟当众对账", room - 2 * (room / 3))
+            stage("林舟查清缺页落在谁手里", room / 3, ["先找线人","再查底册","最后对质"]),
+            stage("林舟拿到改账的证据", room / 3, ["取得商队凭据","核验押印","确认守库人"]),
+            stage("林舟当众对账", room - 2 * (room / 3), ["请来邻村证人","追回被扣货物","解除林家债约"])
         ],"climax":"林舟在城门口当众对账"}]
     })
 }
@@ -2340,6 +2340,71 @@ fn insert_volume_two(state: &KernelState, project_id: &str) -> String {
     )
     .unwrap();
     volume_id
+}
+
+#[test]
+fn vd2_retries_an_opened_handoff_without_replaying_the_handoff() {
+    use ai_novel_production_system_core::commands::query_volume_lifecycle_impl;
+    use ai_novel_production_system_core::repositories::volume_lifecycle::VolumeLifecycleRepository;
+
+    let (state, _temp, _gateway) = state_with(true, false);
+    let (project, _) = create_approved_book_plan(&state);
+    let volume = insert_volume_two(&state, &project);
+    let connection = state.manager.open(&project, "", NOW).unwrap();
+    let previous = connection
+        .query_row(
+            "SELECT volume_id FROM volumes WHERE project_id=?1 AND volume_no=1",
+            [&project],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    VolumeLifecycleRepository::record_handoff(
+        &connection,
+        "handoff:vd2:retry",
+        &project,
+        &previous,
+        &volume,
+        "fixture:exit",
+        "[]",
+        "fixture:handoff:receipt",
+        NOW,
+    )
+    .unwrap();
+    drop(connection);
+    // The handoff normally installs a provisional intent and route in its
+    // transaction. Give the fixture that same pre-retry state.
+    for (id, kind) in [
+        ("vd2:template-intent", "planning_create_volume_intent"),
+        ("vd2:template-route", "planning_create_volume_plan"),
+    ] {
+        command(&state, &project, id, kind, json!({"volumeId":volume}));
+    }
+    let projection = || {
+        query_volume_lifecycle_impl(
+            &state,
+            json!({
+                "projectId":project,"volumeId":volume
+            }),
+        )
+        .unwrap()
+    };
+
+    assert_eq!(projection()["volumeDirectionRetryAvailable"], true);
+    let request = json!({
+        "type":"volume_retry_direction","projectId":project,"commandId":"vd2:operator-retry",
+        "idempotencyKey":"vd2:operator-retry:key","expectedRevision":revision(&state, &project),
+        "requestedAt":NOW,"payload":{"volumeId":volume}
+    });
+    let retry = execute_command_impl(&state, request.clone()).unwrap();
+    assert_eq!(retry["volumeDirection"], "PLANNED");
+    let replayed = execute_command_impl(&state, request).unwrap();
+    assert!(retry["receiptId"].is_string());
+    assert_eq!(replayed["receiptId"], retry["receiptId"]);
+    assert_eq!(projection()["volumeDirectionRetryAvailable"], false);
+    assert_eq!(
+        projection()["latestHandoff"]["handoffId"],
+        "handoff:vd2:retry"
+    );
 }
 
 #[test]

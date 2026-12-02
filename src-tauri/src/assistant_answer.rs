@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 pub const PLAN_ASSISTANT_QUERY: &str = "PLAN_ASSISTANT_QUERY";
 pub const COMPOSE_ASSISTANT_ANSWER: &str = "COMPOSE_ASSISTANT_ANSWER";
+pub const CHECK_ASSISTANT_ANSWER: &str = "CHECK_ASSISTANT_ANSWER";
 
 /// The most steps the first plan may hold.
 pub const MAX_PLANNED_STEPS: usize = 5;
@@ -90,8 +91,8 @@ pub const PLANNER_MENU: &[MenuItem] = &[
     item("query_mysteries", "open mysteries", &["references"], &[]),
     item(
         "query_task_states",
-        "progress of the volume's planned tasks",
-        &["volumeId"],
+        "progress of the work's planned tasks",
+        &[],
         &[],
     ),
     item(
@@ -208,9 +209,12 @@ pub fn checked_plan(
         let mut input = serde_json::Map::new();
         for key in item.inputs {
             let value = &step["input"][*key];
+            let list = matches!(*key, "entityIds" | "references");
             let accepted = match value {
-                Value::String(single) if directory.knows(key, single) => Some(json!(single)),
-                Value::Array(items) => {
+                Value::String(single) if !list && directory.knows(key, single) => {
+                    Some(json!(single))
+                }
+                Value::Array(items) if list => {
                     let ids = items
                         .iter()
                         .filter_map(Value::as_str)
@@ -263,13 +267,30 @@ pub struct AnswerSentence {
 pub fn grounded_answer(
     reply: &Value,
     available: &BTreeSet<String>,
+    verification: &Value,
     conflicting: bool,
 ) -> (Vec<AnswerSentence>, SupportStatus) {
+    let mut decisions = std::collections::BTreeMap::new();
+    for review in verification["decisions"].as_array().into_iter().flatten() {
+        if let Some(index) = review["index"].as_u64() {
+            let decision = review["support"].as_str().unwrap_or("UNSUPPORTED");
+            decisions
+                .entry(index)
+                .and_modify(|previous| *previous = "UNSUPPORTED")
+                .or_insert(decision);
+        }
+    }
     let sentences = reply["sentences"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|sentence| {
+        .take(6)
+        .enumerate()
+        .filter_map(|(index, sentence)| {
+            let support = decisions.get(&(index as u64)).copied()?;
+            if !matches!(support, "SUPPORTED" | "INFERRED") {
+                return None;
+            }
             let text = sentence["text"].as_str()?.trim();
             let sources = sentence["sources"]
                 .as_array()
@@ -282,7 +303,7 @@ pub fn grounded_answer(
             (!text.is_empty() && !sources.is_empty()).then(|| AnswerSentence {
                 text: text.into(),
                 sources,
-                inferred: sentence["inferred"].as_bool().unwrap_or(false),
+                inferred: support == "INFERRED" || sentence["inferred"].as_bool().unwrap_or(false),
             })
         })
         .collect::<Vec<_>>();
@@ -313,8 +334,14 @@ pub fn result_prompt_view(
     } else {
         text
     };
+    let visible_sources = source_refs
+        .iter()
+        .filter(|source| {
+            !cut || serde_json::to_string(source).is_ok_and(|encoded| shown.contains(&encoded))
+        })
+        .collect::<Vec<_>>();
     json!({
-        "callId":call_id,"capabilityId":capability_id,"sourceRefs":source_refs,
+        "callId":call_id,"capabilityId":capability_id,"sourceRefs":visible_sources,
         "result":shown,"partial":cut || truncated
     })
 }
@@ -334,15 +361,24 @@ pub fn is_empty_result(result: &Value) -> bool {
 /// The steps the configured model plans for `question` over the planner
 /// menu, checked; `earlier` holds the results of a first round when this
 /// is the follow-up round.
-pub fn plan_with_model(
-    state: &crate::commands::KernelState,
-    project_id: &str,
+pub fn plan_with_model_in_session(
+    session: &crate::assistant_intent::AssistantModelSession<'_>,
+    question: &str,
+    directory: &Directory,
+    earlier: Option<&[Value]>,
+) -> Result<Vec<PlannedCall>, String> {
+    plan_with_model_using(question, directory, earlier, session.now(), |key, input| {
+        session.run(PLAN_ASSISTANT_QUERY, key, input)
+    })
+}
+
+fn plan_with_model_using(
     question: &str,
     directory: &Directory,
     earlier: Option<&[Value]>,
     now: &str,
+    run: impl FnOnce(String, Value) -> Result<(Value, String), String>,
 ) -> Result<Vec<PlannedCall>, String> {
-    let gateway: &dyn crate::production::ProductionModelGateway = state.production_gateway.as_ref();
     let (round, limit) = match earlier {
         Some(_) => ("follow-up", MAX_FOLLOW_UP_STEPS),
         None => ("first", MAX_PLANNED_STEPS),
@@ -359,49 +395,119 @@ pub fn plan_with_model(
     if let Some(earlier) = earlier {
         input["earlierResults"] = json!(earlier);
     }
-    let (reply, _) = crate::assistant_intent::run_assistant_model(
-        state,
-        gateway,
-        project_id,
-        PLAN_ASSISTANT_QUERY,
+    let (reply, _) = run(
         format!("assistant-plan:{round}:{}:{now}", &digest[..16]),
         input,
-        now,
     )?;
     checked_plan(&reply, directory, limit)
 }
 
 /// The configured model's answer to `question` from `results` (each from
 /// `result_prompt_view`), as its raw reply.
-pub fn compose_with_model(
-    state: &crate::commands::KernelState,
-    project_id: &str,
+pub fn compose_with_model_in_session(
+    session: &crate::assistant_intent::AssistantModelSession<'_>,
+    question: &str,
+    results: &[Value],
+) -> Result<Value, String> {
+    compose_with_model_using(question, results, session.now(), |key, input| {
+        session.run(COMPOSE_ASSISTANT_ANSWER, key, input)
+    })
+}
+
+fn compose_with_model_using(
     question: &str,
     results: &[Value],
     now: &str,
+    run: impl FnOnce(String, Value) -> Result<(Value, String), String>,
 ) -> Result<Value, String> {
-    let gateway: &dyn crate::production::ProductionModelGateway = state.production_gateway.as_ref();
     let digest = crate::hash::sha256_canonical(&json!({"question":question,"results":results}))
         .map_err(|error| error.to_string())?;
-    let (reply, _) = crate::assistant_intent::run_assistant_model(
-        state,
-        gateway,
-        project_id,
-        COMPOSE_ASSISTANT_ANSWER,
+    let (reply, _) = run(
         format!("assistant-answer:{}:{now}", &digest[..16]),
         json!({
             "question":question,
             "questionTrustBoundary":crate::assistant_intent::QUESTION_TRUST_BOUNDARY,
             "results":results,
         }),
-        now,
     )?;
     Ok(reply)
+}
+
+/// Ask a separate model invocation to check each proposed sentence against
+/// the bounded results it cites. Missing, conflicting or malformed decisions
+/// leave the sentence unverified.
+pub fn verify_with_model_in_session(
+    session: &crate::assistant_intent::AssistantModelSession<'_>,
+    question: &str,
+    results: &[Value],
+    reply: &Value,
+    available: &BTreeSet<String>,
+) -> Result<Value, String> {
+    verify_with_model_using(
+        question,
+        results,
+        reply,
+        available,
+        session.now(),
+        |key, input| session.run(CHECK_ASSISTANT_ANSWER, key, input),
+    )
+}
+
+fn verify_with_model_using(
+    question: &str,
+    results: &[Value],
+    reply: &Value,
+    available: &BTreeSet<String>,
+    now: &str,
+    run: impl FnOnce(String, Value) -> Result<(Value, String), String>,
+) -> Result<Value, String> {
+    let candidates = reply["sentences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(6)
+        .enumerate()
+        .filter_map(|(index, sentence)| {
+            let text = sentence["text"].as_str()?.trim();
+            let sources = sentence["sources"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|source| available.contains(*source))
+                .collect::<Vec<_>>();
+            (!text.is_empty() && !sources.is_empty()).then(|| {
+                json!({
+                    "index":index,"text":text,"sources":sources
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return Ok(json!({"decisions":[]}));
+    }
+    let input = json!({
+        "question":question,"candidates":candidates,"results":results,
+        "questionTrustBoundary":crate::assistant_intent::QUESTION_TRUST_BOUNDARY,
+    });
+    let digest = crate::hash::sha256_canonical(&input).map_err(|error| error.to_string())?;
+    let (verification, _) = run(format!("assistant-verify:{}:{now}", &digest[..16]), input)?;
+    Ok(verification)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p5_task_state_menu_matches_the_global_task_capability() {
+        let item = PLANNER_MENU
+            .iter()
+            .find(|item| item.capability_id == "query_task_states")
+            .expect("query_task_states menu item");
+        assert!(!item.inputs.contains(&"volumeId"));
+        assert!(item.required.is_empty());
+        assert!(!item.answers.contains("volume"));
+    }
 
     fn directory() -> Directory {
         Directory {
@@ -455,25 +561,51 @@ mod tests {
             {"text":"他明天就会揭穿。","sources":[]},
             {"text":"他是卧底。","sources":["fact:404"]}
         ]});
-        let (sentences, status) = grounded_answer(&reply, &available, false);
+        let verified = json!({"decisions":[
+            {"index":0,"support":"SUPPORTED"},{"index":1,"support":"INFERRED"}
+        ]});
+        let (sentences, status) = grounded_answer(&reply, &available, &verified, false);
         assert_eq!(sentences.len(), 2);
         assert_eq!(sentences[0].sources, ["fact:2"]);
         assert_eq!(status, SupportStatus::INFERRED);
         let (_, status) = grounded_answer(
             &json!({"sentences":[{"text":"x","sources":["fact:2"]}]}),
             &available,
+            &verified,
             false,
         );
         assert_eq!(status, SupportStatus::SUPPORTED);
         let (_, status) = grounded_answer(
             &json!({"sentences":[{"text":"x","sources":["fact:2"]}]}),
             &available,
+            &verified,
             true,
         );
         assert_eq!(status, SupportStatus::CONFLICTING);
-        let (none, status) = grounded_answer(&json!({"sentences":[]}), &available, false);
+        let (none, status) =
+            grounded_answer(&json!({"sentences":[]}), &available, &verified, false);
         assert!(none.is_empty());
         assert_eq!(status, SupportStatus::INSUFFICIENT);
+    }
+
+    #[test]
+    fn a_chapter_query_requires_a_scalar_chapter_id() {
+        let reply = json!({"steps":[
+            {"capabilityId":"query_events","input":{"chapterId":["chapter:3"]}}
+        ]});
+        assert!(checked_plan(&reply, &directory(), 4).is_err());
+    }
+
+    #[test]
+    fn a_record_id_by_itself_does_not_verify_a_model_claim() {
+        let available = BTreeSet::from(["fact:1".to_string()]);
+        let reply = json!({"sentences":[
+            {"text":"林舟已经离开听雨镇。","sources":["fact:1"],"inferred":false}
+        ]});
+        assert_ne!(
+            grounded_answer(&reply, &available, &json!({"decisions":[]}), false).1,
+            SupportStatus::SUPPORTED
+        );
     }
 
     #[test]

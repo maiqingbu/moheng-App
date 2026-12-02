@@ -43,4 +43,24 @@ describe('助手按查到的记录回答', () => {
     expect(dock).toContain('presentation.steps')
     expect(dock).not.toContain("'已完成当前记录核对'")
   })
+
+  it('Given 所有可规划能力 When 展示 Then 每步都有中文步骤名而不是兜底文案', () => {
+    const capabilityIds = [
+      'query_canon', 'query_relations', 'query_knowledge', 'query_events', 'query_evidence',
+      'query_obligations', 'query_foreshadows', 'query_mysteries', 'query_task_states',
+      'query_volume_progress', 'query_plan_route', 'diagnose_planning_constraints',
+      'diagnose_knowledge_event', 'diagnose_canon_evidence', 'query_project_meta',
+      'query_continuity', 'query_context_manifest',
+    ]
+    const view = presentAssistantSession({
+      plan: { steps: capabilityIds.map((capabilityId, index) => ({ stepId: `step:${index + 1}`, capabilityId })) },
+      calls: [],
+      evidenceLedger: [],
+      receipt: {},
+      finding: { supportStatus: 'INSUFFICIENT', claim: '现有作品记录里查不到能回答这个问题的内容。' },
+      answer: { planner: 'MODEL', sentences: [] },
+    } as never)
+    expect(view.steps).toHaveLength(capabilityIds.length)
+    expect(view.steps).not.toContain('查作品记录')
+  })
 })

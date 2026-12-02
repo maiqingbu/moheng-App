@@ -15,6 +15,7 @@ const NOW: &str = "2026-11-27T00:00:00Z";
 /// follow-up round, and answers with a sentence citing `cited`.
 struct AnswerGateway {
     cited: &'static str,
+    verdict: Option<&'static str>,
     calls: Mutex<Vec<(String, Value)>>,
 }
 
@@ -36,11 +37,17 @@ impl ProductionModelGateway for AnswerGateway {
             "CLASSIFY_ASSISTANT_INTENT" => {
                 json!({"intent":"CONTINUITY","subjects":[],"attribute":null})
             }
+            "PLAN_ASSISTANT_QUERY" if self.verdict.is_some() => json!({"steps":[
+                {"capabilityId":"query_canon","input":{"entityIds":["玉符"]}}
+            ]}),
             "PLAN_ASSISTANT_QUERY" if input.get("earlierResults").is_none() => json!({"steps":[
                 {"capabilityId":"query_foreshadows","input":{}},
                 {"capabilityId":"run_sql","input":{"sql":"DROP TABLE chapters"}}
             ]}),
             "PLAN_ASSISTANT_QUERY" => json!({"steps":[]}),
+            "CHECK_ASSISTANT_ANSWER" => json!({"decisions":[
+                {"index":0,"support":self.verdict.unwrap()}
+            ]}),
             "COMPOSE_ASSISTANT_ANSWER" => json!({"sentences":[
                 {"text":"玉符那条伏笔第 8 章前要回收。","sources":[self.cited]}
             ]}),
@@ -51,13 +58,33 @@ impl ProductionModelGateway for AnswerGateway {
 }
 
 fn ask(cited: &'static str) -> (Value, Vec<(String, Value)>) {
+    ask_with_record(cited, None)
+}
+
+fn ask_with_record(
+    cited: &'static str,
+    verdict: Option<&'static str>,
+) -> (Value, Vec<(String, Value)>) {
     let temp = tempfile::tempdir().unwrap();
     let gateway = Arc::new(AnswerGateway {
         cited,
+        verdict,
         calls: Mutex::new(Vec::new()),
     });
     let state = KernelState::with_production_gateway(AppPaths::new(temp.path()), gateway.clone());
-    drop(state.manager.create("p1", "助手", NOW).unwrap());
+    let connection = state.manager.create("p1", "助手", NOW).unwrap();
+    if verdict.is_some() {
+        connection.execute(
+            "INSERT INTO canon_entities(entity_id,project_id,canonical_name,entity_type,created_at,updated_at)
+             VALUES ('玉符','p1','玉符','OBJECT',?1,?1)", [NOW],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO canon_facts(fact_id,project_id,subject_id,predicate,object_json,authority_level,created_at,updated_at)
+             VALUES ('fact:token','p1','玉符','status',?1,'A',?2,?2)",
+            [r#"{"status":"已回收"}"#, NOW],
+        ).unwrap();
+    }
+    drop(connection);
     let session = support_session_impl(
         &state,
         json!({"projectId":"p1","question":"还有哪些伏笔没回收？","mode":"DIAGNOSE","entityIds":[],"references":[],"requestedAt":NOW}),
@@ -109,4 +136,14 @@ fn round130_an_answer_resting_on_nothing_returned_says_so_instead_of_repeating_t
         );
         assert_eq!(session["answer"]["sentences"], json!([]));
     }
+}
+
+#[test]
+fn a_separate_verification_rejects_a_draft_that_disagrees_with_its_returned_record() {
+    let (session, calls) = ask_with_record("fact:token", Some("UNSUPPORTED"));
+    assert!(calls
+        .iter()
+        .any(|(capability, _)| capability == "CHECK_ASSISTANT_ANSWER"));
+    assert_eq!(session["finding"]["supportStatus"], "INSUFFICIENT");
+    assert_eq!(session["answer"]["sentences"], json!([]));
 }
