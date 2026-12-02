@@ -4334,6 +4334,12 @@ fn run_chapter_production_inner(
             &chapter_history.bodies,
             &body,
         ));
+        // Owner decision 2026-12-02: prop locations and reused phrases are
+        // fixed by this chapter's rewrite, not only recorded by the audit.
+        leading_findings.extend(crate::advisory_diagnostics::rewrite_findings(
+            &chapter_history.bodies,
+            &body,
+        ));
         // QC-1 (owner decision 2026-10-30): an object or detail written past
         // its allowance is worded differently from there on.
         let (mut detail_findings, mut running_details) = match &craft_writing {

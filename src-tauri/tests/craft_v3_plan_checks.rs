@@ -655,3 +655,13 @@ fn check_plan_rejects_an_impossible_layout_number() {
         "B08_PLAN_LAYOUT_CONFLICT"
     );
 }
+
+/// Owner decision 2026-12-02: an appointment the next plan drops is sent
+/// back so the planner can fulfil or defer it.
+#[test]
+fn promise_feedback_lists_the_unfulfilled_appointment() {
+    let detail = "上一章结尾约定「三点五十」相关行动，本章计划没有出现该时间";
+    let feedback = plan_feedback(&format!("B08_PLAN_PROMISE:{detail}")).unwrap();
+    assert_eq!(feedback["rejectedFor"], "B08_PLAN_PROMISE");
+    assert_eq!(feedback["problems"][0], detail);
+}

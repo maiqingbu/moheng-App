@@ -7814,6 +7814,17 @@ fn compile_current_chapter_plan(
     if planner.capability() == crate::craft_plan::PLAN_CHAPTER_CRAFT {
         history.extend_continuation_input(&mut planning_input);
     }
+    let thread_values =
+        serde_json::to_value(&context_input.continuity_threads).unwrap_or(Value::Null);
+    let mut ledger = crate::advisory_diagnostics::state_ledger(&history.bodies);
+    ledger["threads"] = crate::advisory_diagnostics::thread_summaries(
+        thread_values
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    )
+    .into();
+    planning_input["stateLedger"] = ledger;
     let triggered_threads = context_input
         .continuity_threads
         .iter()
@@ -7892,6 +7903,18 @@ fn compile_current_chapter_plan(
             &plan,
             horizon_capacity,
         ))?;
+        if let Some(body) = planning_input["recentCommittedProse"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|item| item["body"].as_str())
+        {
+            let promise = crate::advisory_diagnostics::promise_problems(&[body.to_owned()], &plan);
+            soft(if promise.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("B08_PLAN_PROMISE:{}", promise.join("；")))
+            })?;
+        }
         soft(planner.check_r1(|| {
             if enforces_length {
                 crate::chapter_craft::check_plan(&plan, length_range, &history.recent)

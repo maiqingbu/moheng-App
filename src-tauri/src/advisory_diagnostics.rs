@@ -1,10 +1,10 @@
 //! Read-only prose diagnostics.
 //!
-//! These checks record what a chapter got wrong without changing the chapter:
-//! the findings are stored in the job checkpoint under
-//! `craft_skills.advisoryDiagnostics` and are never read by the rewrite loop
-//! or the commit gate.  They exist so the next real run can measure how often
-//! a deterministic rule catches the defects the sampled continuity review
+//! The audit records their findings in the job checkpoint under
+//! `craft_skills.advisoryDiagnostics`; the prop-location and phrase checks
+//! also feed the rewrite as leading findings, but none of them blocks a
+//! chapter.  They exist so the next real run can measure how often a
+//! deterministic rule catches the defects the sampled continuity review
 //! missed, before any of the rules is allowed to block a chapter.
 //!
 //! The four checks are deliberately conservative:
@@ -481,6 +481,168 @@ fn promise_findings(prior_bodies: &[String], plan: &Value) -> Vec<Value> {
     findings
 }
 
+/// Explicit promises in the latest committed chapter that the next plan
+/// does not mention; checked before writing so the planner can fulfil or
+/// defer them instead of letting the appointment disappear.
+pub(crate) fn promise_problems(prior_bodies: &[String], plan: &Value) -> Vec<String> {
+    promise_findings(prior_bodies, plan)
+        .into_iter()
+        .filter_map(|finding| finding["detail"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The latest explicit `HH:MM` clock in a body, if any.
+fn latest_clock(body: &str) -> Option<String> {
+    let chars = body.chars().collect::<Vec<_>>();
+    let mut latest = None;
+    let mut index = 0;
+    while index + 4 < chars.len() {
+        if chars[index].is_ascii_digit() {
+            let start = index;
+            let mut cursor = index;
+            while cursor < chars.len() && chars[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor - start <= 2
+                && cursor < chars.len()
+                && (chars[cursor] == ':' || chars[cursor] == '：')
+            {
+                let minute_start = cursor + 1;
+                let mut end = minute_start;
+                while end < chars.len() && chars[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end - minute_start == 2 {
+                    let hour = chars[start..cursor]
+                        .iter()
+                        .collect::<String>()
+                        .parse::<u32>();
+                    let minute = chars[minute_start..end]
+                        .iter()
+                        .collect::<String>()
+                        .parse::<u32>();
+                    if let (Ok(hour), Ok(minute)) = (hour, minute) {
+                        if hour < 24 && minute < 60 {
+                            latest = Some(format!("{hour:02}:{minute:02}"));
+                        }
+                    }
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    latest
+}
+
+/// Objects still at their latest hiding place after the committed chapters.
+fn open_objects(prior_bodies: &[String]) -> Vec<Value> {
+    let mut ledger: Vec<(&'static str, String, String)> = Vec::new();
+    for prior in prior_bodies.iter().rev() {
+        for sentence in sentences(prior) {
+            let Some(object) = object_in(sentence) else {
+                continue;
+            };
+            if let Some(location) = placement(sentence, object) {
+                ledger.retain(|(known, _, _)| *known != object);
+                ledger.push((object, location, sentence.to_owned()));
+            } else if let Some(location) = retrieval(sentence, object) {
+                if let Some(index) = ledger.iter().position(|(known, placed, _)| {
+                    *known == object && locations_match(placed, &location)
+                }) {
+                    ledger.remove(index);
+                }
+            }
+        }
+    }
+    ledger
+        .into_iter()
+        .take(6)
+        .map(|(object, location, quote)| {
+            json!({
+                "name": object,
+                "location": location,
+                "quote": quote.chars().take(160).collect::<String>()
+            })
+        })
+        .collect()
+}
+
+/// A derived cross-chapter ledger for the planner: the latest clock in the
+/// newest committed chapter and the objects still at their hiding place.
+/// It is rebuilt from committed prose, not persisted as a second authority.
+pub(crate) fn state_ledger(prior_bodies: &[String]) -> Value {
+    json!({
+        "version": 1,
+        "clock": prior_bodies.first().and_then(|body| latest_clock(body)),
+        "openObjects": open_objects(prior_bodies),
+        "markers": prior_bodies.first().map(|body| state_markers(body)).unwrap_or_default(),
+        "threads": [],
+        "hint": "本章从 clock 之后继续；取出 openObjects 里的物件时写清从原处取回；markers 是最近的状态变化，threads 是未收束的伏笔，必须继续推进或明确保留。"
+    })
+}
+
+const STATE_NOUNS: [&str; 5] = ["裂纹", "裂缝", "纹路", "印记", "刻度"];
+const STATE_PROGRESSIONS: [&str; 8] = [
+    "指节", "指根", "蔓延", "扩大", "加深", "退至", "停在", "永久",
+];
+
+/// The newest chapter's explicit state changes, such as where the crack has
+/// reached.  The planner gets them so the next chapter continues the same
+/// progression instead of resetting it.
+fn state_markers(body: &str) -> Vec<Value> {
+    let mut markers = Vec::new();
+    for sentence in sentences(body) {
+        if markers.len() >= 3 {
+            break;
+        }
+        let Some(noun) = STATE_NOUNS.iter().find(|noun| sentence.contains(**noun)) else {
+            continue;
+        };
+        if !STATE_PROGRESSIONS
+            .iter()
+            .any(|token| sentence.contains(*token))
+        {
+            continue;
+        }
+        markers.push(json!({
+            "name": noun,
+            "value": sentence.chars().take(120).collect::<String>(),
+            "quote": sentence
+        }));
+    }
+    markers
+}
+
+/// Active continuity threads with their authority and first evidence quote,
+/// so the planner sees abstract foreshadowing without a second ledger.
+pub(crate) fn thread_summaries(threads: &[Value]) -> Vec<Value> {
+    threads
+        .iter()
+        .filter(|thread| {
+            matches!(thread["authorityLevel"].as_str(), Some("A" | "B"))
+                && !matches!(
+                    thread["status"].as_str(),
+                    Some("RESOLVED" | "CLOSED" | "RETIRED" | "DISMISSED")
+                )
+        })
+        .take(5)
+        .map(|thread| {
+            json!({
+                "threadId": thread["threadId"],
+                "class": thread["threadClass"],
+                "authority": thread["authorityLevel"],
+                "evidence": thread["evidenceRefs"]
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
+        })
+        .collect()
+}
+
 fn is_han(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
@@ -535,6 +697,32 @@ fn phrase_repetition_findings(prior_bodies: &[String], body: &str) -> Vec<Value>
         }
     }
     findings
+}
+
+/// The deterministic prop-location and phrase-repetition findings in the
+/// rewrite review's rule-finding shape, so the writer fixes them in this
+/// chapter instead of the audit only recording them.
+pub(crate) fn rewrite_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+    prop_location_findings(prior_bodies, body)
+        .into_iter()
+        .chain(phrase_repetition_findings(prior_bodies, body))
+        .map(|finding| {
+            let prop =
+                finding["code"].as_str() == Some("advisory_prop_location_conflict");
+            json!({
+                "code": if prop { "prop_location_conflict" } else { "cross_chapter_phrase_repetition" },
+                "severity": "MEDIUM",
+                "quote": finding["quote"],
+                "problem": finding["detail"],
+                "suggestion": if prop {
+                    "把取出地点改成前文放置的地点，或补写从原处取回的动作；不要换一个地点直接取出。"
+                } else {
+                    "删掉这句重复的短语或改写；如果它是刻意母题，只保留一次，第二次用不同细节承接。"
+                },
+                "source": "rule"
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -624,11 +812,97 @@ mod tests {
     }
 
     #[test]
+    fn promise_problems_report_a_missing_appointment() {
+        let prior = ["他说，明天三点五十，赶在周维钧刷卡前让打印机吐白纸。".to_owned()];
+        let plan = json!({"chapterGoal": "食堂里，小满把青椒肉丝盖饭推过来。"});
+        assert_eq!(promise_problems(&prior, &plan).len(), 1);
+    }
+
+    #[test]
+    fn promise_problems_accept_a_plan_that_mentions_the_time() {
+        let prior = ["他说，明天三点五十，赶在周维钧刷卡前让打印机吐白纸。".to_owned()];
+        let plan = json!({"chapterGoal": "三点五十，他赶到设备间。"});
+        assert!(promise_problems(&prior, &plan).is_empty());
+    }
+
+    #[test]
     fn phrase_repetition_reports_a_reused_sentence() {
         let prior = ["格栅里渗出一滴蓝灰色的冷凝液，比锈淡，比水稠。"];
         let body = "恒温箱的缝隙里渗出一滴蓝灰色的冷凝液，比锈淡，比水稠。";
         let report = evaluate_body(&json!({}), body, &prior);
         assert!(report["counts"]["phraseRepetition"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    #[test]
+    fn rewrite_findings_carry_a_prop_location_conflict() {
+        let prior = ["他把U盘塞进恒温箱的散热格栅。".to_owned()];
+        let body = "他把U盘从贴身口袋摸出来。";
+        let findings = rewrite_findings(&prior, body);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "prop_location_conflict");
+        assert!(findings[0]["problem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("散热格栅"));
+    }
+
+    #[test]
+    fn rewrite_findings_carry_a_repeated_phrase() {
+        let prior = ["格栅里渗出一滴蓝灰色的冷凝液，比锈淡，比水稠。".to_owned()];
+        let body = "恒温箱的缝隙里渗出一滴蓝灰色的冷凝液，比锈淡，比水稠。";
+        let findings = rewrite_findings(&prior, body);
+        assert!(findings
+            .iter()
+            .any(|finding| finding["code"] == "cross_chapter_phrase_repetition"));
+    }
+
+    #[test]
+    fn state_ledger_reports_the_latest_clock_and_open_object() {
+        let prior = ["15:40，他把U盘塞进恒温箱的散热格栅。16:02，他锁上门。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["clock"], "16:02");
+        assert_eq!(ledger["openObjects"][0]["name"], "U盘");
+        assert_eq!(ledger["openObjects"][0]["location"], "恒温箱散热格栅");
+    }
+
+    #[test]
+    fn state_ledger_drops_a_retrieved_object() {
+        let prior = [
+            "他从散热格栅里取出U盘。".to_owned(),
+            "他把U盘塞进恒温箱的散热格栅。".to_owned(),
+        ];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
+    fn state_ledger_reports_a_crack_marker() {
+        let prior = ["左手小指指甲盖的灰白裂纹正缓慢蔓延至指节。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["markers"][0]["name"], "裂纹");
+    }
+
+    #[test]
+    fn thread_summaries_skip_resolved_threads() {
+        let threads = vec![
+            json!({
+                "threadId":"thread:1",
+                "status":"OPEN",
+                "threadClass":"FORESHADOW",
+                "authorityLevel":"A",
+                "evidenceRefs":[{"quote":"胶卷需要在恒温下展开"}]
+            }),
+            json!({
+                "threadId":"thread:2",
+                "status":"RESOLVED",
+                "threadClass":"FORESHADOW",
+                "authorityLevel":"A",
+                "evidenceRefs":[]
+            }),
+        ];
+        let summaries = thread_summaries(&threads);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0]["threadId"], "thread:1");
     }
 
     #[test]

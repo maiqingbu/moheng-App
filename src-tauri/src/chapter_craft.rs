@@ -210,6 +210,18 @@ pub fn plan_feedback(code: &str) -> Option<Value> {
             "problems":problems.split('；').collect::<Vec<_>>()
         }));
     }
+    // Owner decision 2026-12-02: the previous chapter's explicit appointment
+    // must be fulfilled or explicitly deferred.
+    if let Some(problems) = code
+        .strip_prefix(PLAN_PROMISE_ERROR)
+        .and_then(|rest| rest.strip_prefix(':'))
+    {
+        return Some(json!({
+            "rejectedFor":PLAN_PROMISE_ERROR,
+            "instruction":"上一章结尾明确约定的事，本章计划没有兑现：要么把该行动写进计划，要么明确写延期、取消或改期。",
+            "problems":problems.split('；').collect::<Vec<_>>()
+        }));
+    }
     // QC-1 (fourth acceptance run): any contract violation the checks above
     // missed is sent back too, so a new schema rule never fails a chapter
     // without a replan. Validator messages can quote the whole plan; the end
@@ -243,6 +255,8 @@ const PLAN_VIOLATION_CHARACTERS: usize = 160;
 
 /// A plan whose explicit layout numbers contradict each other.
 const PLAN_LAYOUT_ERROR: &str = "B08_PLAN_LAYOUT_CONFLICT";
+/// A plan that drops an explicit appointment from the previous chapter.
+const PLAN_PROMISE_ERROR: &str = "B08_PLAN_PROMISE";
 
 /// Adds the craft planning inputs to a planner request.
 pub fn extend_planning_input(
