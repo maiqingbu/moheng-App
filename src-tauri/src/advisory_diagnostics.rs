@@ -26,25 +26,6 @@ const PHRASE_WINDOW: usize = 12;
 const MAX_PHRASE_FINDINGS: usize = 3;
 const MAX_PROMISE_FINDINGS: usize = 3;
 
-const OBJECTS: &[&str] = &[
-    "U盘",
-    "优盘",
-    "钥匙",
-    "书签",
-    "照片",
-    "磁带",
-    "胶卷",
-    "记录本",
-    "工牌",
-    "登记卡",
-    "否认书",
-    "铁片",
-    "存储盘",
-    "密钥",
-    "薄卡",
-    "全家福",
-];
-
 const MAIN_NAMES: &[&str] = &["沈砚", "沈玥", "林薇", "周维钧", "陈伯", "小满", "老张"];
 
 const COMMON_PHRASES: &[&str] = &[
@@ -239,12 +220,37 @@ pub(crate) fn plan_layout_problems(plan: &Value) -> Vec<String> {
         .collect()
 }
 
-fn object_in(sentence: &str) -> Option<&'static str> {
-    OBJECTS
-        .iter()
-        .find(|object| sentence.contains(*object))
-        .copied()
+/// One placement or retrieval found in prose. The object is whatever noun
+/// phrase the sentence grammar marks as handled, so changing the work's
+/// vocabulary does not change what can be tracked.
+#[derive(Clone, Copy)]
+enum ObjectEventKind {
+    Placed,
+    Retrieved,
 }
+
+#[derive(Clone)]
+struct ObjectEvent {
+    kind: ObjectEventKind,
+    object: String,
+    location: String,
+    quote: String,
+}
+
+const PLACEMENT_VERBS: [&str; 24] = [
+    "放在", "搁在", "摆在", "压在", "挂在", "藏在", "塞在", "插在", "贴在", "按在", "塞进", "藏进",
+    "放进", "丢进", "锁进", "插进", "夹进", "塞到", "放到", "塞入", "放入", "收进", "揣进", "装进",
+];
+
+const RETRIEVAL_VERBS: [&str; 11] = [
+    "摸出", "取出", "拿出", "掏出", "抽出", "找出", "拿回", "取回", "收回", "拔出", "拔下",
+];
+
+const MEASURE_CHARS: [char; 39] = [
+    '个', '只', '张', '枚', '把', '块', '支', '份', '条', '封', '串', '片', '本', '卷', '包', '盒',
+    '瓶', '杯', '袋', '根', '颗', '粒', '台', '辆', '架', '艘', '间', '扇', '面', '幅', '顶', '双',
+    '对', '群', '批', '层', '排', '组', '盆',
+];
 
 fn take_until_punct(text: &str) -> &str {
     text.split(['，', '。', '；', '！', '？', '、'])
@@ -263,73 +269,315 @@ fn clean_location(text: &str) -> String {
     cleaned.trim().to_owned()
 }
 
-fn placement(sentence: &str, object: &str) -> Option<String> {
-    let object_at = sentence.find(object)?;
-    for verb in [
-        "放在", "搁在", "摆在", "塞进", "藏进", "放进", "丢进", "锁进", "插进", "夹进", "塞到",
-        "放到", "藏在", "塞在", "塞入", "放入",
-    ] {
-        if let Some(relative) = sentence[object_at..].find(verb) {
-            let start = object_at + relative + verb.len();
-            let location = take_until_punct(&sentence[start..]);
-            if !location.is_empty() && !is_directional_location(location) {
-                return Some(clean_location(location));
-            }
-        }
-    }
-    // "把U盘往恒温箱的散热格栅的缝里塞"
-    if let Some(into) = sentence.find('往') {
-        if let Some(relative) = sentence[into..].find('塞') {
-            let location = &sentence[into + '往'.len_utf8()..into + relative];
-            if !location.is_empty() && !is_directional_location(location) {
-                return Some(clean_location(location));
-            }
-        }
-    }
-    None
-}
-
 /// "插进去" points nowhere, so its trailing "去" is a direction, not a place.
 fn is_directional_location(location: &str) -> bool {
     let location = location.trim();
     location.is_empty() || location.chars().all(|c| "去来进上出下回起开过".contains(c))
 }
 
-fn retrieval(sentence: &str, object: &str) -> Option<String> {
-    for verb in ["摸出", "取出", "拿出", "掏出", "抽出", "找出"] {
-        if let Some(index) = sentence.find(verb) {
-            let before = &sentence[..index];
-            let after = &sentence[index + verb.len()..];
-            let target_after = after.chars().take(12).collect::<String>().contains(object);
-            let target_before = before.contains(object);
-            if !target_after && !target_before {
-                continue;
-            }
-            // "把工牌收进兜里，从背包侧袋抽出一根回形针" retrieves the
-            // paper clip, not the badge: a measure word after the verb starts
-            // another object's noun phrase.
-            if !target_after && starts_with_measure_word(after) {
-                continue;
-            }
-            if let Some(from) = before.rfind('从') {
-                let location = &before[from + '从'.len_utf8()..];
-                if !location.is_empty() {
-                    return Some(clean_location(location));
-                }
+fn clauses(sentence: &str) -> Vec<&str> {
+    sentence
+        .split(['，', ',', '；', ';', '：', ':'])
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+        .collect()
+}
+
+fn earliest_verb(clause: &str, verbs: &[&'static str]) -> Option<(usize, &'static str)> {
+    verbs
+        .iter()
+        .filter_map(|verb| clause.find(verb).map(|at| (at, *verb)))
+        .min_by_key(|(at, _)| *at)
+}
+
+fn object_events(body: &str) -> Vec<ObjectEvent> {
+    let mut events = Vec::new();
+    for sentence in sentences(body) {
+        // "把硬盘拔下来，塞进外套内袋" shares one object across clauses.
+        let mut carried: Option<String> = None;
+        for clause in clauses(sentence) {
+            if let Some(event) = object_event(clause, carried.as_deref()) {
+                carried = Some(event.object.clone());
+                events.push(event);
             }
         }
+    }
+    events
+}
+
+/// Reads one clause through the common Chinese placement and retrieval frames:
+/// `把/将 X V Y`, `X V Y`, `从 Y V X`, `把 X 从 Y V`. No object noun list is
+/// consulted.
+fn object_event(clause: &str, carried: Option<&str>) -> Option<ObjectEvent> {
+    let quote = clause.to_owned();
+    if let Some(ba) = clause.find('把').or_else(|| clause.find('将')) {
+        let after_ba = &clause[ba + '把'.len_utf8()..];
+        // "把U盘往恒温箱的散热格栅的缝里塞"
+        if let Some(wang) = after_ba.find('往') {
+            let after_wang = &after_ba[wang + '往'.len_utf8()..];
+            if let Some(space) = after_wang.find(['塞', '放', '藏', '丢', '扔']) {
+                let object = &after_ba[..wang];
+                let location = &after_wang[..space];
+                return placed_event(object, location, &quote);
+            }
+        }
+        if let Some((verb_at, verb)) = earliest_verb(after_ba, &RETRIEVAL_VERBS) {
+            let verb_end = verb_at + verb.len();
+            let object_after = take_until_punct(&after_ba[verb_end..]);
+            let (object, location) = if object_is_trackable(&strip_measure(object_after))
+                && !is_directional_location(object_after)
+            {
+                let location = after_ba[..verb_at]
+                    .rfind('从')
+                    .map(|from| &after_ba[from + '从'.len_utf8()..verb_at])
+                    .unwrap_or_default();
+                (object_after, location)
+            } else {
+                let raw = &after_ba[..verb_at];
+                let object = match raw.rfind('从') {
+                    Some(from) => &raw[..from],
+                    None if raw.trim().is_empty() => carried.unwrap_or_default(),
+                    None => raw,
+                };
+                let location = after_ba[..verb_at]
+                    .rfind('从')
+                    .map(|from| &after_ba[from + '从'.len_utf8()..verb_at])
+                    .unwrap_or_default();
+                (object, location)
+            };
+            return retrieved_event(object, location, &quote);
+        }
+        if let Some((verb_at, verb)) = earliest_verb(after_ba, &PLACEMENT_VERBS) {
+            let verb_end = verb_at + verb.len();
+            let raw = &after_ba[..verb_at];
+            let object = if raw.trim().is_empty() {
+                carried.unwrap_or_default()
+            } else {
+                raw
+            };
+            let location = take_until_punct(&after_ba[verb_end..]);
+            return placed_event(object, location, &quote);
+        }
+    }
+    if let Some((verb_at, verb)) = earliest_verb(clause, &RETRIEVAL_VERBS) {
+        let verb_end = verb_at + verb.len();
+        let explicit = take_until_punct(&clause[verb_end..]);
+        let object = if object_is_trackable(&strip_measure(explicit))
+            && !is_directional_location(explicit)
+        {
+            explicit
+        } else {
+            carried.unwrap_or_default()
+        };
+        if !object.is_empty() {
+            let location = clause[..verb_at]
+                .rfind('从')
+                .map(|from| &clause[from + '从'.len_utf8()..verb_at])
+                .unwrap_or_default();
+            return retrieved_event(object, location, &quote);
+        }
+    }
+    if let Some((verb_at, verb)) = earliest_verb(clause, &PLACEMENT_VERBS) {
+        let verb_end = verb_at + verb.len();
+        let raw = &clause[..verb_at];
+        let object = if raw.trim().is_empty() {
+            carried.unwrap_or_default()
+        } else {
+            raw
+        };
+        if !subject_candidate_is_trackable(object) {
+            return None;
+        }
+        let location = take_until_punct(&clause[verb_end..]);
+        return placed_event(object, location, &quote);
     }
     None
 }
 
-fn starts_with_measure_word(text: &str) -> bool {
-    let trimmed = text.trim_start_matches(['，', '。', '”', '“', ' ']);
-    [
-        "一根", "一张", "一个", "一枚", "一把", "一块", "一支", "一份", "一条", "一封", "一串",
-        "一片", "一本", "一卷",
-    ]
-    .iter()
-    .any(|measure| trimmed.starts_with(measure))
+fn placed_event(object: &str, location: &str, quote: &str) -> Option<ObjectEvent> {
+    Some(ObjectEvent {
+        kind: ObjectEventKind::Placed,
+        object: normalize_object(object)?,
+        location: normalize_location(location)?,
+        quote: quote.to_owned(),
+    })
+}
+
+fn retrieved_event(object: &str, location: &str, quote: &str) -> Option<ObjectEvent> {
+    Some(ObjectEvent {
+        kind: ObjectEventKind::Retrieved,
+        object: normalize_object(object)?,
+        location: normalize_location(location).unwrap_or_default(),
+        quote: quote.to_owned(),
+    })
+}
+
+fn normalize_object(text: &str) -> Option<String> {
+    let text = text
+        .trim()
+        .trim_matches(['“', '”', '「', '」', ' ', '\n'])
+        .to_owned();
+    let object = strip_measure(&text);
+    object_is_trackable(&object).then_some(object)
+}
+
+fn strip_measure(text: &str) -> String {
+    let chars = text.chars().collect::<Vec<_>>();
+    let Some(first) = chars.first() else {
+        return String::new();
+    };
+    // Only a numeral or determiner marks a measure phrase. Without it,
+    // "本子" and "封条" are nouns that happen to start with a measure char.
+    if !"零一二两三四五六七八九十几半这那".contains(*first) {
+        return text.to_owned();
+    }
+    let mut start = 1;
+    if chars.get(start).is_some_and(|c| MEASURE_CHARS.contains(c)) {
+        start += 1;
+    }
+    chars[start..].iter().collect()
+}
+
+const BODY_PARTS: [&str; 20] = [
+    "手", "脚", "眼", "头", "脸", "嘴", "耳", "鼻", "肩", "背", "腰", "腿", "指", "掌", "腕", "臂",
+    "膝", "脖", "眉", "牙",
+];
+const BODY_PART_PHRASES: [&str; 10] = [
+    "手指", "手掌", "手腕", "手臂", "胳膊", "肩膀", "额头", "眼睛", "耳朵", "鼻子",
+];
+const NON_OBJECTS: [&str; 12] = [
+    "目光", "视线", "心思", "声音", "语气", "注意", "力气", "呼吸", "心跳", "情绪", "念头", "回忆",
+];
+
+/// Rejects pronouns, body parts and abstract nouns so the grammar frames do
+/// not turn "他把目光放在…" into a tracked object. The rules describe
+/// categories, not any particular work's props.
+fn object_is_trackable(text: &str) -> bool {
+    let count = text.chars().count();
+    if count == 0 || count > 12 {
+        return false;
+    }
+    if text.chars().any(|c| "，,。；;：:！？!?—、".contains(c)) {
+        return false;
+    }
+    if text.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if BODY_PARTS.contains(&text) {
+        return false;
+    }
+    if BODY_PART_PHRASES.iter().any(|word| text.contains(word)) {
+        return false;
+    }
+    if NON_OBJECTS.iter().any(|word| text.contains(word)) {
+        return false;
+    }
+    if text
+        .chars()
+        .next()
+        .is_some_and(|c| "他她它我你您咱谁哪".contains(c))
+    {
+        return false;
+    }
+    if text.contains('着') || text.contains('地') || text.contains('得') {
+        return false;
+    }
+    // "照片和那张纸" is a conjunction, not one object.
+    if text.contains('和') || text.starts_with(['与', '跟', '同']) {
+        return false;
+    }
+    !text
+        .chars()
+        .last()
+        .is_some_and(|c| "性感度法意心情事话声气力势态状象念题".contains(c))
+}
+
+/// A subject-initial frame ("芯片插进卡槽") has no 把 marker, so the candidate
+/// must also look like a bare object rather than an adverb, a place or a verb
+/// phrase ("折好塞进…", "主街斜着插进…").
+fn subject_candidate_is_trackable(text: &str) -> bool {
+    let object = strip_measure(text.trim());
+    let count = object.chars().count();
+    if count == 0 || count > 8 {
+        return false;
+    }
+    // "硬塞进他手里" starts with an adverb, not an object.
+    if count == 1
+        && object.chars().next().is_some_and(|c| {
+            "硬猛狠轻慢快急慌忙悄暗偷直横乱死生好难易真假老总只就才又再也都还却竟偏愣骤".contains(c)
+        })
+    {
+        return false;
+    }
+    if object.contains('的')
+        || object
+            .chars()
+            .any(|c| "还都也正刚才就又再却仍更最太很".contains(c))
+    {
+        return false;
+    }
+    if object
+        .chars()
+        .last()
+        .is_some_and(|c| "好完住掉开起走跑滑翻转来去过上下里中内外前后边旁口角".contains(c))
+    {
+        return false;
+    }
+    object_is_trackable(&object)
+}
+
+fn normalize_location(text: &str) -> Option<String> {
+    let mut text = text.trim().to_owned();
+    // "塞进他手里" is a transfer, not a place the object stays.
+    if text.starts_with(['他', '她', '它', '我', '你', '您']) {
+        return None;
+    }
+    for prefix in ["了", "着"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.to_owned();
+        }
+    }
+    for suffix in ["之后", "以后", "的时候", "时", "一"] {
+        if let Some(rest) = text.strip_suffix(suffix) {
+            text = rest.to_owned();
+            break;
+        }
+    }
+    let text = text.trim();
+    if text.is_empty() || is_directional_location(text) {
+        return None;
+    }
+    let cleaned = clean_location(text);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn same_object(left: &str, right: &str) -> bool {
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    left == right
+        || (left.chars().count() >= 2
+            && right.chars().count() >= 2
+            && (left.contains(right) || right.contains(left)))
+}
+
+fn apply_object_event(ledger: &mut Vec<ObjectEvent>, event: ObjectEvent) {
+    match event.kind {
+        ObjectEventKind::Placed => {
+            ledger.retain(|known| !same_object(&known.object, &event.object));
+            ledger.push(event);
+        }
+        ObjectEventKind::Retrieved => {
+            if let Some(index) = ledger.iter().position(|known| {
+                same_object(&known.object, &event.object)
+                    && locations_match(&known.location, &event.location)
+            }) {
+                ledger.remove(index);
+            }
+        }
+    }
 }
 
 fn locations_match(placed: &str, retrieved: &str) -> bool {
@@ -342,52 +590,38 @@ fn locations_match(placed: &str, retrieved: &str) -> bool {
 }
 
 fn prop_location_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
-    // obj -> (location, quote); prior_bodies is newest first, so walk it
-    // oldest first and keep the latest placement of each object.
-    let mut ledger: Vec<(&'static str, String, String)> = Vec::new();
+    // prior_bodies is newest first, so walk it oldest first and keep the
+    // latest placement of each object.
+    let mut ledger: Vec<ObjectEvent> = Vec::new();
     for prior in prior_bodies.iter().rev() {
-        for sentence in sentences(prior) {
-            let Some(object) = object_in(sentence) else {
-                continue;
-            };
-            if let Some(location) = placement(sentence, object) {
-                ledger.retain(|(known, _, _)| *known != object);
-                ledger.push((object, location, sentence.to_owned()));
-            }
+        for event in object_events(prior) {
+            apply_object_event(&mut ledger, event);
         }
     }
     let mut findings = Vec::new();
-    let mut reported = Vec::new();
-    for sentence in sentences(body) {
-        let Some(object) = object_in(sentence) else {
-            continue;
-        };
-        if let Some(location) = placement(sentence, object) {
-            ledger.retain(|(known, _, _)| *known != object);
-            ledger.push((object, location, sentence.to_owned()));
-            continue;
+    let mut reported: Vec<String> = Vec::new();
+    for event in object_events(body) {
+        if let ObjectEventKind::Retrieved = event.kind {
+            if let Some(placed) = ledger
+                .iter()
+                .find(|known| same_object(&known.object, &event.object))
+            {
+                if !locations_match(&placed.location, &event.location)
+                    && !reported.contains(&placed.object)
+                {
+                    reported.push(placed.object.clone());
+                    findings.push(finding(
+                        "advisory_prop_location_conflict",
+                        format!(
+                            "前文把「{}」放在「{}」（{}），本章却从「{}」取出",
+                            placed.object, placed.location, placed.quote, event.location
+                        ),
+                        &event.quote,
+                    ));
+                }
+            }
         }
-        let Some(location) = retrieval(sentence, object) else {
-            continue;
-        };
-        let Some((_, placed, placed_quote)) = ledger.iter().find(|(known, _, _)| *known == object)
-        else {
-            continue;
-        };
-        if locations_match(placed, &location) {
-            continue;
-        }
-        if reported.contains(&object) {
-            continue;
-        }
-        reported.push(object);
-        findings.push(finding(
-            "advisory_prop_location_conflict",
-            format!(
-                "前文把「{object}」放在「{placed}」（{placed_quote}），本章却从「{location}」取出",
-            ),
-            sentence,
-        ));
+        apply_object_event(&mut ledger, event);
     }
     findings
 }
@@ -623,32 +857,20 @@ fn is_afternoon(period: &str) -> bool {
 
 /// Objects still at their latest hiding place after the committed chapters.
 fn open_objects(prior_bodies: &[String]) -> Vec<Value> {
-    let mut ledger: Vec<(&'static str, String, String)> = Vec::new();
+    let mut ledger: Vec<ObjectEvent> = Vec::new();
     for prior in prior_bodies.iter().rev() {
-        for sentence in sentences(prior) {
-            let Some(object) = object_in(sentence) else {
-                continue;
-            };
-            if let Some(location) = placement(sentence, object) {
-                ledger.retain(|(known, _, _)| *known != object);
-                ledger.push((object, location, sentence.to_owned()));
-            } else if let Some(location) = retrieval(sentence, object) {
-                if let Some(index) = ledger.iter().position(|(known, placed, _)| {
-                    *known == object && locations_match(placed, &location)
-                }) {
-                    ledger.remove(index);
-                }
-            }
+        for event in object_events(prior) {
+            apply_object_event(&mut ledger, event);
         }
     }
     ledger
         .into_iter()
         .take(6)
-        .map(|(object, location, quote)| {
+        .map(|event| {
             json!({
-                "name": object,
-                "location": location,
-                "quote": quote.chars().take(160).collect::<String>()
+                "name": event.object,
+                "location": event.location,
+                "quote": event.quote.chars().take(160).collect::<String>()
             })
         })
         .collect()
@@ -983,6 +1205,94 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(names.contains(&"工牌"));
         assert!(names.contains(&"存储盘"));
+    }
+
+    #[test]
+    fn state_ledger_tracks_an_object_in_another_genre() {
+        let prior = ["他把残玉放进青囊里。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["openObjects"][0]["name"], "残玉");
+        assert_eq!(ledger["openObjects"][0]["location"], "青囊");
+    }
+
+    #[test]
+    fn state_ledger_drops_an_object_retrieved_in_another_genre() {
+        let prior = [
+            "他从青囊里摸出残玉。".to_owned(),
+            "他把残玉放进青囊里。".to_owned(),
+        ];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
+    fn state_ledger_drops_an_object_that_was_unplugged() {
+        let prior = [
+            "他从卡槽里拔下芯片。".to_owned(),
+            "他把芯片插进卡槽。".to_owned(),
+        ];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
+    fn state_ledger_tracks_a_subject_initial_placement() {
+        let prior = ["芯片插进卡槽。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["openObjects"][0]["name"], "芯片");
+        assert_eq!(ledger["openObjects"][0]["location"], "卡槽");
+    }
+
+    #[test]
+    fn state_ledger_ignores_an_adverbial_subject() {
+        let prior = ["一条主街斜着插进坡里。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
+    fn state_ledger_ignores_a_conjunction_object() {
+        let prior = ["地址抄在纸上，折好，塞进外套内袋，和相机贴在一起。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
+    fn state_ledger_trims_the_filler_in_a_put_down_frame() {
+        let prior = ["男人把匣子往桌上一放。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["openObjects"][0]["name"], "匣子");
+        assert_eq!(ledger["openObjects"][0]["location"], "桌上");
+    }
+
+    #[test]
+    fn state_ledger_keeps_a_noun_that_starts_with_a_measure() {
+        let prior = ["他把本子塞进口袋。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["openObjects"][0]["name"], "本子");
+        assert_eq!(ledger["openObjects"][0]["location"], "口袋");
+    }
+
+    #[test]
+    fn state_ledger_ignores_an_adverb_subject() {
+        let prior = ["她数出几张钞票，硬塞进他手里。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
+    fn state_ledger_carries_an_object_across_clauses() {
+        let prior = ["他把硬盘拔下来，塞进外套内袋。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["openObjects"][0]["name"], "硬盘");
+        assert_eq!(ledger["openObjects"][0]["location"], "外套袋");
+    }
+
+    #[test]
+    fn state_ledger_ignores_a_body_part_placement() {
+        let prior = ["他把手放在桌沿。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
