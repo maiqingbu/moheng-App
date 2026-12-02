@@ -4875,14 +4875,20 @@ fn run_chapter_production_inner(
         }
         review["errors"] = json!(errors);
     }
-    // Read-only diagnostics: recorded for the next run's analysis and never
-    // read by the rewrite loop or the commit gate.
+    // Read-only diagnostics: recorded for the next run's analysis. The prop
+    // and phrase findings also feed the rewrite; none of them blocks a
+    // chapter.
     craft_skills["advisoryDiagnostics"] = crate::advisory_diagnostics::evaluate(
         chapter_number,
         &plan_payload,
         &body,
         &chapter_history.bodies,
     );
+    // Evidence for the next run: the same derived state the planner was
+    // given, recorded with the audit. Threads are assembled in the planning
+    // input and are not re-derived here.
+    craft_skills["stateLedger"] =
+        crate::advisory_diagnostics::state_ledger(&chapter_history.bodies);
     let body_digest = sha256_canonical(&json!(body)).map_err(|e| e.to_string())?;
     validate_candidate_evidence_range(&body, 0, body.chars().count())?;
     update_stage(manager, connection, &project_id, &job_id, "CANDIDATE", &now)?;

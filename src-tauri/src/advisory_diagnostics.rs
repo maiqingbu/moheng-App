@@ -597,20 +597,27 @@ fn state_markers(body: &str) -> Vec<Value> {
         if markers.len() >= 3 {
             break;
         }
-        let Some(noun) = STATE_NOUNS.iter().find(|noun| sentence.contains(**noun)) else {
-            continue;
-        };
-        if !STATE_PROGRESSIONS
-            .iter()
-            .any(|token| sentence.contains(*token))
-        {
-            continue;
+        for clause in sentence.split(|c| "，,；;：:。！？!?—".contains(c)) {
+            let clause = clause.trim();
+            if clause.is_empty() {
+                continue;
+            }
+            let Some(noun) = STATE_NOUNS.iter().find(|noun| clause.contains(**noun)) else {
+                continue;
+            };
+            if !STATE_PROGRESSIONS
+                .iter()
+                .any(|token| clause.contains(*token))
+            {
+                continue;
+            }
+            markers.push(json!({
+                "name": noun,
+                "value": clause.chars().take(120).collect::<String>(),
+                "quote": clause
+            }));
+            break;
         }
-        markers.push(json!({
-            "name": noun,
-            "value": sentence.chars().take(120).collect::<String>(),
-            "quote": sentence
-        }));
     }
     markers
 }
@@ -880,6 +887,16 @@ mod tests {
         let prior = ["左手小指指甲盖的灰白裂纹正缓慢蔓延至指节。".to_owned()];
         let ledger = state_ledger(&prior);
         assert_eq!(ledger["markers"][0]["name"], "裂纹");
+    }
+
+    #[test]
+    fn state_markers_need_the_noun_and_change_in_one_clause() {
+        let prior = [
+            "动作很熟，闭着眼都能做，可今天他拖到第三遍时，指尖停在了半空——那批标注为“损坏”的旧记忆档案里，有一份的损坏纹路不对"
+                .to_owned(),
+        ];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["markers"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
