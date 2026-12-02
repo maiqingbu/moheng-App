@@ -39,6 +39,10 @@ const OBJECTS: &[&str] = &[
     "登记卡",
     "否认书",
     "铁片",
+    "存储盘",
+    "密钥",
+    "薄卡",
+    "全家福",
 ];
 
 const MAIN_NAMES: &[&str] = &["沈砚", "沈玥", "林薇", "周维钧", "陈伯", "小满", "老张"];
@@ -262,13 +266,13 @@ fn clean_location(text: &str) -> String {
 fn placement(sentence: &str, object: &str) -> Option<String> {
     let object_at = sentence.find(object)?;
     for verb in [
-        "塞进", "藏进", "放进", "丢进", "锁进", "插进", "夹进", "塞到", "放到", "藏在", "塞在",
-        "塞入", "放入",
+        "放在", "搁在", "摆在", "塞进", "藏进", "放进", "丢进", "锁进", "插进", "夹进", "塞到",
+        "放到", "藏在", "塞在", "塞入", "放入",
     ] {
         if let Some(relative) = sentence[object_at..].find(verb) {
             let start = object_at + relative + verb.len();
             let location = take_until_punct(&sentence[start..]);
-            if !location.is_empty() {
+            if !location.is_empty() && !is_directional_location(location) {
                 return Some(clean_location(location));
             }
         }
@@ -277,12 +281,18 @@ fn placement(sentence: &str, object: &str) -> Option<String> {
     if let Some(into) = sentence.find('往') {
         if let Some(relative) = sentence[into..].find('塞') {
             let location = &sentence[into + '往'.len_utf8()..into + relative];
-            if !location.is_empty() {
+            if !location.is_empty() && !is_directional_location(location) {
                 return Some(clean_location(location));
             }
         }
     }
     None
+}
+
+/// "插进去" points nowhere, so its trailing "去" is a direction, not a place.
+fn is_directional_location(location: &str) -> bool {
+    let location = location.trim();
+    location.is_empty() || location.chars().all(|c| "去来进上出下回起开过".contains(c))
 }
 
 fn retrieval(sentence: &str, object: &str) -> Option<String> {
@@ -491,12 +501,14 @@ pub(crate) fn promise_problems(prior_bodies: &[String], plan: &Value) -> Vec<Str
         .collect()
 }
 
-/// The latest explicit `HH:MM` clock in a body, if any.
+/// The latest explicit clock in a body, if any. Accepts ASCII `HH:MM` and
+/// Chinese numerals such as "九点四十七"; a time-of-day prefix moves the
+/// hour past noon.
 fn latest_clock(body: &str) -> Option<String> {
     let chars = body.chars().collect::<Vec<_>>();
     let mut latest = None;
     let mut index = 0;
-    while index + 4 < chars.len() {
+    while index < chars.len() {
         if chars[index].is_ascii_digit() {
             let start = index;
             let mut cursor = index;
@@ -530,10 +542,83 @@ fn latest_clock(body: &str) -> Option<String> {
                     continue;
                 }
             }
+        } else if is_number_char(chars[index]) {
+            if let Some((clock, end)) = chinese_clock_at(&chars, index) {
+                latest = Some(clock);
+                index = end;
+                continue;
+            }
         }
         index += 1;
     }
     latest
+}
+
+const TIME_OF_DAY: [&str; 14] = [
+    "凌晨", "清晨", "早晨", "早上", "上午", "中午", "下午", "傍晚", "晚上", "夜里", "深夜", "半夜",
+    "午后", "夜晚",
+];
+
+/// Reads one Chinese clock such as "九点四十七" or "晚上十点整" and returns
+/// the normalized time plus the index after it.
+fn chinese_clock_at(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut cursor = start;
+    while cursor < chars.len() && !chars[cursor].is_ascii_digit() && is_number_char(chars[cursor]) {
+        cursor += 1;
+    }
+    if cursor == start || cursor >= chars.len() || chars[cursor] != '点' {
+        return None;
+    }
+    let hour = parse_number(&chars[start..cursor].iter().collect::<String>())? as u32;
+    if hour >= 24 {
+        return None;
+    }
+    let period = if start >= 2 {
+        let window = chars[start - 2..start].iter().collect::<String>();
+        TIME_OF_DAY.iter().find(|word| **word == window).copied()
+    } else {
+        None
+    };
+    let minute_start = cursor + 1;
+    let mut minute_end = minute_start;
+    while minute_end < chars.len()
+        && !chars[minute_end].is_ascii_digit()
+        && is_number_char(chars[minute_end])
+    {
+        minute_end += 1;
+    }
+    let (minute, end) = if minute_end > minute_start {
+        // "一点一点" repeats the hour instead of giving minutes.
+        if minute_end < chars.len() && chars[minute_end] == '点' {
+            return None;
+        }
+        let text = chars[minute_start..minute_end].iter().collect::<String>();
+        (parse_number(&text)? as u32, minute_end)
+    } else if chars.get(minute_start) == Some(&'半') {
+        (30, minute_start + 1)
+    } else if chars.get(minute_start) == Some(&'整') {
+        (0, minute_start + 1)
+    } else if period.is_some() {
+        (0, minute_start)
+    } else {
+        // A bare "一点" is the adverb "a little", not a time.
+        return None;
+    };
+    if minute >= 60 {
+        return None;
+    }
+    let hour = match period {
+        Some(period) if hour < 12 && is_afternoon(period) => hour + 12,
+        _ => hour,
+    };
+    Some((format!("{hour:02}:{minute:02}"), end))
+}
+
+fn is_afternoon(period: &str) -> bool {
+    [
+        "中午", "下午", "傍晚", "晚上", "夜里", "深夜", "半夜", "午后", "夜晚",
+    ]
+    .contains(&period)
 }
 
 /// Objects still at their latest hiding place after the committed chapters.
@@ -870,6 +955,41 @@ mod tests {
         assert_eq!(ledger["clock"], "16:02");
         assert_eq!(ledger["openObjects"][0]["name"], "U盘");
         assert_eq!(ledger["openObjects"][0]["location"], "恒温箱散热格栅");
+    }
+
+    #[test]
+    fn state_ledger_reads_a_chinese_numeral_clock() {
+        let prior = ["九点四十七，他到了。晚上十点整，灯灭了。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["clock"], "22:00");
+    }
+
+    #[test]
+    fn state_ledger_does_not_read_the_adverb_yi_dian_as_a_clock() {
+        let prior = ["纸和塑料碰出一点轻响，红灯一点一点地闪。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["clock"].is_null());
+    }
+
+    #[test]
+    fn state_ledger_tracks_objects_placed_with_put_down_verbs() {
+        let prior = ["沈砚把工牌放在桌沿。他把存储盘搁在抽屉里。".to_owned()];
+        let ledger = state_ledger(&prior);
+        let names = ledger["openObjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|object| object["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"工牌"));
+        assert!(names.contains(&"存储盘"));
+    }
+
+    #[test]
+    fn state_ledger_ignores_a_directional_insertion() {
+        let prior = ["他把密钥插进去，红框抖了抖。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
