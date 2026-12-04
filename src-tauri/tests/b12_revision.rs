@@ -2030,30 +2030,30 @@ fn b12_change_volume_intent_invokes_b09_semantic_owner() {
 }
 
 #[test]
-fn b12_change_owner_reject_has_zero_head_mutation() {
+fn b12_a_chapter_plan_change_the_owner_rejects_is_refused_at_submit() {
     let state = test_state("p-b12-r01-reject");
     insert_chapter_plan(
         &state,
         "p-b12-r01-reject",
         "plan:chapter:p-b12-r01-reject:1",
     );
-    let digest = create_and_approve_change(
-        &state,
-        "p-b12-r01-reject",
-        "change:b12:r01:reject",
-        &["plan:chapter:p-b12-r01-reject:1"],
-        json!({
-            "targetAuthority":{"artifactType":"ChapterPlan","artifactId":"plan:chapter:p-b12-r01-reject:1"},
-            "patch":{"chapterId":"chapter:wrong"}
-        }),
-    );
     let error = command(
         &state,
         "p-b12-r01-reject",
-        "change_request_apply",
-        "cmd:change:b12:r01:reject:apply",
+        "change_request_create",
+        "cmd:b12:r01:reject:create",
         0,
-        json!({"changeRequestId":"change:b12:r01:reject","impactDigest":digest}),
+        json!({
+            "changeRequestId":"change:b12:r01:reject",
+            "changeType":"CHANGE",
+            "scope":"PROJECT",
+            "summary":"B12 修订测试变更",
+            "sourceRefs":["plan:chapter:p-b12-r01-reject:1"],
+            "requestedChange":{
+                "targetAuthority":{"artifactType":"ChapterPlan","artifactId":"plan:chapter:p-b12-r01-reject:1"},
+                "patch":{"chapterId":"chapter:wrong"}
+            }
+        }),
     )
     .unwrap_err();
     assert_eq!(error, "CHAPTER_PLAN_CHAPTER_MISMATCH");
@@ -2075,30 +2075,30 @@ fn b12_change_owner_reject_has_zero_head_mutation() {
 }
 
 #[test]
-fn b12_change_b09_owner_reject_has_zero_head_mutation() {
+fn b12_a_volume_plan_change_the_owner_rejects_is_refused_at_submit() {
     let state = test_state("p-b12-r01-reject-volume");
     insert_volume_plan(
         &state,
         "p-b12-r01-reject-volume",
         "volume-p-b12-r01-reject-volume-1",
     );
-    let digest = create_and_approve_change(
-        &state,
-        "p-b12-r01-reject-volume",
-        "change:b12:r01:reject-volume",
-        &["plan:volume-p-b12-r01-reject-volume-1"],
-        json!({
-            "targetAuthority":{"artifactType":"VolumePlan","artifactId":"plan:volume-p-b12-r01-reject-volume-1"},
-            "patch":{"volumeIntentRef":{"artifactId":"intent:wrong","version":1,"payloadHash":"a".repeat(64)}}
-        }),
-    );
     let error = command(
         &state,
         "p-b12-r01-reject-volume",
-        "change_request_apply",
-        "cmd:change:b12:r01:reject-volume:apply",
+        "change_request_create",
+        "cmd:b12:r01:reject-volume:create",
         0,
-        json!({"changeRequestId":"change:b12:r01:reject-volume","impactDigest":digest}),
+        json!({
+            "changeRequestId":"change:b12:r01:reject-volume",
+            "changeType":"CHANGE",
+            "scope":"PROJECT",
+            "summary":"B12 修订测试变更",
+            "sourceRefs":["plan:volume-p-b12-r01-reject-volume-1"],
+            "requestedChange":{
+                "targetAuthority":{"artifactType":"VolumePlan","artifactId":"plan:volume-p-b12-r01-reject-volume-1"},
+                "patch":{"volumeIntentRef":{"artifactId":"intent:wrong","version":1,"payloadHash":"a".repeat(64)}}
+            }
+        }),
     )
     .unwrap_err();
     assert_eq!(error, "VOLUME_PLAN_INTENT_REF_MISMATCH");
@@ -2775,30 +2775,31 @@ fn p3_an_approved_setup_change_is_applied_by_the_craft_setup_owner() {
 }
 
 #[test]
-fn p3_a_setup_change_that_breaks_the_story_bible_is_rejected_without_writing() {
-    // P3: the owner module checks the changed bible as it checks a new one;
-    // a quoted line in a speech style is refused.
+fn p3_a_setup_change_that_breaks_the_story_bible_is_rejected_at_submit_without_writing() {
+    // P3/batch 19: the owner module checks the changed bible as it checks a
+    // new one; the value the owner edited is refused when it is submitted,
+    // before a change request exists. Nothing is written.
     let state = test_state("p-p3-bad-bible");
     insert_story_bible(&state, "p-p3-bad-bible");
     let mut cast = story_bible_head(&state, "p-p3-bad-bible").1["cast"].clone();
     cast[0]["speechStyle"] = json!("总说“你懂个屁”");
-    let digest = create_and_approve_change(
-        &state,
-        "p-p3-bad-bible",
-        "change:p3:bad-bible",
-        &["story-bible:p3"],
-        json!({
-            "targetAuthority":{"artifactType":"StoryBible","artifactId":"story-bible:p3"},
-            "patch":{"cast":cast}
-        }),
-    );
     let error = command(
         &state,
         "p-p3-bad-bible",
-        "change_request_apply",
-        "cmd:change:p3:bad-bible:apply",
+        "change_request_create",
+        "cmd:change:p3:bad-bible:create",
         0,
-        json!({"changeRequestId":"change:p3:bad-bible","impactDigest":digest}),
+        json!({
+            "changeRequestId":"change:p3:bad-bible",
+            "changeType":"CHANGE",
+            "scope":"PROJECT",
+            "summary":"B12 修订测试变更",
+            "sourceRefs":["story-bible:p3"],
+            "requestedChange":{
+                "targetAuthority":{"artifactType":"StoryBible","artifactId":"story-bible:p3"},
+                "patch":{"cast":cast}
+            }
+        }),
     )
     .unwrap_err();
     assert!(error.contains("STORY_BIBLE_READY_SENTENCE"), "{error}");

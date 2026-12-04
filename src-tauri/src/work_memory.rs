@@ -82,20 +82,50 @@ fn same_look((one, one_pairs): &Look<'_>, (other, other_pairs): &Look<'_>) -> bo
 /// and the one before it recorded (a red mark spreading, a sleeve sliding
 /// down), at their newest. The chapters keep writing them, so they are not
 /// recalled as facts again; the writer is told to stop dwelling on them.
+///
+/// Batch 6: once a look has been worn it stays worn. Checking only the two
+/// newest chapters made it bounce: the writer stopped writing the look
+/// because it was worn, the next chapter no longer saw two chapters in a
+/// row recording it, and it came back. A look recorded in any two
+/// consecutive chapters anywhere in the book is worn from then on.
 fn worn_memories(memories: &[Memory]) -> Vec<Look<'_>> {
-    let Some(newest) = memories.iter().map(|memory| memory.chapter).max() else {
-        return Vec::new();
-    };
-    let before = memories
-        .iter()
-        .filter(|memory| memory.chapter == newest - 1)
-        .filter_map(look)
-        .collect::<Vec<_>>();
-    memories
-        .iter()
-        .filter(|memory| memory.chapter == newest)
-        .filter_map(look)
-        .filter(|look| before.iter().any(|earlier| same_look(look, earlier)))
+    struct Group<'a> {
+        look: Look<'a>,
+        chapters: BTreeSet<i64>,
+        newest: i64,
+    }
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    for memory in memories {
+        let Some(candidate) = look(memory) else {
+            continue;
+        };
+        match groups
+            .iter_mut()
+            .find(|group| same_look(&group.look, &candidate))
+        {
+            Some(group) => {
+                group.chapters.insert(memory.chapter);
+                if memory.chapter > group.newest {
+                    group.newest = memory.chapter;
+                    group.look = candidate;
+                }
+            }
+            None => groups.push(Group {
+                look: candidate,
+                chapters: [memory.chapter].into_iter().collect(),
+                newest: memory.chapter,
+            }),
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|group| {
+            group
+                .chapters
+                .iter()
+                .any(|chapter| group.chapters.contains(&(chapter + 1)))
+        })
+        .map(|group| group.look)
         .collect()
 }
 
@@ -204,9 +234,11 @@ mod tests {
 
     #[test]
     fn round90_a_state_recorded_every_chapter_is_recalled_once_at_its_newest() {
+        // Batch 6: this tests dedupe, not wear. Records in chapters 4 and 5
+        // would now be worn (two chapters in a row), so they sit two apart.
         let memories = [
             memory(
-                4,
+                3,
                 "APPEARANCE",
                 "左小指缠着七圈蓝丝带，根部有一道细而深的新痕",
             ),
@@ -268,5 +300,43 @@ mod tests {
                 "沈砚：袖口常滑下去露出手腕"
             ]
         );
+    }
+
+    #[test]
+    fn batch6_a_look_worn_once_stays_worn_after_the_writer_stops() {
+        // Batch 6: chapters 3 and 4 both wrote it; the writer then stopped,
+        // so chapters 5 and 6 did not. It stays worn instead of bouncing
+        // back into the recall list.
+        let memories = [
+            memory(3, "HABIT", "习惯把帆布包挂在椅背"),
+            memory(4, "HABIT", "习惯把帆布包挂在椅背"),
+            memory(5, "HABIT", "习惯把铅笔别在耳后"),
+            memory(6, "HABIT", "习惯把铅笔别在耳后"),
+        ];
+        let on_stage = ["沈砚".to_string()];
+        let query = RecallQuery {
+            on_stage: &on_stage,
+            people: &on_stage,
+            text: "",
+        };
+        let recalled = recall(&memories, &query, 40)
+            .into_iter()
+            .map(|item| item["detail"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(!recalled.contains(&"习惯把帆布包挂在椅背".to_string()));
+        assert!(worn(&memories)
+            .iter()
+            .any(|detail| detail.contains("帆布包")));
+    }
+
+    #[test]
+    fn batch6_a_look_recorded_two_chapters_apart_is_not_worn() {
+        let memories = [
+            memory(3, "HABIT", "习惯把帆布包挂在椅背"),
+            memory(5, "HABIT", "习惯把帆布包挂在椅背"),
+        ];
+        assert!(!worn(&memories)
+            .iter()
+            .any(|detail| detail.contains("帆布包")));
     }
 }

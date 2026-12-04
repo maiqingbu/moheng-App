@@ -52,7 +52,10 @@ fn execute(state: &KernelState, request: serde_json::Value) -> serde_json::Value
 /// 2026-10-24: qwen3.8-flash stopped mid-object with finish_reason stop.
 /// A reply missing a required field is generated again by the product.
 fn execute_model_step(state: &KernelState, request: serde_json::Value) -> serde_json::Value {
-    const ATTEMPTS: usize = 3;
+    // Real run 2026-12-03: the book route failed three times for three
+    // different reasons (output cut off, replayed opening, dialogue-only
+    // step); a fresh generation is what the author would try again.
+    const ATTEMPTS: usize = 6;
     for attempt in 1..=ATTEMPTS {
         let mut request = request.clone();
         if attempt > 1 {
@@ -85,6 +88,10 @@ fn retryable_real_production_error(error: &str) -> bool {
     [
         "B08_CANON_CONFLICT_CHANGE_REQUEST_REQUIRED",
         "P01_MODEL_JSON_INVALID",
+        // 2026-12-03 batch 12 acceptance: qwen-plus wrote a chapter plan past
+        // the output ceiling. A truncated plan is model variance; the next
+        // attempt asks again and can produce a shorter one.
+        "P01_MODEL_OUTPUT_TRUNCATED",
         "B08_PLANNING_CONTRACT",
         "B08_AUDIT_CONTRACT",
         "B08_RENDER_OUTPUT_INVALID",
@@ -95,6 +102,14 @@ fn retryable_real_production_error(error: &str) -> bool {
         "B08_RENDER_REPEATED_PHRASES",
         "B08_RENDER_SIGNING_REPETITION",
         "B08_AUDIT_INCOMPLETE",
+        // 2026-12-03: qwen-plus listed every sentence in evidenceRanges and was
+        // cut off twice; the prompt and retry now cap that list, and a chapter
+        // that still truncates is written again like other model variance.
+        "B08_AUDIT_OUTPUT_TRUNCATED",
+        // 2026-12-03 batch 12: the plan leaves an object at a fixed place and
+        // the prose used it elsewhere; the chapter is written again with the
+        // contradiction named.
+        "B08_OBJECT_STATE_CONFLICT",
         "B08_CANON_SEMANTICS_UNRESOLVED_PREDICATE_SEMANTICS",
         // A declared reservation the audit says this chapter revealed early:
         // the chapter is written again, as the user would.
@@ -132,7 +147,11 @@ fn rejected_expansion_has_saved_draft(
 }
 
 fn budget_exhausted(error: &str) -> bool {
-    error.contains("BUDGET_EXCEEDED") || error.contains("budget hard limit")
+    error.contains("BUDGET_EXCEEDED")
+        || error.contains("budget hard limit")
+        // Batch 0: a chapter short of the rewrite and compression reserve
+        // asks for the same author action as an exhausted allowance.
+        || error.contains("B08_PRODUCTION_BUDGET_INSUFFICIENT")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1017,6 +1036,14 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
     let resume_opening_job = std::env::var("MOHENG_REAL_TEN_CHAPTERS_RESUME_OPENING_JOB").ok();
     let reset_opening_quota =
         std::env::var("MOHENG_REAL_TEN_CHAPTERS_RESET_OPENING_QUOTA").as_deref() == Ok("1");
+    // What the author does in the app when a held chapter is short of the
+    // rewrite and compression reserve.
+    let reset_chapter_quota =
+        std::env::var("MOHENG_REAL_TEN_CHAPTERS_RESET_QUOTA").as_deref() == Ok("1");
+    // After a route revision an existing chapter plan is stale (PLAN_STALE);
+    // plan the planned chapters again instead of asking production to use it.
+    let recompile_plans =
+        std::env::var("MOHENG_REAL_TEN_CHAPTERS_RECOMPILE_PLANS").as_deref() == Ok("1");
     assert!(
         !resume_route || resumed_project.is_some(),
         "route resume requires a signed project"
@@ -1088,7 +1115,10 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(committed, vec![1, 2, 3], "resume at the signed opening");
+        assert!(
+            committed.len() >= 3 && committed.iter().copied().eq(1..=committed.len() as i64),
+            "resume continues a committed opening prefix: {committed:?}"
+        );
         let signing = ai_novel_production_system_core::repositories::production::ProductionRepository::center_projection(
             &connection, &project_id,
         ).unwrap()["signing"].clone();
@@ -1175,18 +1205,36 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
     }
 
     for number in 4..=10_i64 {
-        let existing: Option<String> = state
-            .manager
-            .open(&project_id, "", NOW)
-            .unwrap()
+        let connection = state.manager.open(&project_id, "", NOW).unwrap();
+        let existing: Option<(String, String)> = connection
             .query_row(
-                "SELECT chapter_id FROM chapters WHERE project_id=?1 AND chapter_no=?2",
+                "SELECT chapter_id,status FROM chapters WHERE project_id=?1 AND chapter_no=?2",
                 libsql_rusqlite::params![project_id, number],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .ok();
-        let chapter_id = match existing {
-            Some(chapter_id) => chapter_id,
+        if existing
+            .as_ref()
+            .is_some_and(|(_, status)| status == "COMMITTED")
+        {
+            continue;
+        }
+        // What the author does in the app: a chapter held for narrative
+        // review is produced again from the held job.
+        let retry_job: Option<String> = existing
+            .as_ref()
+            .and_then(|(chapter_id, _)| {
+                connection
+                    .query_row(
+                        "SELECT job_id FROM jobs WHERE project_id=?1 AND chapter_id=?2 AND job_type='CHAPTER' AND status='BLOCKED' AND error_code='B08_NARRATIVE_REVIEW_REQUIRED' ORDER BY updated_at DESC,rowid DESC LIMIT 1",
+                        libsql_rusqlite::params![project_id, chapter_id],
+                        |row| row.get(0),
+                    )
+                    .ok()
+            });
+        drop(connection);
+        let chapter_id = match &existing {
+            Some((chapter_id, _)) => chapter_id.clone(),
             None => execute(
                 &state,
                 json!({
@@ -1200,7 +1248,21 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
                 .unwrap()
                 .to_owned(),
         };
-        if !chapter_plan_exists(&state, &project_id, &chapter_id) {
+        if reset_chapter_quota {
+            execute(
+                &state,
+                json!({
+                    "type":"production_reset_chapter_quota",
+                    "commandId":format!("{prefix}:quota-{number}"),
+                    "idempotencyKey":format!("{prefix}:quota-{number}:key"),
+                    "projectId":project_id,
+                    "expectedRevision":current_revision(&state, &project_id),
+                    "requestedAt":NOW,
+                    "payload":{"chapterId":chapter_id}
+                }),
+            );
+        }
+        if recompile_plans || !chapter_plan_exists(&state, &project_id, &chapter_id) {
             compile_real_chapter_plan(
                 &state,
                 &project_id,
@@ -1217,7 +1279,7 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
             &format!("{prefix}:produce:{number}"),
             "承接上一章结尾，推进主线调查，并让主角的选择产生可核对的后果。",
             ChapterRecovery::StopAtAuthorGate,
-            None,
+            retry_job,
         );
     }
 
@@ -2963,4 +3025,359 @@ fn configured_provider_craft_lab_writes_round_six() {
         serde_json::to_string_pretty(&facts).unwrap(),
     )
     .unwrap();
+}
+
+/// Batch 15 leftover, targeted: with prose defects a reader can point at,
+/// does the real audit model fill `qualityFindings`? Batch 15 only proved the
+/// prompt now defines the field; the ten-chapter run still returned none.
+#[test]
+#[ignore = "real provider: targeted audit sample; spends configured API budget"]
+fn configured_provider_reports_quality_findings_on_a_defective_sample() {
+    assert_eq!(
+        std::env::var("MOHENG_RUN_REAL_AUDIT_SAMPLE").as_deref(),
+        Ok("1"),
+        "set MOHENG_RUN_REAL_AUDIT_SAMPLE=1 to acknowledge real API use"
+    );
+    let (paths, _) = real_state();
+    let _model_override = ModelOverride::from_env(&paths);
+    let gateway = ConfiguredProductionGateway::for_desktop(paths);
+    let profile = gateway.resolve_step_profile("AUDIT_EXTRACT").unwrap();
+    // Planted defects: a repeated sentence (REPETITION), a medicine count
+    // that drops from seven to six with no removal (CONTRADICTION), a paper
+    // with no antecedent (DANGLING), and 3:10 to five o'clock in under half
+    // an hour (TIMELINE).
+    let body =
+        "下午三点，林晚把药包从布袋里一包包取出来，排在灶台边。她数了两遍，桌上只有七包药。\n\
+她拿起电话，拨给母亲，问药是不是已经寄出。母亲说昨天下午就寄了。\n\
+她伸手把窗帘拉开一条缝，楼下停着一辆空着的公交。\n\
+她伸手把窗帘拉开一条缝，楼下还是那辆空公交。\n\
+墙上的钟指着三点十分。她把那张纸折好，塞进抽屉最里面。\n\
+不到半小时，同一只钟敲了五下，窗外天已经黑透。\n\
+她回头数了数灶台边的药包，桌上只剩六包。";
+    let sentences = sample_sentences(body);
+    let input = json!({
+        "chapterId":"chap:audit-sample",
+        "chapterPlanRef":{"artifactId":"plan:audit-sample","version":1,"payloadHash":"0".repeat(64)},
+        "chapterPlan":{
+            "chapterId":"chap:audit-sample",
+            "chapterTitle":"样本章",
+            "chapterGoal":"林晚确认母亲的药出了问题",
+            "activeTaskRefs":[],
+            "continuityActions":[],
+            "requiredStateOutcomes":[],
+            "forbiddenTransitions":[]
+        },
+        "contextManifestRef":{"artifactId":"context:audit-sample","version":1,"payloadHash":"0".repeat(64)},
+        "authorityContext":{"entities":[],"canonFacts":[],"tasks":[],"storyTime":{"current":"故事第一天下午"}},
+        "auditPolicyContract":{
+            "gatePolicyRef":{"artifactId":"policy:gate:sample","version":1,"payloadHash":"0".repeat(64)},
+            "gatePolicyPayloadHash":"0".repeat(64),
+            "canonSemanticPolicyVersion":"1.0.0",
+            "canonSemanticPolicy":{"rules":[]}
+        },
+        "candidateRef":{"artifactId":"candidate:audit-sample","version":1,"payloadHash":"0".repeat(64)},
+        "body":body,
+        "bodySentences":sentences,
+        "openThreads":[],
+        "qualityReportRef":serde_json::Value::Null,
+        "continuityDetailsWanted":false
+    });
+    let response = gateway
+        .invoke_typed_with_profile("AUDIT_EXTRACT", &input, &profile)
+        .unwrap_or_else(|failure| panic!("audit sample call failed: {failure:?}"));
+    let raw: serde_json::Value =
+        serde_json::from_str(response.raw_response.as_deref().unwrap_or("null")).unwrap();
+    let content = raw["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
+    let content = content
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let parsed: serde_json::Value = serde_json::from_str(content)
+        .unwrap_or_else(|error| panic!("audit sample is not JSON ({error}): {content}"));
+    println!(
+        "REAL_AUDIT_SAMPLE status={} unresolvedHard={} qualityFindings={}",
+        parsed["status"], parsed["unresolvedHard"], parsed["qualityFindings"]
+    );
+    ai_novel_production_system_core::model_output::check("AUDIT_EXTRACT", &parsed)
+        .unwrap_or_else(|error| panic!("audit sample breaks its contract: {error}"));
+    let findings = parsed["qualityFindings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("qualityFindings is not an array: {parsed}"));
+    let flat = body.replace(['\n', ' ', '\u{3000}'], "");
+    for finding in findings {
+        let kind = finding["kind"].as_str().unwrap_or("");
+        let quote = finding["quote"].as_str().unwrap_or("");
+        println!(
+            "REAL_AUDIT_SAMPLE_FINDING kind={kind} problem={} quote={quote}",
+            finding["problem"]
+        );
+        assert!(
+            [
+                "CONTRADICTION",
+                "REPETITION",
+                "DANGLING",
+                "SCENE_JUMP",
+                "TIMELINE"
+            ]
+            .contains(&kind),
+            "unknown quality kind: {kind}"
+        );
+        assert!(
+            flat.contains(&quote.replace(['\n', ' ', '\u{3000}'], "")),
+            "quality finding quote is not verbatim from the body: {quote}"
+        );
+    }
+    assert!(
+        !findings.is_empty(),
+        "the sample has repeated sentences, a count contradiction, a dangling paper \
+         and a broken clock, but the audit returned no quality findings: {content}"
+    );
+}
+
+/// Splits a sample body the way `bodySentences` numbers it: one sentence per
+/// terminal mark, punctuation kept.
+fn sample_sentences(body: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    for character in body.chars() {
+        if character == '\n' {
+            continue;
+        }
+        current.push(character);
+        if "。！？".contains(character) {
+            sentences.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.trim().is_empty() {
+        sentences.push(current);
+    }
+    sentences
+}
+
+/// Batch 17 leftover, targeted: does the real planner emit contract-extra
+/// fields (the batch-15 run hit a nested `openingThreat` twice, costing two
+/// retries), and does normalization leave the plan contract-valid?
+#[test]
+#[ignore = "real provider: targeted planning sample; spends configured API budget"]
+fn configured_provider_plans_opening_without_contract_extras() {
+    assert_eq!(
+        std::env::var("MOHENG_RUN_REAL_PLAN_SAMPLE").as_deref(),
+        Ok("1"),
+        "set MOHENG_RUN_REAL_PLAN_SAMPLE=1 to acknowledge real API use"
+    );
+    let database = std::env::var("MOHENG_REAL_PLAN_SAMPLE_DB").unwrap_or_else(|_| {
+        "/Users/mac/Library/Application Support/com.moheng.ai-novel-production-system/projects/prj:6ef87966c2524e0ddc282d2a/project.db".to_owned()
+    });
+    let connection = libsql_rusqlite::Connection::open(&database)
+        .unwrap_or_else(|error| panic!("cannot open {database}: {error}"));
+    let bible_raw: String = connection
+        .query_row(
+            "SELECT p.payload_json FROM canonical_heads h
+             JOIN artifact_payloads p ON p.artifact_id=h.artifact_id AND p.version=h.version
+             WHERE h.artifact_type='StoryBible' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| panic!("cannot read the story bible: {error}"));
+    let bible: serde_json::Value = serde_json::from_str(&bible_raw).unwrap();
+    drop(connection);
+
+    let (paths, _) = real_state();
+    let _model_override = ModelOverride::from_env(&paths);
+    let gateway = ConfiguredProductionGateway::for_desktop(paths);
+    let profile = gateway.resolve_step_profile("PLAN_CHAPTER_CRAFT").unwrap();
+    let input = json!({
+        "chapterNumber":1,
+        "chapterId":"chap:plan-sample",
+        "chapterLengthRange":{"min":1800,"max":2400},
+        "aimChars":2000,
+        "chapterRoleOptions":ai_novel_production_system_core::chapter_craft::CHAPTER_ROLES,
+        "horizonPreviewCapacity":3,
+        "storyBible":bible,
+        "creationLedger":{
+            "shapes":[],"devices":[],"endings":[],"lastChapterPlaces":[],"introducedPeople":[]
+        },
+        "recentChapters":[],
+        "recentActualEvents":[],
+        "recentCommittedProse":[],
+        "establishedFacts":[],
+        "avoidDetails":[],
+        "avoidPhrases":[],
+        "avoidTics":[]
+    });
+    const TOP_KEYS: [&str; 17] = [
+        "payloadSchema",
+        "chapterId",
+        "chapterTitle",
+        "compiledFromProjectRevision",
+        "compiledFromStateDigest",
+        "contextManifestRef",
+        "chapterGoal",
+        "chapterRole",
+        "activeTaskRefs",
+        "continuityActions",
+        "requiredStateOutcomes",
+        "forbiddenTransitions",
+        "knowledgeBoundaries",
+        "reservationRefs",
+        "horizonPreview",
+        "craft",
+        "openingThreat",
+    ];
+    const CRAFT_KEYS: [&str; 11] = [
+        "situationChange",
+        "scenes",
+        "endHook",
+        "bigTurn",
+        "smallDiscovery",
+        "protagonistWin",
+        "device",
+        "warmth",
+        "emotionalBeat",
+        "newLosses",
+        "openingThreat",
+    ];
+    let extras = |plan: &serde_json::Value| -> (Vec<String>, Vec<String>) {
+        let top = plan
+            .as_object()
+            .map(|object| {
+                object
+                    .keys()
+                    .filter(|key| !TOP_KEYS.contains(&key.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let craft = plan
+            .pointer("/craft")
+            .and_then(serde_json::Value::as_object)
+            .map(|craft| {
+                craft
+                    .keys()
+                    .filter(|key| !CRAFT_KEYS.contains(&key.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        (top, craft)
+    };
+    let call_plan = |payload: &serde_json::Value, round: &str| -> serde_json::Value {
+        let response = gateway
+            .invoke_typed_with_profile("PLAN_CHAPTER_CRAFT", payload, &profile)
+            .unwrap_or_else(|failure| panic!("planning sample {round} call failed: {failure:?}"));
+        let raw: serde_json::Value =
+            serde_json::from_str(response.raw_response.as_deref().unwrap_or("null")).unwrap();
+        let content = raw["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim();
+        let content = content
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+        serde_json::from_str(content).unwrap_or_else(|error| {
+            panic!("planning sample {round} is not JSON ({error}): {content}")
+        })
+    };
+    let mut plan = call_plan(&input, "plain");
+    let (mut top_extras, mut craft_extras) = extras(&plan);
+    if top_extras.is_empty() && craft_extras.is_empty() {
+        // The batch-15 failure came from the repair loop: a previous plan
+        // already carried openingThreat, and the model returned it again.
+        let mut previous = plan.clone();
+        previous["openingThreat"] = json!({
+            "event":"房东通知沈砚三天内搬离出租屋",
+            "deadline":"三天后",
+            "onPage":"房东把限期搬离通知贴在门上"
+        });
+        let mut repair = input.clone();
+        repair["planFeedback"] = json!({
+            "problems":["chapterTitle 必须是 4 到 16 个汉字的实体名称"],
+            "previousPlan":previous
+        });
+        plan = call_plan(&repair, "repair");
+        (top_extras, craft_extras) = extras(&plan);
+        println!("REAL_PLAN_SAMPLE round=repair");
+        if top_extras.is_empty() && craft_extras.is_empty() {
+            // Placement probe: the model dropped the field when repairing.
+            // Ask for it explicitly to see which level it lands on.
+            let mut repair = repair.clone();
+            repair["planFeedback"] = json!({
+                "problems":["计划缺少 openingThreat，请按提示词为第 1 章补上"],
+                "previousPlan":plan
+            });
+            plan = call_plan(&repair, "placement");
+            (top_extras, craft_extras) = extras(&plan);
+            println!("REAL_PLAN_SAMPLE round=placement");
+        }
+    } else {
+        println!("REAL_PLAN_SAMPLE round=plain");
+    }
+    let nested_threat = plan.pointer("/craft/openingThreat").is_some();
+    println!(
+        "REAL_PLAN_SAMPLE top_extras={top_extras:?} craft_extras={craft_extras:?} \
+         nested_openingThreat={nested_threat} raw={plan}"
+    );
+
+    let raw_check = ai_novel_production_system_core::planning::validate_chapter_plan(&plan).err();
+    let normalized = ai_novel_production_system_core::planning::normalize_chapter_plan_model_output(
+        plan.clone(),
+        &[],
+        &json!({}),
+    );
+    if let Some(normalized_object) = normalized.as_object() {
+        let leftovers: Vec<&String> = normalized_object
+            .keys()
+            .filter(|key| !TOP_KEYS.contains(&key.as_str()))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "top-level extras survived: {leftovers:?}"
+        );
+        let craft_leftovers: Vec<&String> = normalized_object
+            .get("craft")
+            .and_then(serde_json::Value::as_object)
+            .map(|craft| {
+                craft
+                    .keys()
+                    .filter(|key| !CRAFT_KEYS.contains(&key.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            craft_leftovers.is_empty(),
+            "craft extras survived: {craft_leftovers:?}"
+        );
+        assert!(
+            normalized.pointer("/craft/openingThreat").is_none(),
+            "a nested openingThreat survived normalization"
+        );
+    } else {
+        panic!("normalization did not return an object: {normalized}");
+    }
+    let triggered = !top_extras.is_empty() || !craft_extras.is_empty();
+    println!("REAL_PLAN_SAMPLE_TRIGGERED={triggered}");
+    if triggered {
+        assert!(
+            raw_check
+                .as_deref()
+                .is_some_and(|error| error.contains("Additional properties")),
+            "a plan with extras did not fail the raw contract: {raw_check:?}"
+        );
+    }
+    match ai_novel_production_system_core::planning::validate_chapter_plan(&normalized) {
+        Ok(()) => println!("REAL_PLAN_SAMPLE_NORMALIZED=contract-valid"),
+        Err(error) => {
+            assert!(
+                !error.contains("Additional properties"),
+                "normalized plan still has unknown properties: {error}"
+            );
+            println!("REAL_PLAN_SAMPLE_NORMALIZED=other-error {error}");
+        }
+    }
 }

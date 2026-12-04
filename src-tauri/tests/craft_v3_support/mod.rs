@@ -55,6 +55,7 @@ pub fn craft_plan(input: &Value, chapter: i64, vague: bool) -> Value {
     let mut plan = json!({
         "payloadSchema":"chapter-plan.r2",
         "chapterId":input["chapterId"],
+        "chapterTitle":format!("假账第{chapter}次对不上"),
         "compiledFromProjectRevision":input["compiledFromProjectRevision"],
         "compiledFromStateDigest":input["compiledFromStateDigest"],
         "contextManifestRef":input["contextManifestRef"],

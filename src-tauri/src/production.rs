@@ -803,6 +803,19 @@ fn parse_provider_model_payload(value: Value) -> Result<Value, String> {
     if choices.as_array().is_some_and(|items| items.is_empty()) {
         return Err("P01_PROVIDER_CONTENT_MISSING:choices is empty".into());
     }
+    // A reply that hit the output cap and a reply whose JSON is malformed are
+    // different failures: the first one is retried with a shorter list, the
+    // second one with the output spec.
+    let finish_reason = value
+        .pointer("/choices/0/finish_reason")
+        .or_else(|| value.pointer("/choices/0/finishReason"))
+        .and_then(Value::as_str);
+    if matches!(finish_reason, Some("length" | "max_tokens")) {
+        return Err(format!(
+            "P01_MODEL_OUTPUT_TRUNCATED:finish_reason={}; 输出在上限处被截断：减少本次列出的条目数量，或把长内容分条生成后重试；不要原样重发。",
+            finish_reason.unwrap_or_default()
+        ));
+    }
     let content = value
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -941,6 +954,15 @@ pub(crate) fn parse_provider_model_payload_for_capability(
             Ok(payload)
         }
         Ok(payload) => Ok(payload),
+        // A capped reply is not recovered as a partial body: the report must
+        // name the truncation, and the audit gets its own code.
+        Err(error) if error.starts_with("P01_MODEL_OUTPUT_TRUNCATED") => {
+            if capability == "AUDIT_EXTRACT" {
+                Err(format!("B08_AUDIT_OUTPUT_TRUNCATED:{error}"))
+            } else {
+                Err(error)
+            }
+        }
         Err(error)
             if matches!(
                 capability,
@@ -954,6 +976,16 @@ pub(crate) fn parse_provider_model_payload_for_capability(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Final typography for a chapter body: trimmed, normalized and split at
+/// sentence ends so no paragraph runs past the unbroken limit. Every path
+/// that can replace the body applies it: the initial render, the expansion,
+/// each rewrite, and the length compression.
+fn tidy_final_prose(text: &str) -> String {
+    crate::chapter_craft::break_long_paragraphs(&crate::chapter_craft::normalize_typography(
+        text.trim(),
+    ))
 }
 
 fn classify_provider_body(raw: &str) -> Option<&'static str> {
@@ -1063,7 +1095,7 @@ pub(crate) fn execute_production_model_with_profile_recorded(
             // cut off at the output limit, resent as it was, and cut off again.
             Resend::Unreadable => Some((
                 "P01_MODEL_JSON_INVALID",
-                "上一次回复不是完整的 JSON，多半是太长被截断了。重新返回完整回复：每个列表只留必需的条目，宁少勿多，不要一句正文对应一条。",
+                truncation_resend_instruction(capability),
             )),
             Resend::First => None,
         };
@@ -1075,6 +1107,17 @@ pub(crate) fn execute_production_model_with_profile_recorded(
         )?;
         Ok((spec.model_run_id.clone(), outcome))
     })
+}
+
+/// What a cut-off reply is told before its one resend. Real run 2026-12-03:
+/// the audit listed every sentence in `evidenceRanges`, hit the output limit
+/// twice, and held the opening chapter; the retry names that list and its cap.
+fn truncation_resend_instruction(capability: &str) -> &'static str {
+    if capability == "AUDIT_EXTRACT" {
+        "上一次审计回复在输出上限处被截断，最可能是 evidenceRanges 按 bodySentences 逐句罗列。重新返回完整 JSON：evidenceRanges 最多 8 条，只引用 qualityFindings 各条对应的句子；qualityFindings 最多 5 条，为空时必须是 []。canonCandidates、knowledgeCandidates 各最多 12 条，continuityCandidates 最多 3 条。不要逐句列举正文。"
+    } else {
+        "上一次回复不是完整的 JSON，多半是太长被截断了。重新返回完整回复：每个列表只留必需的条目，宁少勿多，不要一句正文对应一条。"
+    }
 }
 
 /// Which call of a step `resend_once_on_invalid_json` makes.
@@ -1094,10 +1137,15 @@ pub(crate) fn resend_once_on_invalid_json<T>(
     mut run: impl FnMut(&ModelRunSpec, Resend<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     match run(spec, Resend::First) {
-        Err(error) if error.contains("P01_MODEL_JSON_INVALID:") => run(
-            &follow_up_spec(spec, ":truncated-resend", 1)?,
-            Resend::Unreadable,
-        ),
+        Err(error)
+            if error.contains("P01_MODEL_JSON_INVALID:")
+                || error.contains("P01_MODEL_OUTPUT_TRUNCATED:") =>
+        {
+            run(
+                &follow_up_spec(spec, ":truncated-resend", 1)?,
+                Resend::Unreadable,
+            )
+        }
         Err(error) if error.contains(crate::model_output::OFF_SPEC) => run(
             &follow_up_spec(spec, ":off-spec-resend", 1)?,
             Resend::OffSpec(&error),
@@ -1148,6 +1196,10 @@ struct ReservedRuns {
     outcome: i64,
     /// Those, and the audit (an opening's also answers its feedback).
     submission: i64,
+    /// The chapter's one rewrite call.
+    rewrite: i64,
+    /// The chapter's one length-compression call.
+    compression: i64,
     /// Those, and confirming what the rewrite left.
     polish: i64,
 }
@@ -1157,12 +1209,22 @@ impl ReservedRuns {
         let event = 1;
         let outcome = event + i64::from(has_stage_step);
         let submission = outcome + 1 + i64::from(opening);
+        let rewrite = 1;
+        let compression = 1;
         Self {
             event,
             outcome,
             submission,
+            rewrite,
+            compression,
             polish: submission + 1,
         }
+    }
+
+    /// What a fresh attempt must still be able to spend: the required steps
+    /// after the rewrite, plus the rewrite and compression calls themselves.
+    fn reserved_total(&self) -> i64 {
+        self.polish + self.rewrite + self.compression
     }
 }
 
@@ -1930,6 +1992,16 @@ fn same_retry_context_except_gate_policy(
     normalize(previous) == normalize(current)
 }
 
+/// Whether a plan-rebind failure means the stored plan no longer fits the
+/// chapter's current authority, so the retry must compile a new plan.
+fn plan_rebind_needs_recompile(error: &str) -> bool {
+    error == "CONTEXT_SCOPE_SELECTION_INVALID"
+        || error == "TASK_SCOPE_VIOLATION"
+        || error == "CONTINUITY_BRIDGE_REQUIRED"
+        || error.starts_with("PLAN_STALE")
+        || error.starts_with("CHAPTER_PLAN_CONTRACT:")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reusable_opening_plan_for_retry(
     connection: &libsql_rusqlite::Connection,
@@ -2033,7 +2105,10 @@ fn reusable_opening_plan_for_retry(
         let context_command_id = format!("{command_id}:retry-context");
         let mut context = artifact(
             project_id,
-            context_id.to_owned(),
+            // Batch 17: when the rebind turns out to be impossible and the
+            // retry plans from scratch, the fresh context keeps `context_id`.
+            // This retry-local rebind context must not take that id.
+            format!("{context_id}:retry-context"),
             ArtifactType::ContextManifest,
             chapter_id,
             context_payload.clone(),
@@ -2066,7 +2141,12 @@ fn reusable_opening_plan_for_retry(
         plan_payload["contextManifestRef"] =
             serde_json::to_value(&context_ref).map_err(|error| error.to_string())?;
         let plan_command_id = format!("{command_id}:retry-plan-rebind");
-        let planning_receipt = crate::planning::recompile_chapter_plan_owner(
+        // Batch 17 acceptance: a held chapter's plan may name tasks or
+        // reservations the current route no longer holds, and rebinding it
+        // failed the retry with CONTEXT_SCOPE_SELECTION_INVALID instead of
+        // replanning. Such a plan is not reusable; fall through to a fresh
+        // plan for this retry.
+        let planning_receipt = match crate::planning::recompile_chapter_plan_owner(
             connection,
             project_id,
             chapter_id,
@@ -2083,7 +2163,11 @@ fn reusable_opening_plan_for_retry(
             *current_revision,
             now,
             Some(&planning_model_run_id),
-        )?;
+        ) {
+            Ok(receipt) => receipt,
+            Err(error) if plan_rebind_needs_recompile(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         *current_revision = planning_receipt.after_revision;
         let plan_ref = planning_receipt
             .committed_artifact_refs
@@ -3126,6 +3210,18 @@ fn run_chapter_production_inner(
                         &mut plan,
                         horizon_capacity,
                     ));
+                    // Batch 1: the last pass stays lenient for fixable shape
+                    // problems, but a chapter goal still written as a script
+                    // stops here instead of being handed to the writer.
+                    // Acceptance 2026-12-02: the planner could not shorten its
+                    // own 46–53-character goals, so the last pass keeps the
+                    // result clause; an unshortenable goal still stops.
+                    if planner.capability() == crate::craft_plan::PLAN_CHAPTER_CRAFT {
+                        crate::craft_plan::fit_chapter_goal(&mut plan);
+                        if let Some(problem) = crate::craft_plan::direction_length_problem(&plan) {
+                            return Err(format!("B08_PLAN_DIRECTION_TOO_LONG:{problem}"));
+                        }
+                    }
                 }
                 crate::planning::validate_chapter_plan(&plan)
                     .map_err(|e| format!("B08_PLANNING_CONTRACT:{e}"))?;
@@ -3287,6 +3383,28 @@ fn run_chapter_production_inner(
         }
         _ => None,
     };
+    // Batch 3: the writer and the audit see the same hidden volume view as
+    // the planner. Before the last stage, later stage goals, the volume goal
+    // and the climax stay out of their authority context too; the context
+    // artifact itself keeps its references.
+    let mut authority_context = authority_context;
+    if let (Some(stage), Some(number)) = (&stage_step, chapter_number) {
+        let direction = crate::book_direction::for_chapter(
+            connection,
+            &project_id,
+            &chapter_id,
+            i64::from(number),
+        )
+        .map_err(|error| error.to_string())?;
+        if direction
+            .as_ref()
+            .is_some_and(|value| value.get("climax").is_none())
+        {
+            let mut holder = json!({"authorityContext":authority_context});
+            crate::book_direction::hide_volume_end(&mut holder, &stage.task_id);
+            authority_context = holder["authorityContext"].clone();
+        }
+    }
     // Owner decision (2026-10-24): the v1.2 enrichment, its quality report
     // and S40 candidate repair are retired from chapter production; the v2
     // craft skills and the rule checks guide the writing instead.
@@ -3508,6 +3626,22 @@ fn run_chapter_production_inner(
         )
     };
     let reserved = ReservedRuns::new(stage_step.is_some(), execution_mode == "OPENING_BOOTSTRAP");
+    // Batch 0: one rewrite and one compression call belong to every fresh
+    // chapter attempt. When the chapter cannot afford them, the attempt fails
+    // here instead of writing a chapter it can never polish.
+    let fresh_attempt = resumed_prose.is_none() && resumed_draft.is_none() && !review_resumed;
+    if fresh_attempt && gateway.selects_main_event() {
+        let quota = ProductionRepository::chapter_quota(connection, &project_id, &chapter_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("B08_PRODUCTION_BUDGET_REQUIRED")?;
+        let remaining = quota["limit"].as_i64().unwrap_or(0) - quota["used"].as_i64().unwrap_or(0);
+        let required = reserved.reserved_total();
+        if remaining < required {
+            return Err(format!(
+                "B08_PRODUCTION_BUDGET_INSUFFICIENT:remaining={remaining}:required={required}; 本章需要预留一次改写和一次压缩调用，请先重置本章额度再重试。"
+            ));
+        }
+    }
     let has_review_room = |reserved, proposed| {
         if !gateway.selects_main_event() {
             return Ok(true);
@@ -3528,6 +3662,15 @@ fn run_chapter_production_inner(
             Ok(false)
         } else {
             has_review_room(reserved.polish, proposed)
+        }
+    };
+    // The rewrite and its one compression call stay reserved past the
+    // confirmation; a saved prose recheck never reopens them.
+    let room_for_rewrite = || {
+        if rechecking_saved_prose {
+            Ok(false)
+        } else {
+            has_review_room(reserved.polish + reserved.rewrite + reserved.compression, 0)
         }
     };
     use crate::chapter_length::character_count;
@@ -3694,6 +3837,13 @@ fn run_chapter_production_inner(
             "provider":render_profile.provider,"model":render_profile.model
         })
     });
+    // Recorded with the receipt: the attempt keeps one rewrite and one
+    // compression call for this chapter.
+    craft_skills["budgetReservation"] = json!({
+        "rewriteCalls":reserved.rewrite,
+        "compressionCalls":reserved.compression,
+        "requiredRemainingRuns":reserved.reserved_total(),
+    });
     let save_prose =
         |stage: &str, text: &str, run_ids: &[String], skills: &Value| -> Result<(), String> {
             if let Some(input_digest) = prose_input_digest.as_ref() {
@@ -3729,11 +3879,7 @@ fn run_chapter_production_inner(
     use crate::chapter_craft::duplicate_in_chapter;
     if gateway.enforces_chapter_length() && !prose_resumed {
         let in_range = |text: &str| length_range.accepts(character_count(text));
-        let tidy = |text: &str| {
-            crate::chapter_craft::break_long_paragraphs(
-                &crate::chapter_craft::normalize_typography(text.trim()),
-            )
-        };
+        let tidy = tidy_final_prose;
         let save_draft = |text: &str, run_ids: &[String], skills: &Value| {
             if duplicate_in_chapter(text).is_none() {
                 save_prose("RENDER", text, run_ids, skills)?;
@@ -3742,37 +3888,7 @@ fn run_chapter_production_inner(
         };
         body = tidy(&body);
         save_draft(&body, &prose_run_ids, &craft_skills)?;
-        let mut length = character_count(&body);
-        if length_range.is_far_too_long(length) {
-            // Round 13 (owner decision 2026-11-27): cutting a fifth or more
-            // of a redraw left lines without their setup (real run round
-            // 12), so the writer shortens its own draft once. It cut only 5%
-            // (real run round 13), so what is still too long is cut below.
-            let mut input = render_input;
-            input["outputFeedback"] = json!({
-                "rejectedFor":length_error(&body),
-                "previousDraft":body,
-                "instruction":format!(
-                    "上一稿有 {length} 字，要求 {}–{} 字（不算空格和换行）。把 previousDraft 压缩到 {} 字左右：每件事、每段对话的来回和结尾都留下，删走路、等待、重复确认和不改变局面的描写，不加新内容。",
-                    length_range.min, length_range.max, length_range.aim()
-                )
-            });
-            let (run_id, outcome) = craft_call(
-                "compress-length",
-                render_capability,
-                &render_profile,
-                3,
-                input,
-            )?;
-            prose_run_ids.push(run_id);
-            body = tidy(&rendered_body(&outcome)?);
-            length = character_count(&body);
-            // Owner decision 2026-11-25: a draft still this long is not cut down.
-            if length_range.is_too_long_to_cut(length) {
-                return Err(length_error(&body));
-            }
-            save_draft(&body, &prose_run_ids, &craft_skills)?;
-        }
+        let length = character_count(&body);
         if length < length_range.min {
             // LD-7 (real run 2026-11-01, round 11): one expansion added
             // 100-300 characters to chapters 300-600 short, so one still
@@ -3913,7 +4029,7 @@ fn run_chapter_production_inner(
                 } else {
                     craft_skills["lengthAdjustmentFeedback"] = adjustment_feedback.clone();
                 }
-                body = expanded;
+                body = tidy(&expanded);
                 save_prose("RENDER", &body, &prose_run_ids, &craft_skills)?;
             }
             if adjustment_feedback["code"] == "B08_RENDER_DUPLICATE_SPAN" && !in_range(&body) {
@@ -3923,6 +4039,13 @@ fn run_chapter_production_inner(
                 return Err("B08_RENDER_REPEATED_PHRASES".into());
             }
         } else {
+            // Batch 1: the whole-chapter compression call is gone (it cut
+            // only 5% in the real round 13 run); the sentences are cut here.
+            // A draft too long for that still fails rather than losing its
+            // setups.
+            if length_range.is_too_long_to_cut(character_count(&body)) {
+                return Err(length_error(&body));
+            }
             let events = crate::chapter_length::planned_events(&plan_payload);
             // LD-4 (real run 2026-11-01): asked to compress, the writer cut
             // 0-10% of chapters a third too long; it now only chooses the
@@ -3969,7 +4092,12 @@ fn run_chapter_production_inner(
                     .filter_map(Value::as_u64)
                     .map(|number| number as usize)
                     .collect::<Vec<_>>();
-                body = crate::chapter_length::cut_sentences(&body, &cut, length_range, &events);
+                body = tidy(&crate::chapter_length::cut_sentences(
+                    &body,
+                    &cut,
+                    length_range,
+                    &events,
+                ));
                 if duplicate_in_chapter(&body).is_none() {
                     save_prose("RENDER", &body, &prose_run_ids, &craft_skills)?;
                 }
@@ -4065,7 +4193,6 @@ fn run_chapter_production_inner(
         // one is a finding like the others, so the rewrite has to answer it.
         // They lead every finding: the rewrite applies at most eight edits
         // (real run 2026-10-25).
-        let repeated = crate::chapter_craft::overused_phrases(&chapter_history.bodies, &body);
         // QC-1.4/1.5 (owner decision 2026-10-26): the continuity check names
         // the sentences contradicting earlier chapters and which repeated
         // short phrases are catchphrases; both lead the findings too.
@@ -4088,15 +4215,45 @@ fn run_chapter_production_inner(
         // reach of the three latest chapters; replays are looked for in the
         // opening too.
         let opening_count = crate::repositories::project_entry::OPENING_CHAPTER_COUNT;
-        let replay_chapters = with_opening_chapters(
-            &prior_chapters,
-            &NarrativeRepository::final_bodies_by_chapter(connection, &project_id, opening_count)
+        let opening =
+            NarrativeRepository::final_bodies_by_chapter(connection, &project_id, opening_count)
                 .map_err(|error| error.to_string())?
                 .into_iter()
                 .filter(|(chapter_no, _)| (1..=opening_count).contains(chapter_no))
-                .collect::<Vec<_>>(),
+                .collect::<Vec<_>>();
+        let replay_chapters =
+            with_opening_chapters(&prior_chapters, &opening, chapter_number.map(i64::from));
+        // Batch 2: the prompt still carries the newest three chapters, but
+        // the deterministic repetition checks read a bounded window of the
+        // latest eight plus the opening, so a middle chapter (chapter 12
+        // redoing chapter 6) is no longer out of reach.
+        let dedup_window =
+            crate::repositories::ops::chapter_history(connection, &project_id, &chapter_id, 8)
+                .map_err(|error| error.to_string())?;
+        let dedup_bodies = dedup_bodies(
+            &dedup_window.recent,
+            &dedup_window.bodies,
+            &opening,
             chapter_number.map(i64::from),
         );
+        let repeated = crate::chapter_craft::overused_phrases(&dedup_bodies, &body);
+        let mut replay_chapters = replay_chapters;
+        for (chapter, body) in dedup_window.recent.iter().zip(&dedup_window.bodies) {
+            let Some(number) = chapter["chapterNo"].as_i64() else {
+                continue;
+            };
+            if chapter_number.is_some_and(|current| number < i64::from(current))
+                && !replay_chapters
+                    .iter()
+                    .any(|prior| prior["chapterNo"] == chapter["chapterNo"])
+            {
+                replay_chapters.push(numbered_prior_chapter(
+                    &chapter["chapterNo"],
+                    &Value::Null,
+                    body,
+                ));
+            }
+        }
         let covered = prior_chapters
             .iter()
             .filter(|entry| entry["excerpts"] == false)
@@ -4160,13 +4317,12 @@ fn run_chapter_production_inner(
                 json!(earlier_facts)
             );
             candidates = crate::chapter_craft::catchphrase_candidates(
-                &chapter_history.bodies,
+                &dedup_bodies,
                 &body,
                 &names,
                 &story_text,
             );
-            motif_candidates =
-                crate::chapter_craft::motif_candidates(&chapter_history.bodies, &body, &names);
+            motif_candidates = crate::chapter_craft::motif_candidates(&dedup_bodies, &body, &names);
             continuity_input = Some(json!({
                 "chapterNumber":chapter_number,
                 "earlierFacts":earlier_facts,
@@ -4276,8 +4432,8 @@ fn run_chapter_production_inner(
             let other = crate::chapter_craft::replayed_transition_findings(&replay_chapters, text)
                 .into_iter()
                 .chain(crate::chapter_craft::replayed_dialogue_findings(
-                    &chapter_history.recent,
-                    &chapter_history.bodies,
+                    &dedup_window.recent,
+                    &dedup_window.bodies,
                     text,
                 ))
                 .chain(crate::chapter_craft::narrative_continuity_findings(
@@ -4327,17 +4483,46 @@ fn run_chapter_production_inner(
             &body,
         ));
         leading_findings.extend(crate::chapter_craft::copied_sentence_findings(
-            &chapter_history.bodies,
+            &dedup_bodies,
+            &body,
+        ));
+        // Batch 5: a gesture the chapter stages almost as a recent chapter
+        // staged it ("把杯子端起来，转了小半圈" with a new tail) is rewritten
+        // unless the plan or the bible already names it as a motif.
+        let gesture_motif_text = craft_writing.as_ref().map_or_else(
+            || plan_payload["craft"].to_string(),
+            |writing| format!("{}{}", writing.bible, plan_payload["craft"]),
+        );
+        leading_findings.extend(crate::chapter_craft::replayed_gesture_findings(
+            &dedup_bodies,
+            &body,
+            &gesture_motif_text,
+        ));
+        // Batch 12: the plan can leave an object at a fixed place for the
+        // chapter's end; prose that uses it elsewhere would put it in two
+        // places at once (the cup left in the drawer, drunk from at home).
+        leading_findings.extend(crate::chapter_craft::planned_object_state_findings(
+            &plan_payload,
+            &body,
+        ));
+        // Batch 14: a coded identifier's digits are not a year, and a
+        // countdown has to end at the deadline the chapter names.
+        let number_time_bible = craft_writing
+            .as_ref()
+            .map_or_else(String::new, |writing| writing.bible.to_string());
+        leading_findings.extend(crate::chapter_craft::number_time_findings(
+            &number_time_bible,
+            &plan_payload,
             &body,
         ));
         leading_findings.extend(crate::chapter_craft::ending_repetition_findings(
-            &chapter_history.bodies,
+            &dedup_bodies,
             &body,
         ));
         // Owner decision 2026-12-02: prop locations and reused phrases are
         // fixed by this chapter's rewrite, not only recorded by the audit.
         leading_findings.extend(crate::advisory_diagnostics::rewrite_findings(
-            &chapter_history.bodies,
+            &dedup_bodies,
             &body,
         ));
         // QC-1 (owner decision 2026-10-30): an object or detail written past
@@ -4347,7 +4532,7 @@ fn run_chapter_production_inner(
                 let (_, names) = writing.chapter_people(&plan_payload);
                 let names = names.iter().map(String::as_str).collect::<Vec<_>>();
                 crate::chapter_craft::detail_repetition_findings(
-                    &chapter_history.bodies,
+                    &dedup_bodies,
                     &body,
                     &names,
                     &catchphrases,
@@ -4377,11 +4562,10 @@ fn run_chapter_production_inner(
                 .iter()
                 .any(|finding| finding["quote"] == rule["quote"])
         });
-        let short_lines = crate::chapter_craft::recent_short_lines(&chapter_history.bodies);
         for finding in crate::chapter_craft::repetition_findings(&repeated, &body)
             .into_iter()
             .chain(crate::chapter_craft::short_line_findings(
-                &short_lines,
+                &chapter_history.bodies,
                 &body,
             ))
         {
@@ -4416,15 +4600,14 @@ fn run_chapter_production_inner(
         let checked_body = body.clone();
         let mut applied = 0;
         let mut discarded = Value::Null;
-        let repeated_chars = |text: &str| {
-            crate::chapter_craft::repeated_character_count(&chapter_history.bodies, text)
-        };
+        let repeated_chars =
+            |text: &str| crate::chapter_craft::repeated_character_count(&dedup_bodies, text);
         let fits = |text: &str| length_range.accepts(character_count(text));
         let mut rewrite_error = None;
         let wants_rewrite = !to_fix.is_empty() || !repeated.is_empty();
         // Review 2026-11-27: a rewrite left out for want of model runs is
         // recorded, not mistaken for a chapter with nothing to fix.
-        let has_rewrite_room = wants_rewrite && room_for_polish(2)?;
+        let has_rewrite_room = wants_rewrite && room_for_rewrite()?;
         let rewrite_skipped = (wants_rewrite && !has_rewrite_room).then_some("NO_MODEL_RUNS_LEFT");
         if has_rewrite_room {
             craft_signals.findings = to_fix
@@ -4461,7 +4644,7 @@ fn run_chapter_production_inner(
             });
             applied = edits.applied;
             if applied > 0 {
-                body = edits.body;
+                body = tidy_final_prose(&edits.body);
             } else if let Some(whole) = &edits.refused_whole {
                 discarded = json!(if fits(whole) {
                     "MORE_REPEATED_PHRASES"
@@ -4471,7 +4654,7 @@ fn run_chapter_production_inner(
             }
             // RP-1: repeats signing F1-5 counts that the rewrite left (its
             // edit refused, say) are rewritten once more, alone.
-            let left = crate::chapter_craft::overused_phrases(&chapter_history.bodies, &body);
+            let left = crate::chapter_craft::overused_phrases(&dedup_bodies, &body);
             if !left.is_empty() && room_for_polish(2)? {
                 let retry = craft_step(
                     "rewrite-repeats",
@@ -4491,10 +4674,39 @@ fn run_chapter_production_inner(
                         && repeated_chars(text) < repeats_before
                 });
                 if edits.applied > 0 {
-                    body = edits.body;
+                    body = tidy_final_prose(&edits.body);
                     applied += edits.applied;
                     // The chapter now holds a rewrite in range with fewer
                     // repeats, whatever became of the first one.
+                    discarded = Value::Null;
+                }
+            }
+            // Batch 18: a rewrite can leave a sentence copied from an earlier
+            // chapter when its edit was refused or came back unchanged. Check
+            // again and give that sentence one more pass before the continuity
+            // recheck, so the chapter does not enter the book with the copy.
+            let copied_left = crate::chapter_craft::copied_sentence_findings(&dedup_bodies, &body);
+            if !copied_left.is_empty() && room_for_polish(2)? {
+                let retry = craft_step(
+                    "rewrite-copied",
+                    "REWRITE_PASSAGES",
+                    &rewrite_profile,
+                    json!({"chapterId":chapter_id,"body":body,"findings":copied_left,"chapterLengthRange":length_range.to_json(),"craftGuidance":rewrite_guidance}),
+                    None,
+                )?
+                .unwrap_or_else(|error| {
+                    rewrite_error.get_or_insert(error);
+                    json!({"edits":[]})
+                });
+                let repeats_before = repeated_chars(&body);
+                let edits = apply_edits_that_fit(&body, &retry, &additions, |text| {
+                    fits(text)
+                        && repeated_chars(text) <= repeats_before
+                        && duplicate_in_chapter(text).is_none()
+                });
+                if edits.applied > 0 {
+                    body = tidy_final_prose(&edits.body);
+                    applied += edits.applied;
                     discarded = Value::Null;
                 }
             }
@@ -4607,12 +4819,26 @@ fn run_chapter_production_inner(
             )? {
                 Ok(rewrite) => {
                     let repeats_before = repeated_chars(&body);
+                    // Batch 9 (real run 2026-12-03): the chapter can already be
+                    // at the ceiling when the last repeat is fixed. The repair
+                    // may add what it adds; `trim_after_repair` cuts it back.
+                    // Contradiction sentence indexes would go stale after a cut,
+                    // so only a narrative-only repair takes the allowance.
+                    let repair_ceiling = length_range.ceiling()
+                        + if left.is_empty() {
+                            rewrite_growth(&rewrite)
+                        } else {
+                            0
+                        };
+                    let before_repair = body.clone();
                     let edits = apply_edits_that_fit(&body, &rewrite, &[], |text| {
-                        fits(text)
+                        let characters = character_count(text);
+                        characters >= length_range.min
+                            && characters <= repair_ceiling
                             && duplicate_in_chapter(text).is_none()
                             && repeated_chars(text) <= repeats_before
                     });
-                    let (revised, count) = (edits.body, edits.applied);
+                    let (revised, count) = (tidy_final_prose(&edits.body), edits.applied);
                     if count > 0 {
                         let errors_before = continuity_errors.len();
                         let revised_history = recall_history(&revised).unwrap_or_else(|error| {
@@ -4680,6 +4906,33 @@ fn run_chapter_production_inner(
                                 evidence_history = revised_history;
                                 applied += count;
                             }
+                        }
+                    }
+                    // Batch 9: a repair that had to grow past the ceiling is
+                    // cut back, never the passage it just wrote.
+                    if body != before_repair && !length_range.accepts(character_count(&body)) {
+                        let events = crate::chapter_length::planned_events(&plan_payload);
+                        let keep = rewrite["edits"].as_array().map_or_else(Vec::new, |edits| {
+                            edits
+                                .iter()
+                                .filter_map(|edit| {
+                                    edit["replacement"].as_str().map(ToOwned::to_owned)
+                                })
+                                .collect()
+                        });
+                        body = tidy_final_prose(&trim_after_repair(
+                            &body,
+                            length_range,
+                            &events,
+                            &keep,
+                        ));
+                        narrative_left.retain(|finding| {
+                            finding["quote"]
+                                .as_str()
+                                .is_some_and(|quote| body.contains(quote))
+                        });
+                        if !length_range.accepts(character_count(&body)) {
+                            return Err(length_error(&body));
                         }
                     }
                 }
@@ -4885,10 +5138,19 @@ fn run_chapter_production_inner(
         &chapter_history.bodies,
     );
     // Evidence for the next run: the same derived state the planner was
-    // given, recorded with the audit. Threads are assembled in the planning
-    // input and are not re-derived here.
-    craft_skills["stateLedger"] =
-        crate::advisory_diagnostics::state_ledger(&chapter_history.bodies);
+    // given, recorded with the audit. Threads come from the authority
+    // context the planner received, so this stays evidence from the
+    // narrative layer rather than a second authority.
+    let mut state_ledger = crate::advisory_diagnostics::state_ledger(&chapter_history.bodies);
+    state_ledger["threads"] = crate::advisory_diagnostics::thread_summaries(
+        authority_context
+            .get("continuityThreads")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    )
+    .into();
+    craft_skills["stateLedger"] = state_ledger;
     let body_digest = sha256_canonical(&json!(body)).map_err(|e| e.to_string())?;
     validate_candidate_evidence_range(&body, 0, body.chars().count())?;
     update_stage(manager, connection, &project_id, &job_id, "CANDIDATE", &now)?;
@@ -4944,6 +5206,16 @@ fn run_chapter_production_inner(
         return Err(format!("{RENDER_SIGNING_REPETITION_ERROR}:{phrase}"));
     }
     let candidate_ref = reference(&candidate);
+    // Batch 12: a rewrite may leave the object contradiction in place. The
+    // chapter must not enter the book with the same object in two places.
+    if let Some(finding) =
+        crate::chapter_craft::planned_object_state_findings(&plan_payload, &body).first()
+    {
+        return Err(format!(
+            "B08_OBJECT_STATE_CONFLICT:{}",
+            finding["problem"].as_str().unwrap_or_default()
+        ));
+    }
     update_stage(manager, connection, &project_id, &job_id, "AUDIT", &now)?;
     save_prose("AUDIT", &body, &prose_run_ids, &craft_skills)?;
     let mut audit_input = json!({"chapterId":chapter_id,"chapterPlanRef":plan_ref,"chapterPlan":audit_plan_view(&plan_payload),"contextManifestRef":context_ref,"authorityContext":authority_context.clone(),"auditPolicyContract":audit_contract.clone(),"candidateRef":candidate_ref.clone(),"body":body,"qualityReportRef":Value::Null});
@@ -5773,6 +6045,19 @@ fn run_chapter_production_inner(
         .cloned()
         .chain(continuity_held)
         .collect::<Vec<_>>();
+    // Batch 19 (B12): a person's recorded look that returns to an older
+    // chapter's wording after a later chapter moved it on (the crack that
+    // crossed the collar in chapter 6, back to shoulder-to-chin in 7 and 9).
+    if let Some(writing) = &craft_writing {
+        held.extend(
+            writing
+                .appearance_regressions(&audit_payload, &body)
+                .into_iter()
+                .map(|finding| {
+                    json!({"field":"continuity","item":finding,"reason":"QC1_APPEARANCE_REGRESSION"})
+                }),
+        );
+    }
     let mut change_request_artifacts = Vec::new();
     let mut change_request_heads = Vec::new();
     let mut obligation_evidence_records = Vec::new();
@@ -6514,6 +6799,11 @@ fn run_chapter_production_inner(
         Err(error) => return Err(error),
     };
     drop(_commit_control_guard);
+    // Batch 5: the held draft this chapter was committed over is settled;
+    // leaving its job `BLOCKED` would keep asking the author to review a
+    // chapter that is already committed. The commit stands either way.
+    let _ =
+        ProductionRepository::supersede_review_holds(connection, &project_id, &chapter_id, &now);
     // B09 owns the rebuildable volume planning projection. Refresh it only
     // after B08's authoritative chapter CommitBundle succeeds. Its failure is
     // recoverable and does not reverse or mislabel the committed chapter. The
@@ -7191,6 +7481,40 @@ fn numbered_prior_chapter(chapter_no: &Value, chapter_id: &Value, body: &str) ->
 
 /// `prior` with the opening chapters `(number, body)` it lacks that come
 /// before chapter `current`.
+/// Batch 2: the bodies the deterministic repetition checks read. The prompt
+/// keeps the newest three chapters; this corpus adds the bounded eight-chapter
+/// window and the opening, so a middle chapter replayed by a later one is
+/// still compared. Newest first, one body per chapter number.
+fn dedup_bodies(
+    recent: &[Value],
+    bodies: &[String],
+    opening: &[(i64, String)],
+    current: Option<i64>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut corpus = Vec::new();
+    for (chapter, body) in recent.iter().zip(bodies) {
+        let Some(number) = chapter["chapterNo"].as_i64() else {
+            continue;
+        };
+        if current.is_some_and(|current| number >= current) || body.is_empty() {
+            continue;
+        }
+        if seen.insert(number) {
+            corpus.push(body.clone());
+        }
+    }
+    for (number, body) in opening {
+        if current.is_some_and(|current| *number >= current) || body.is_empty() {
+            continue;
+        }
+        if seen.insert(*number) {
+            corpus.push(body.clone());
+        }
+    }
+    corpus
+}
+
 fn with_opening_chapters(
     prior: &[Value],
     opening: &[(i64, String)],
@@ -8635,6 +8959,74 @@ fn apply_edits_that_fit(
     fitted
 }
 
+/// How many characters a repair may add past the ceiling. A continuity repair
+/// replaces a passage the chapter still holds, so its own growth is the
+/// allowance; a chapter already at the ceiling can still fix the repeat.
+fn rewrite_growth(rewrite: &Value) -> i64 {
+    let count = crate::chapter_length::character_count;
+    rewrite["edits"].as_array().map_or(0, |edits| {
+        edits
+            .iter()
+            .map(|edit| {
+                let quote = edit["quote"].as_str().map_or(0, count);
+                let replacement = edit["replacement"].as_str().map_or(0, count);
+                (replacement - quote).max(0)
+            })
+            .sum()
+    })
+}
+
+/// Batch 9: cut the shortest dispensable exchanges until a repaired chapter is
+/// back within `range`. Sentences the repair wrote are never cut.
+fn trim_after_repair(
+    body: &str,
+    range: crate::chapter_length::ChapterLengthRange,
+    events: &crate::chapter_length::PlannedEvents,
+    keep: &[String],
+) -> String {
+    let ceiling = range.ceiling();
+    if crate::chapter_length::character_count(body) <= ceiling {
+        return body.to_string();
+    }
+    let spans = crate::chapter_craft::sentence_spans(body);
+    let (groups, cuttable) = crate::chapter_length::cut_options(body, &spans, events);
+    let kept = keep
+        .iter()
+        .filter_map(|text| body.find(text).map(|start| (start, start + text.len())))
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for (number, group) in groups.iter().enumerate() {
+        if !cuttable[number] || !seen.insert(group.clone()) {
+            continue;
+        }
+        let overlaps = group.iter().any(|&sentence| {
+            spans.get(sentence).is_some_and(|&(start, end)| {
+                kept.iter()
+                    .any(|&(first, last)| start < last && end > first)
+            })
+        });
+        if !overlaps {
+            let characters = group
+                .iter()
+                .filter_map(|&sentence| spans.get(sentence))
+                .map(|&(start, end)| end - start)
+                .sum::<usize>();
+            candidates.push((characters, group.clone()));
+        }
+    }
+    candidates.sort_by_key(|(characters, _)| *characters);
+    let cut = candidates
+        .into_iter()
+        .flat_map(|(_, group)| group)
+        .collect::<Vec<_>>();
+    let trim_range = crate::chapter_length::ChapterLengthRange {
+        min: range.min,
+        max: ceiling,
+    };
+    crate::chapter_length::cut_sentences(body, &cut, trim_range, events)
+}
+
 /// How many of a rewrite's edits are applied.
 const MAX_EDITS: usize = 8;
 
@@ -9136,6 +9528,7 @@ fn held_back_reason(code: &str) -> &'static str {
         "QC1_MAIN_EVENT_SELECTION_FAILED" => "主要事件补充检查没有得到可用结果，未自动生成事件",
         "QC1_MYSTERY_EVENT_MISSING" => "谜题解决线索未找到引用同一原文的事实，未生成谜题解决事件",
         "QC1_CATCHPHRASE" => "改写后这个口头禅在本章仍出现不止一次",
+        "QC1_APPEARANCE_REGRESSION" => "人物外貌的状态回到更早章节的写法，请核对变化顺序是否已交代",
         "QC1_THREAD_OVER_LIMIT" => {
             "本章新开的伏笔超过 3 条，这条重要性靠后，只作为候选，没有记入档案"
         }
@@ -10309,7 +10702,9 @@ fn b03_completion_predicate_satisfied(
                                 && candidate.object_json.get("transition") == Some(expected)
                         })
                     });
-            if observed_in_chapter {
+            if observed_in_chapter
+                || relation_evidence_names_participants(value, expected_transition, audit)
+            {
                 true
             } else if expected_transition.and_then(Value::as_str) == Some("EXISTS") {
                 if let Some(relation_id) = relation_id {
@@ -10380,6 +10775,36 @@ fn b03_completion_predicate_satisfied(
         Some(_) => false,
     };
     Ok(result)
+}
+
+/// Round 9 leftover: the audit often names the relation or its object wrong
+/// (one relation was hung on 赵工, another left on the task id), so the task
+/// never completed although the chapter advanced the relationship. The
+/// predicate's pair makes this chapter's own evidence enough: a recorded
+/// transition whose quote names both people.
+fn relation_evidence_names_participants(
+    value: &Value,
+    expected_transition: Option<&Value>,
+    audit: &AuditExtraction,
+) -> bool {
+    let Some(expected) = expected_transition else {
+        return false;
+    };
+    let participants = value
+        .get("participants")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    participants.len() == 2
+        && audit.canon_candidates.iter().any(|candidate| {
+            candidate.object_json.get("transition") == Some(expected)
+                && participants
+                    .iter()
+                    .all(|name| candidate.evidence.quote.contains(name))
+        })
 }
 
 fn knowledge_authority_is_bound(
@@ -10476,6 +10901,22 @@ mod tests {
     }
 
     #[test]
+    fn a_held_chapter_plan_that_no_longer_fits_is_replanned_on_retry() {
+        // Batch 17 acceptance: rebinding a held chapter's plan failed with
+        // CONTEXT_SCOPE_SELECTION_INVALID and the retry died. Scope drift now
+        // sends the retry back to fresh planning.
+        assert!(plan_rebind_needs_recompile(
+            "CONTEXT_SCOPE_SELECTION_INVALID"
+        ));
+        assert!(plan_rebind_needs_recompile("PLAN_STALE:RECOMPILE_REQUIRED"));
+        assert!(plan_rebind_needs_recompile("TASK_SCOPE_VIOLATION"));
+        assert!(!plan_rebind_needs_recompile("B08_GATE_POLICY_INVALID"));
+        assert!(!plan_rebind_needs_recompile(
+            "B08_PLANNING_OWNER_NO_RECEIPT"
+        ));
+    }
+
+    #[test]
     fn a_saved_body_does_not_make_a_budget_deferred_review_reusable() {
         let mut checkpoint = ChapterProseCheckpoint {
             input_digest: "input".into(),
@@ -10540,6 +10981,50 @@ mod tests {
     }
 
     #[test]
+    fn batch9_rewrite_growth_counts_only_what_an_edit_adds() {
+        let rewrite = json!({"edits":[
+            {"quote":"旧句子。","replacement":"新的更长的句子。"},
+            {"quote":"较长的一段旧文字。","replacement":"短。"}
+        ]});
+        assert_eq!(rewrite_growth(&rewrite), 4);
+    }
+
+    #[test]
+    fn batch9_a_repair_that_fixes_a_repeat_may_grow_past_the_ceiling_then_be_cut_back() {
+        let range = crate::chapter_length::ChapterLengthRange { min: 60, max: 70 };
+        // Real run 2026-12-03: chapter 2 sat at the ceiling when the only
+        // repeat left was fixed; the longer replacement was refused and the
+        // chapter was held as if no rewrite had worked.
+        let quote = "老张挠了挠头，说了句下次不会了。";
+        let replacement = "老张摆了摆手，说那不算什么，还补了一句。";
+        let filler = "沈砚把档案放回铁柜。";
+        let body = format!("{quote}{}", filler.repeat(6));
+        let count = crate::chapter_length::character_count;
+        assert!(range.accepts(count(&body)));
+        let rewrite = json!({"edits":[{"quote":quote,"replacement":replacement}]});
+        let grown = body.replacen(quote, replacement, 1);
+        assert!(count(&grown) > range.ceiling());
+        assert!(count(&grown) <= range.ceiling() + rewrite_growth(&rewrite));
+        let trimmed = trim_after_repair(
+            &grown,
+            range,
+            &crate::chapter_length::planned_events(&json!({})),
+            &[replacement.to_string()],
+        );
+        assert!(range.accepts(count(&trimmed)));
+        assert!(trimmed.contains(replacement));
+        assert!(trimmed.ends_with(filler), "{trimmed}");
+    }
+
+    #[test]
+    fn batch10_a_cut_off_audit_is_told_to_cap_its_evidence_ranges() {
+        let audit = truncation_resend_instruction("AUDIT_EXTRACT");
+        assert!(audit.contains("evidenceRanges"), "{audit}");
+        assert!(audit.contains("最多 8 条"), "{audit}");
+        assert_ne!(audit, truncation_resend_instruction("RENDER_CHAPTER"));
+    }
+
+    #[test]
     fn round80_a_replay_of_the_opening_is_looked_for_beyond_the_latest_chapters() {
         let recent = numbered_prior_chapter(&json!(7), &json!("chap:7"), "沈砚回到家。");
         let opening = [
@@ -10564,6 +11049,36 @@ mod tests {
         // Rewriting an opening chapter compares it with no later one.
         assert!(with_opening_chapters(&[], &opening[..1], Some(2)).is_empty());
         assert!(with_opening_chapters(&[], &opening[..1], Some(3)).is_empty());
+    }
+
+    #[test]
+    fn batch2_repetition_checks_read_the_middle_chapters_and_the_opening() {
+        let numbers = (4..=11).rev().collect::<Vec<i64>>();
+        let recent = numbers
+            .iter()
+            .map(|number| json!({"chapterNo": number}))
+            .collect::<Vec<_>>();
+        let bodies = numbers
+            .iter()
+            .map(|number| format!("第{number}章正文"))
+            .collect::<Vec<_>>();
+        let opening = [
+            (1, "开篇一".to_string()),
+            (2, "开篇二".to_string()),
+            (6, "重复章六".to_string()),
+        ];
+        let corpus = dedup_bodies(&recent, &bodies, &opening, Some(12));
+        // Chapter 6 is inside the eight-chapter window, so its newer body is
+        // used instead of the opening copy.
+        assert!(corpus.contains(&"第6章正文".to_string()));
+        assert!(!corpus.contains(&"重复章六".to_string()));
+        assert!(corpus.contains(&"开篇一".to_string()));
+        assert_eq!(corpus.len(), 10);
+        // Rewriting chapter 3 sees only the opening before it.
+        assert_eq!(
+            dedup_bodies(&recent, &bodies, &opening, Some(3)),
+            ["开篇一".to_string(), "开篇二".to_string()]
+        );
     }
 
     #[test]
@@ -10618,6 +11133,8 @@ mod tests {
             ),
             (1, 2, 3, 4)
         );
+        assert_eq!((long_form.rewrite, long_form.compression), (1, 1));
+        assert_eq!(long_form.reserved_total(), 6);
         let opening = ReservedRuns::new(false, true);
         assert_eq!(
             (
@@ -10628,6 +11145,53 @@ mod tests {
             ),
             (1, 1, 3, 4)
         );
+    }
+
+    #[test]
+    fn a_fresh_chapter_reserves_one_rewrite_and_one_compression_call() {
+        let reserved = ReservedRuns::new(true, false);
+        // Six runs left is the minimum: audit, confirmation, rewrite,
+        // compression and the two accounted for by polish.
+        assert!(fits_before_final_evidence(
+            10,
+            16,
+            reserved.reserved_total(),
+            0
+        ));
+        // One run less fails before the chapter is written.
+        assert!(!fits_before_final_evidence(
+            11,
+            16,
+            reserved.reserved_total(),
+            0
+        ));
+    }
+
+    #[test]
+    fn every_path_that_replaces_the_body_is_broken_into_paragraphs() {
+        let long = format!("{}。{}。", "正".repeat(200), "文".repeat(200));
+        // Initial render and compression: one long paragraph is split at a
+        // sentence end.
+        assert!(!crate::chapter_craft::is_unbroken(&tidy_final_prose(&long)));
+        // Expansion: a passage inserted after the long paragraph still ends
+        // up broken.
+        let expanded = format!("{long}{}。", "扩".repeat(100));
+        assert!(!crate::chapter_craft::is_unbroken(&tidy_final_prose(
+            &expanded
+        )));
+        // Rewrite: a replacement sentence leaves the text tidy and trimmed.
+        let rewritten = format!(
+            "  {}。{}。{}。{}。  ",
+            "改".repeat(100),
+            "写".repeat(100),
+            "再".repeat(100),
+            "改".repeat(100)
+        );
+        let tidy = tidy_final_prose(&rewritten);
+        assert_eq!(tidy, tidy.trim());
+        assert!(!crate::chapter_craft::is_unbroken(&tidy));
+        // Text that already fits keeps its line breaks.
+        assert_eq!(tidy_final_prose("第一段。\n第二段。"), "第一段。\n第二段。");
     }
 
     #[test]
@@ -10843,6 +11407,71 @@ mod tests {
         assert_eq!(
             validate_relation_identity(&conn, "p", &candidate, &mut BTreeMap::new()).unwrap_err(),
             "B08_RELATION_IDENTITY_CONFLICT"
+        );
+    }
+
+    fn audit_with_relations(candidates: Vec<Value>) -> AuditExtraction {
+        serde_json::from_value(json!({
+            "qualityFindings":[],"canonCandidates":candidates,"knowledgeCandidates":[],
+            "continuityCandidates":[],"taskProgressCandidates":[],"revealedReservationRefs":[],
+            "evidenceRanges":[],"auditCompleteness":"COMPLETE_WITH_DELTA","unresolvedHard":false
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_relation_task_completes_on_the_chapters_evidence_naming_both_people() {
+        // The audit hung the relation on 赵工 and invented its id, but the
+        // chapter itself advances 周桂兰 and 陈默 on the evidence sentence.
+        let audit = audit_with_relations(vec![json!({
+            "factId":"fact:r","subjectId":"陈默","predicate":"relationship",
+            "objectJson":{"objectId":"赵工","relationId":"relation:invented","transition":"ADVANCED"},
+            "authorityLevel":"C","evidence":{"start":0,"end":12,"quote":"陈默把钱塞回周桂兰手里"}
+        })]);
+        let value = json!({
+            "relationId":"relation:book:1","expectedTransition":"ADVANCED",
+            "participants":["周桂兰","陈默"]
+        });
+        assert!(relation_evidence_names_participants(
+            &value,
+            value.get("expectedTransition"),
+            &audit
+        ));
+    }
+
+    #[test]
+    fn a_relation_task_does_not_complete_on_evidence_naming_one_person_only() {
+        let audit = audit_with_relations(vec![json!({
+            "factId":"fact:r","subjectId":"陈默","predicate":"relationship",
+            "objectJson":{"objectId":"赵工","transition":"ADVANCED"},
+            "authorityLevel":"C","evidence":{"start":0,"end":6,"quote":"陈默转身走了"}
+        })]);
+        let value = json!({
+            "relationId":"relation:book:1","expectedTransition":"ADVANCED",
+            "participants":["周桂兰","陈默"]
+        });
+        assert!(!relation_evidence_names_participants(
+            &value,
+            value.get("expectedTransition"),
+            &audit
+        ));
+    }
+
+    #[test]
+    fn a_relation_task_still_completes_on_the_exact_relation_id() {
+        let conn = crate::repositories::narrative::directed_relation_test_db(false);
+        let audit = audit_with_relations(vec![json!({
+            "factId":"fact:r","subjectId":"周桂兰","predicate":"relationship",
+            "objectJson":{"objectId":"陈默","relationId":"relation:book:1","transition":"ADVANCED"},
+            "authorityLevel":"C","evidence":{"start":0,"end":8,"quote":"周桂兰把手套递给陈默"}
+        })]);
+        let predicate = json!({
+            "kind":"RELATION_STATE_MATCH",
+            "value":{"relationId":"relation:book:1","expectedTransition":"ADVANCED"}
+        });
+        assert!(
+            b03_completion_predicate_satisfied(&conn, "p", &predicate, &audit).unwrap(),
+            "the exact relation id still counts"
         );
     }
 
@@ -11812,6 +12441,46 @@ mod tests {
     }
 
     #[test]
+    fn finish_reason_length_maps_to_a_distinct_truncation_code() {
+        let value = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"content": "{\"body\":\"完整正文"}
+            }]
+        });
+        // The renderer's narrow partial-body recovery must not hide a capped
+        // reply, and the error carries the shorter-list retry guidance.
+        let error =
+            parse_provider_model_payload_for_capability(value, "RENDER_CHAPTER_CRAFT").unwrap_err();
+        assert!(error.starts_with("P01_MODEL_OUTPUT_TRUNCATED"), "{error}");
+        assert!(error.contains("减少本次列出的条目数量"), "{error}");
+        let audit = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"content": "{\"canonCandidates\":[]"}
+            }]
+        });
+        let error =
+            parse_provider_model_payload_for_capability(audit, "AUDIT_EXTRACT").unwrap_err();
+        assert!(error.starts_with("B08_AUDIT_OUTPUT_TRUNCATED"), "{error}");
+        assert!(error.contains("P01_MODEL_OUTPUT_TRUNCATED"), "{error}");
+    }
+
+    #[test]
+    fn malformed_json_without_a_capped_finish_reason_keeps_its_own_code() {
+        let value = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "{\"ok\":true"}
+            }]
+        });
+        let error =
+            parse_provider_model_payload_for_capability(value, "RENDER_CHAPTER").unwrap_err();
+        assert!(error.starts_with("P01_MODEL_JSON_INVALID"), "{error}");
+        assert!(!error.contains("OUTPUT_TRUNCATED"), "{error}");
+    }
+
+    #[test]
     fn audit_payload_never_recovers_truncated_json_as_a_success_path() {
         let value = json!({
             "choices": [{
@@ -11990,6 +12659,10 @@ mod tests {
         });
         let normalized = normalize_audit_model_output(payload, "你好世界");
         assert_eq!(normalized["canonCandidates"], json!([]));
+        assert_eq!(
+            normalized["qualityFindings"],
+            json!([{"description":"节奏清晰"}])
+        );
         assert_eq!(normalized["knowledgeCandidates"], json!([]));
         assert_eq!(normalized["continuityCandidates"], json!([]));
         assert_eq!(normalized["taskProgressCandidates"], json!([]));

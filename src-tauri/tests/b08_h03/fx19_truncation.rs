@@ -52,6 +52,10 @@ fn fx19_reply_cut_off_mid_json_is_resent_once_and_the_chapter_commits() {
         .as_str()
         .unwrap()
         .contains("截断"));
+    // Batch 10/19: a cut-off audit is told to cap the list it overflowed on.
+    let instruction = inputs[1]["outputFeedback"]["instruction"].as_str().unwrap();
+    assert!(instruction.contains("evidenceRanges"), "{instruction}");
+    assert!(instruction.contains("最多 8 条"), "{instruction}");
     drop(inputs);
     let connection = state.manager.open(project_id, "FX19", NOW).unwrap();
     let statuses = connection

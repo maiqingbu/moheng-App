@@ -2451,6 +2451,15 @@ fn create_change(
                 "requestDigest":request_digest,
                 "createdAt":now
             });
+            if change_type == "CHANGE" {
+                validate_requested_change_at_submit(
+                    connection,
+                    project_id,
+                    input,
+                    &seed["requestedChange"],
+                    &seed,
+                )?;
+            }
             repository::insert_change_request(
                 connection,
                 project_id,
@@ -2473,6 +2482,50 @@ fn create_change(
             }))
         },
     )
+}
+
+/// Batch 19 (owner decision 2026-12-04): a change the owner edits on the
+/// page is checked against its target when the change request is submitted,
+/// not only when it is executed. Unsupported or missing targets keep their
+/// existing boundary (decide/apply); only edited values are checked here.
+fn validate_requested_change_at_submit(
+    connection: &Connection,
+    project_id: &str,
+    input: &Value,
+    requested_change: &Value,
+    seed: &Value,
+) -> Result<(), String> {
+    if !requested_change.is_object() {
+        return Ok(());
+    }
+    let target = match resolve_typed_target(connection, project_id, input, requested_change, seed) {
+        Ok(Some(target)) => target,
+        Ok(None) | Err(_) => return Ok(()),
+    };
+    let Some(patch) = target_patch(requested_change) else {
+        return Ok(());
+    };
+    let scope = target_scope_value(&target)?;
+    let mut candidate = target.payload.clone();
+    crate::planning::merge_change_patch(&mut candidate, patch);
+    match target.artifact_type.as_str() {
+        "BookPlan" | "ChapterPlan" => crate::planning::validate_change_target_owner(
+            connection,
+            project_id,
+            &target.artifact_type,
+            &candidate,
+            &scope,
+        ),
+        "VolumeIntent" | "VolumePlan" => crate::volume_lifecycle::validate_change_target_owner(
+            connection,
+            project_id,
+            &target.artifact_type,
+            &candidate,
+            &scope,
+        ),
+        "StoryBible" => crate::craft_setup::validate_story_bible_change(&candidate).map(|_| ()),
+        _ => Ok(()),
+    }
 }
 
 fn validate_retcon_evidence_refs(

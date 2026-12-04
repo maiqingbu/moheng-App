@@ -512,6 +512,41 @@ impl NarrativeRepository {
             .map_err(Into::into)
     }
 
+    /// Batch 11: names an already-created chapter row from its plan. The row
+    /// is created with a placeholder before the plan exists.
+    pub fn update_chapter_title(
+        connection: &Connection,
+        project_id: &str,
+        chapter_id: &str,
+        title: &str,
+        now: &str,
+    ) -> Result<(), NarrativeRepositoryError> {
+        connection
+            .execute(
+                "UPDATE chapters SET title=?1, updated_at=?2 WHERE project_id=?3 AND chapter_id=?4 AND status='PLANNED'",
+                libsql_rusqlite::params![title, now, project_id, chapter_id],
+            )
+            .map(|_| ())
+            .map_err(Into::into)
+    }
+
+    /// The title of a chapter row in any status, for the commit-time check
+    /// that the chapter was named before it enters the book.
+    pub fn chapter_title_any_status(
+        connection: &Connection,
+        project_id: &str,
+        chapter_id: &str,
+    ) -> Result<Option<String>, NarrativeRepositoryError> {
+        connection
+            .query_row(
+                "SELECT title FROM chapters WHERE project_id=?1 AND chapter_id=?2",
+                libsql_rusqlite::params![project_id, chapter_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Reads bounded bodies from canonical FinalChapter heads for the
     /// deterministic signing originality check. A truncated result cannot be
     /// treated as proof of originality.

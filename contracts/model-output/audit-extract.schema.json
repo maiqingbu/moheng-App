@@ -85,6 +85,7 @@
       }
     },
     "evidenceRanges": {
+      "description": "Only the sentences qualityFindings cite (at most 8), never bodySentences in order.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/evidence"

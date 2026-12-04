@@ -4,8 +4,9 @@
 use ai_novel_production_system_core::chapter_craft::{check_plan, plan_feedback};
 use ai_novel_production_system_core::chapter_length::ChapterLengthRange;
 use ai_novel_production_system_core::craft_plan::{
-    check_craft_plan, creation_ledger, drop_unchosen_beats, is_repetition_problem,
-    last_appearances, plan_problems, shape_reminder, skill_decisions,
+    check_craft_plan, creation_ledger, direction_length_problem, drop_unchosen_beats,
+    fit_chapter_goal, is_repetition_problem, last_appearances, plan_problems, shape_reminder,
+    skill_decisions,
 };
 use serde_json::{json, Value};
 
@@ -623,6 +624,89 @@ fn goals_that_share_only_their_people_are_not_near() {
     let ledger = creation_ledger(&[(4, earlier)], &bible());
     let problems = plan_problems(&fresh, 5, &bible(), &ledger);
     assert!(!has(&problems, "太接近"), "{problems:?}");
+}
+
+fn chapter_with(places: &[&str], goal: &str, hook: &str) -> Value {
+    let mut craft = plan()["craft"].clone();
+    craft["chapterGoal"] = json!(goal);
+    craft["endHook"] = json!(hook);
+    craft["scenes"] = json!(places.iter().map(|place| scene(place)).collect::<Vec<_>>());
+    craft
+}
+
+/// Round 9 leftover: a place the story keeps returning to is not a picture
+/// two endings share, so it must not send the plan back as a repeated hook.
+#[test]
+fn a_recurring_place_alone_does_not_make_a_repeated_hook() {
+    let ledger = creation_ledger(
+        &[
+            (
+                1,
+                chapter_with(&["江边码头"], "林满把货单钉在船栏上", "江边码头的灯还亮着"),
+            ),
+            (
+                2,
+                chapter_with(&["江边码头"], "林满把箱子重新点了数", "江边码头起了风"),
+            ),
+        ],
+        &bible(),
+    );
+    assert_eq!(ledger["recurringPlaces"], json!(["江边码头"]));
+    let mut current = plan();
+    current["chapterGoal"] = json!("林满把借据塞进灶膛");
+    current["craft"]["endHook"] = json!("江边码头起了雾");
+    let problems = plan_problems(&current, 3, &bible(), &ledger);
+    assert!(!has(&problems, "章末钩子和"), "{problems:?}");
+}
+
+/// A thing that is not a place still marks two endings as the same.
+#[test]
+fn a_shared_thing_outside_the_places_still_repeats_the_hook() {
+    let ledger = creation_ledger(
+        &[
+            (
+                1,
+                chapter_with(&["姑妈的面馆"], "林满把空碗摞在灶边", "柜台下藏着旧账本"),
+            ),
+            (
+                2,
+                chapter_with(&["姑妈的面馆"], "林满替姑妈收了桌子", "姑妈把围裙挂回墙上"),
+            ),
+        ],
+        &bible(),
+    );
+    let mut current = plan();
+    current["chapterGoal"] = json!("林满把借据塞进灶膛");
+    current["craft"]["endHook"] = json!("柜台下压着旧账本");
+    let problems = plan_problems(&current, 3, &bible(), &ledger);
+    assert!(has(&problems, "同一个物件或画面「旧账本」"), "{problems:?}");
+}
+
+/// Acceptance 2026-12-02: the planner kept returning 46–53-character goals
+/// written as a step, so the last pass keeps the result clause that fits.
+#[test]
+fn the_last_pass_shortens_a_long_goal_to_its_result_clause() {
+    let mut current = plan();
+    current["chapterGoal"] = json!(
+        "沈砚将姐姐三次进入市政工程处地下室的时间戳刻进老陈面馆灶台第三块青砖缝，确保物理痕迹无法被数字系统覆盖。"
+    );
+    fit_chapter_goal(&mut current);
+    let goal = current["chapterGoal"].as_str().unwrap();
+    assert!(goal.chars().count() <= 40, "{goal}");
+    assert!(goal.contains("青砖缝"), "{goal}");
+    assert!(direction_length_problem(&current).is_none(), "{goal}");
+}
+
+/// The last pass does not butcher a goal that has no clause boundary to
+/// shorten at; such a plan still stops with the hard error.
+#[test]
+fn a_goal_without_a_fitting_clause_still_stops() {
+    let mut current = plan();
+    let goal = "沈砚把姐姐三次进入市政工程处地下室的时间戳刻进老陈面馆灶台第三块青砖缝隙里并记住上面每一道划痕的深浅和走向";
+    current["chapterGoal"] = json!(goal);
+    fit_chapter_goal(&mut current);
+    assert_eq!(current["chapterGoal"], json!(goal));
+    assert!(direction_length_problem(&current).is_some());
 }
 
 /// Owner decision 2026-12-02: explicit layout numbers are checked before

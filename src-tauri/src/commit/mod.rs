@@ -495,6 +495,37 @@ impl CommitService {
                 let chapter_id = artifact.scope.chapter_id.as_deref().ok_or_else(|| {
                     CommitError::ContractInvalid("B08 FinalChapter scope missing chapterId".into())
                 })?;
+                // Batch 11: a chapter enters the book named. The row is
+                // created with a placeholder before its plan names it.
+                // Batch 19/20: the rule belongs to CRAFT plans; a legacy
+                // chapter-plan.r1 carries no chapterTitle and keeps the
+                // placeholder name it was created with.
+                let title =
+                    crate::repositories::narrative::NarrativeRepository::chapter_title_any_status(
+                        connection,
+                        &bundle.project_id,
+                        chapter_id,
+                    )
+                    .map_err(|error| CommitError::ContractInvalid(error.to_string()))?
+                    .ok_or_else(|| {
+                        CommitError::ContractInvalid(
+                            "B08 FinalChapter chapter row not found".into(),
+                        )
+                    })?;
+                let craft_plan =
+                    crate::repositories::narrative::NarrativeRepository::artifact_payload(
+                        connection,
+                        &bundle.project_id,
+                        "ChapterPlan",
+                        chapter_id,
+                    )
+                    .map_err(|error| CommitError::ContractInvalid(error.to_string()))?
+                    .is_some_and(|plan| crate::chapter_craft::is_craft_plan(&plan));
+                if craft_plan && crate::chapter_craft::is_placeholder_chapter_title(&title) {
+                    return Err(CommitError::ContractInvalid(
+                        "B08_CHAPTER_TITLE_PLACEHOLDER".into(),
+                    ));
+                }
                 let previous: Option<(String, i64)> = connection.query_row(
                     "SELECT final_artifact_id,final_version FROM chapters WHERE project_id=?1
                      AND chapter_id=?2 AND status='COMMITTED' AND final_artifact_id IS NOT NULL AND final_version IS NOT NULL",

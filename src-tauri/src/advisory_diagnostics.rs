@@ -295,14 +295,66 @@ fn object_events(body: &str) -> Vec<ObjectEvent> {
     for sentence in sentences(body) {
         // "把硬盘拔下来，塞进外套内袋" shares one object across clauses.
         let mut carried: Option<String> = None;
+        // "把纸折好，收进内袋" prepares an object without placing it; the
+        // next clause may place that same object without naming it again.
+        let mut prepared: Option<String> = None;
         for clause in clauses(sentence) {
-            if let Some(event) = object_event(clause, carried.as_deref()) {
+            let mut event = object_event(clause, carried.as_deref());
+            if event.is_none() {
+                if let Some(object) = prepared.as_deref() {
+                    if earliest_verb(clause, &RETRIEVAL_VERBS).is_none() {
+                        event = object_event(clause, Some(object))
+                            .filter(|event| matches!(event.kind, ObjectEventKind::Placed));
+                    }
+                }
+            }
+            // A clause that already produced a placement or retrieval owns
+            // its object; only a pure preparing clause seeds the next one.
+            let next_prepared = if event.is_none() {
+                prepared_ba_object(clause)
+            } else {
+                None
+            };
+            if let Some(event) = event {
                 carried = Some(event.object.clone());
                 events.push(event);
             }
+            prepared = next_prepared;
         }
     }
     events
+}
+
+/// Characters that commonly start the handling verb after 把, used only to
+/// find where the prepared object ends ("把纸折好" -> 纸).
+const HANDLING_VERBS: [char; 34] = [
+    '折', '叠', '卷', '揉', '撕', '捆', '绑', '包', '裹', '擦', '抹', '洗', '刷', '拧', '锁', '扣',
+    '系', '解', '翻', '合', '摊', '铺', '剪', '切', '写', '抄', '按', '敲', '捏', '握', '攥', '抚',
+    '拍', '抖',
+];
+
+/// A resultative complement after the handling verb marks a prepared object;
+/// "把门推开" is an action on the door, not a prop to be stowed later.
+const RESULTATIVE_COMPLEMENTS: [&str; 8] = ["好", "完", "妥", "齐", "平整", "整齐", "成", "紧"];
+
+/// The object of a preparing `把` clause such as "把纸折好". Only the
+/// immediately following clause can consume it, and only through a placement
+/// frame, so a door pushed open cannot leak into a later placement.
+fn prepared_ba_object(clause: &str) -> Option<String> {
+    let ba = clause.find('把').or_else(|| clause.find('将'))?;
+    let after = &clause[ba + '把'.len_utf8()..];
+    let (verb_at, _) = after
+        .char_indices()
+        .find(|(_, c)| HANDLING_VERBS.contains(c))?;
+    let tail = &after[verb_at..];
+    if !RESULTATIVE_COMPLEMENTS
+        .iter()
+        .any(|word| tail.contains(*word))
+    {
+        return None;
+    }
+    let object = strip_measure(after[..verb_at].trim());
+    object_is_trackable(&object).then_some(object)
 }
 
 /// Reads one clause through the common Chinese placement and retrieval frames:
@@ -931,14 +983,19 @@ fn state_markers(body: &str) -> Vec<Value> {
 
 /// Active continuity threads with their authority and first evidence quote,
 /// so the planner sees abstract foreshadowing without a second ledger.
+/// `ContinuityThreadView` serializes its state as `logicalStatus`; the
+/// legacy `status` key is accepted for older persisted payloads.
 pub(crate) fn thread_summaries(threads: &[Value]) -> Vec<Value> {
     threads
         .iter()
         .filter(|thread| {
+            let status = thread["logicalStatus"]
+                .as_str()
+                .or_else(|| thread["status"].as_str());
             matches!(thread["authorityLevel"].as_str(), Some("A" | "B"))
                 && !matches!(
-                    thread["status"].as_str(),
-                    Some("RESOLVED" | "CLOSED" | "RETIRED" | "DISMISSED")
+                    status,
+                    Some("RESOLVED" | "ABANDONED" | "CLOSED" | "RETIRED" | "DISMISSED")
                 )
         })
         .take(5)
@@ -1289,6 +1346,21 @@ mod tests {
     }
 
     #[test]
+    fn state_ledger_places_a_prepared_object_from_the_previous_clause() {
+        let prior = ["他把纸折好，收进内袋。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["openObjects"][0]["name"], "纸");
+        assert_eq!(ledger["openObjects"][0]["location"], "袋");
+    }
+
+    #[test]
+    fn state_ledger_ignores_a_pushed_door_as_a_stored_object() {
+        let prior = ["他把门推开，塞进一把钥匙。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
     fn state_ledger_ignores_a_body_part_placement() {
         let prior = ["他把手放在桌沿。".to_owned()];
         let ledger = state_ledger(&prior);
@@ -1334,14 +1406,14 @@ mod tests {
         let threads = vec![
             json!({
                 "threadId":"thread:1",
-                "status":"OPEN",
+                "logicalStatus":"OPEN",
                 "threadClass":"FORESHADOW",
                 "authorityLevel":"A",
                 "evidenceRefs":[{"quote":"胶卷需要在恒温下展开"}]
             }),
             json!({
                 "threadId":"thread:2",
-                "status":"RESOLVED",
+                "logicalStatus":"RESOLVED",
                 "threadClass":"FORESHADOW",
                 "authorityLevel":"A",
                 "evidenceRefs":[]

@@ -108,10 +108,10 @@ impl ChapterLengthRange {
         self.max + self.max / 10
     }
 
-    /// Whether a draft is past 1.3 times the ceiling, too long for cutting
-    /// sentences to leave a chapter.
+    /// Whether a draft is past 1.2 times the ceiling, too long for cutting
+    /// sentences to leave a chapter (batch 1: tightened from 1.3).
     pub fn is_too_long_to_cut(&self, characters: i64) -> bool {
-        characters * 10 > self.ceiling() * 13
+        characters * 10 > self.ceiling() * 12
     }
 
     /// Round 11 (owner decision 2026-11-26): whether a draft is more than
@@ -332,8 +332,12 @@ fn exchanges(body: &str, spans: &[(usize, usize)], single: &[bool]) -> Vec<Vec<u
 }
 
 /// For each sentence of `body`, the exchange it belongs to (see
-/// `exchanges`) and whether a cut may take it: it and every sentence of its
-/// exchange pass `can_cut_sentence`.
+/// `exchanges`) and whether a cut may take it. A whole exchange is judged as
+/// a group: it may go when it writes no planned event and is not the
+/// chapter's ending, even if a line of it would not go alone (round 4:
+/// a line introducing the next sentence's actor, or half a quoted line,
+/// blocked the whole exchange and the chapter could not be cut enough). A
+/// sentence on its own still passes `can_cut_sentence`.
 pub(crate) fn cut_options(
     body: &str,
     spans: &[(usize, usize)],
@@ -343,9 +347,41 @@ pub(crate) fn cut_options(
     let groups = exchanges(body, spans, &single);
     let cuttable = groups
         .iter()
-        .map(|group| group.iter().all(|&n| single[n]))
+        .map(|group| {
+            if group.len() > 1 {
+                group
+                    .iter()
+                    .all(|&n| !hard_protected(body, spans, n, events))
+            } else {
+                single[group[0]]
+            }
+        })
         .collect();
     (groups, cuttable)
+}
+
+/// The protections a whole exchange cannot take with it: the chapter's last
+/// sentence (the planned ending), and a sentence that writes a planned event
+/// or names its number or code.
+fn hard_protected(
+    body: &str,
+    spans: &[(usize, usize)],
+    number: usize,
+    events: &PlannedEvents,
+) -> bool {
+    let Some(&(start, end)) = spans.get(number) else {
+        return true;
+    };
+    if spans.get(number + 1).is_none() {
+        return true;
+    }
+    let sentence = &body[start..end];
+    let pairs = crate::chapter_craft::telling_pairs(sentence);
+    events
+        .pairs
+        .iter()
+        .any(|event| event.intersection(&pairs).count() >= EVENT_PAIRS)
+        || codes(sentence).any(|code| events.codes.contains(code))
 }
 
 /// For each sentence, whether `can_cut_sentence` lets it go on its own.
@@ -365,6 +401,9 @@ pub(crate) fn can_cut_sentence(
     number: usize,
     events: &PlannedEvents,
 ) -> bool {
+    if hard_protected(body, spans, number, events) {
+        return false;
+    }
     let Some(&[(start, end), (next_start, next_end)]) =
         spans.get(number..).and_then(<[_]>::first_chunk::<2>)
     else {
@@ -372,15 +411,6 @@ pub(crate) fn can_cut_sentence(
     };
     let sentence = &body[start..end];
     if sentence.matches('“').count() != sentence.matches('”').count() {
-        return false;
-    }
-    let pairs = crate::chapter_craft::telling_pairs(sentence);
-    if events
-        .pairs
-        .iter()
-        .any(|event| event.intersection(&pairs).count() >= EVENT_PAIRS)
-        || codes(sentence).any(|code| events.codes.contains(code))
-    {
         return false;
     }
     let same_paragraph = !body[end..next_start].contains('\n');
@@ -450,6 +480,17 @@ mod tests {
             .map(|n| format!("第{n:02}句话写在这里。"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn batch1_cutting_stops_at_twelve_tenths_of_the_ceiling() {
+        let range = ChapterLengthRange {
+            min: 2_000,
+            max: 3_000,
+        };
+        // Ceiling is 3,300; 3,960 is exactly 1.2 times it.
+        assert!(!range.is_too_long_to_cut(3_960));
+        assert!(range.is_too_long_to_cut(3_961));
     }
 
     #[test]
@@ -543,12 +584,14 @@ mod tests {
     }
 
     #[test]
-    fn ld4_a_cut_below_the_minimum_of_the_ending_or_of_half_a_line_of_dialogue_is_skipped() {
+    fn ld4_a_cut_below_the_minimum_is_skipped_and_a_line_of_dialogue_goes_whole() {
         let body = "第00句话写在这里。\n“你先走。我留下。”\n第02句话写在这里。";
         let range = ChapterLengthRange { min: 5, max: 10 };
+        // The ending stays, and the quoted line goes as a whole instead of
+        // holding the cut up as two half lines.
         assert_eq!(
             cut_sentences(body, &[3, 1, 2, 0], range, &PlannedEvents::default()),
-            "“你先走。我留下。”\n第02句话写在这里。"
+            "第02句话写在这里。"
         );
         let range = ChapterLengthRange { min: 100, max: 105 };
         assert_eq!(
@@ -591,6 +634,41 @@ mod tests {
             shortened,
             "书签尖端沿纹路向左疾速刮擦。\n“A7掉线了。”\n“那是你刚才刮的。”"
         );
+    }
+
+    /// Real run round 9 leftover: every line of one exchange was protected
+    /// on its own (each was followed by 她 in the same paragraph), so no line
+    /// was offered to the cutter and the over-long chapter could not be cut.
+    #[test]
+    fn an_exchange_goes_whole_when_its_soft_protections_block_every_line_alone() {
+        let body =
+            "“你来晚了。”她抬眼。“水机在走廊尽头。”她说。“记着带伞。”她转身。\n门外有人走过。";
+        let range = ChapterLengthRange { min: 3, max: 12 };
+        let spans = crate::chapter_craft::sentence_spans(body);
+        let (groups, cuttable) = cut_options(body, &spans, &PlannedEvents::default());
+        assert!(groups[0].len() > 1);
+        assert!(cuttable[0], "the exchange may go whole");
+        let shortened = cut_sentences(body, &groups[0].clone(), range, &PlannedEvents::default());
+        assert_eq!(shortened, "门外有人走过。");
+    }
+
+    #[test]
+    fn an_exchange_writing_a_planned_event_does_not_go_whole() {
+        let body =
+            "“你来晚了。”她抬眼。“水机在走廊尽头。”她说。“记着带伞。”她转身。\n门外有人走过。";
+        let events = planned_events(&json!({"craft":{"scenes":[
+            {"events":["水机在走廊尽头，沈砚把今晚的用量记下来"]}
+        ]}}));
+        let spans = crate::chapter_craft::sentence_spans(body);
+        let (groups, cuttable) = cut_options(body, &spans, &events);
+        assert!(!cuttable[0], "the planned event keeps the exchange");
+        let shortened = cut_sentences(
+            body,
+            &groups[0].clone(),
+            ChapterLengthRange { min: 3, max: 12 },
+            &events,
+        );
+        assert!(shortened.contains("水机在走廊尽头"), "{shortened}");
     }
 
     #[test]

@@ -11,6 +11,11 @@
    "type": "string",
    "minLength": 1
   },
+  "chapterTitle": {
+   "type": "string",
+   "minLength": 2,
+   "maxLength": 20
+  },
   "compiledFromProjectRevision": {
    "type": "integer",
    "minimum": 0
@@ -317,6 +322,7 @@
  "required": [
   "payloadSchema",
   "chapterId",
+  "chapterTitle",
   "compiledFromProjectRevision",
   "compiledFromStateDigest",
   "contextManifestRef",

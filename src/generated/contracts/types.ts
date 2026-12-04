@@ -220,6 +220,7 @@ export interface ChapterPlanR1 {
 export interface ChapterPlanR2 {
   "payloadSchema": unknown
   "chapterId": string
+  "chapterTitle": string
   "compiledFromProjectRevision": number
   "compiledFromStateDigest": string
   "contextManifestRef": ArtifactRef

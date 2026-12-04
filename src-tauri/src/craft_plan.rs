@@ -262,10 +262,17 @@ fn names_a_time(deadline: &str) -> bool {
 /// writer reads it, so the plan keeps its contract; a threat missing any of
 /// the three is left out, so the check sends the plan back for it.
 pub fn fold_opening_threat(plan: &mut Value) {
-    let Some(threat) = plan
-        .as_object_mut()
-        .and_then(|object| object.remove("openingThreat"))
-    else {
+    // Batch 17 acceptance: the planner sometimes nests `openingThreat` under
+    // `craft` instead of the plan root, and the contract rejected the plan
+    // twice for an unexpected property. Read it from either place.
+    let Some(threat) = plan.as_object_mut().and_then(|object| {
+        object.remove("openingThreat").or_else(|| {
+            object
+                .get_mut("craft")
+                .and_then(Value::as_object_mut)
+                .and_then(|craft| craft.remove("openingThreat"))
+        })
+    }) else {
         return;
     };
     let event = match text(&threat["event"]) {
@@ -348,6 +355,7 @@ pub fn creation_ledger(prior: &[(i64, Value)], bible: &Value) -> Value {
     let mut people = BTreeSet::new();
     let mut losses = Vec::new();
     let mut last_places = Vec::new();
+    let mut place_chapters = BTreeMap::<String, BTreeSet<i64>>::new();
     let mut shapes = Vec::new();
     for (chapter, craft) in prior {
         shapes.push(json!({"chapter":chapter,
@@ -370,13 +378,29 @@ pub fn creation_ledger(prior: &[(i64, Value)], bible: &Value) -> Value {
             .iter()
             .map(|scene| text(&scene["place"]).to_string())
             .collect();
+        for scene in scenes(craft) {
+            let place = text(&scene["place"]);
+            if !place.is_empty() {
+                place_chapters
+                    .entry(place.to_string())
+                    .or_default()
+                    .insert(*chapter);
+            }
+        }
     }
+    // A place the story keeps returning to is not an ending's picture.
+    let recurring_places = place_chapters
+        .into_iter()
+        .filter(|(_, chapters)| chapters.len() > 1)
+        .map(|(place, _)| place)
+        .collect::<Vec<_>>();
     json!({
         "devices":devices,
         "endings":endings,
         "introducedPeople":people.into_iter().filter(|name| bible_people.contains(name.as_str())).collect::<Vec<_>>(),
         "losses":losses,
         "lastChapterPlaces":last_places,
+        "recurringPlaces":recurring_places,
         "shapes":shapes
     })
 }
@@ -462,9 +486,46 @@ const NEAR_PAIRS: usize = 8;
 /// Whether `current` covers much the same ground as `earlier`: 3 in 10 of the
 /// telling pairs of the shorter one, and at least `NEAR_PAIRS` of them.
 pub(crate) fn nearly_repeats(earlier: &str, current: &BTreeSet<(char, char)>) -> bool {
-    let earlier = crate::chapter_craft::telling_pairs(earlier);
+    nearly_repeats_pairs(&crate::chapter_craft::telling_pairs(earlier), current)
+}
+
+/// Whether the sentences `earlier` and `current` are nearly the same, from
+/// their telling pairs, with the same rule as `nearly_repeats`.
+fn nearly_repeats_pairs(
+    earlier: &BTreeSet<(char, char)>,
+    current: &BTreeSet<(char, char)>,
+) -> bool {
     earlier.intersection(current).count() >= NEAR_PAIRS
-        && crate::chapter_craft::pairs_overlap(&earlier, current, 3)
+        && crate::chapter_craft::pairs_overlap(earlier, current, 3)
+}
+
+/// The telling pairs of `text` outside the occurrences of `places`: a place
+/// the story keeps returning to is not evidence that two endings repeat.
+fn telling_pairs_without_places(text: &str, places: &[&str]) -> BTreeSet<(char, char)> {
+    use crate::chapter_craft::{is_common, is_han};
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut inside = vec![false; chars.len()];
+    for place in places {
+        let place = place.chars().collect::<Vec<_>>();
+        if place.is_empty() || place.len() > chars.len() {
+            continue;
+        }
+        for start in 0..=chars.len() - place.len() {
+            if chars[start..start + place.len()] == place[..] {
+                inside[start..start + place.len()].fill(true);
+            }
+        }
+    }
+    chars
+        .windows(2)
+        .enumerate()
+        .filter(|(index, pair)| {
+            !inside[*index]
+                && !inside[*index + 1]
+                && pair.iter().all(|c| is_han(*c) && !is_common(*c))
+        })
+        .map(|(_, pair)| (pair[0], pair[1]))
+        .collect()
 }
 
 /// A full goal can look different after the planner appends a second beat.
@@ -513,8 +574,15 @@ fn story_names<'a>(bible: &'a Value, craft: &'a Value) -> Vec<&'a str> {
 }
 
 /// A thing (three Chinese characters, no one's name and no phrase words)
-/// that both `earlier` and `current` name.
-pub(crate) fn shared_thing(earlier: &str, current: &str, names: &[&str]) -> Option<String> {
+/// that both `earlier` and `current` name, leaving out runs that are part of
+/// a recurring place: a chapter ending again at the same place is not the
+/// same picture.
+fn shared_thing_outside_places(
+    earlier: &str,
+    current: &str,
+    names: &[&str],
+    places: &[&str],
+) -> Option<String> {
     let chars = current.chars().collect::<Vec<_>>();
     chars
         .windows(3)
@@ -529,6 +597,7 @@ pub(crate) fn shared_thing(earlier: &str, current: &str, names: &[&str]) -> Opti
         .find(|thing| {
             // A run holding most of a name is about that person, not a thing.
             earlier.contains(thing.as_str())
+                && !places.iter().any(|place| place.contains(thing.as_str()))
                 && !names.iter().any(|name| {
                     name.chars().filter(|c| thing.contains(*c)).count()
                         >= name.chars().count().min(2)
@@ -705,11 +774,20 @@ pub fn plan_problems(plan: &Value, chapter: i64, bible: &Value, ledger: &Value) 
         }
     }
     let hook_text = text(&craft["endHook"]);
-    let hook = crate::chapter_craft::telling_pairs(hook_text);
+    // A place the story keeps returning to is not an ending's picture; the
+    // plan check must not treat it as a repeated hook (round 9 leftover).
+    let places = ledger["recurringPlaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let hook = telling_pairs_without_places(hook_text, &places);
     let mut hook_repeats = BTreeSet::new();
     for ending in near {
         let earlier = text(&ending["endHook"]);
-        if earlier != hook_text && nearly_repeats(earlier, &hook) {
+        let earlier_pairs = telling_pairs_without_places(earlier, &places);
+        if earlier != hook_text && nearly_repeats_pairs(&earlier_pairs, &hook) {
             hook_repeats.insert(ending["chapter"].to_string());
             problems.push(format!(
                 "{HOOK_LIKE}第 {} 章的太接近（{earlier}）：换一个动作、物件和画面，落在这一章新发生的事上",
@@ -723,7 +801,7 @@ pub fn plan_problems(plan: &Value, chapter: i64, bible: &Value, ledger: &Value) 
     for ending in &endings[endings.len().saturating_sub(RECENT_GOALS)..] {
         let earlier = text(&ending["endHook"]);
         if earlier != hook_text && !hook_repeats.contains(&ending["chapter"].to_string()) {
-            if let Some(thing) = shared_thing(earlier, hook_text, &names) {
+            if let Some(thing) = shared_thing_outside_places(earlier, hook_text, &names, &places) {
                 problems.push(format!(
                     "{HOOK_LIKE}第 {} 章的结尾用了同一个物件或画面「{thing}」：换一个动作、物件和画面，落在这一章新发生的事上",
                     ending["chapter"],
@@ -764,6 +842,41 @@ pub fn plan_problems(plan: &Value, chapter: i64, bible: &Value, ledger: &Value) 
         }
     }
     problems
+}
+
+/// Batch 1: the lenient last pass must not accept a plan whose chapter goal
+/// is still a script. The normal rounds already send this back for replanning;
+/// this is the hard stop after the planner had its chances.
+pub fn direction_length_problem(plan: &Value) -> Option<String> {
+    let goal_length = text(&plan["chapterGoal"]).chars().count();
+    (goal_length > GOAL_CHARS).then(|| {
+        format!(
+            "本章目标写成了步骤（{goal_length} 字）：{GOAL_CHARS} 字以内只写这一章结束时故事停在哪里，在哪里、用什么、怎么做留给写手"
+        )
+    })
+}
+
+/// Acceptance 2026-12-02: the planner kept writing 46–53-character goals
+/// ("…刻进老陈面馆灶台第三块青砖缝，确保…") even after two replans, and the
+/// last pass then failed the whole chapter. The result is the clause before
+/// the comma; the last pass keeps the clauses that fit the goal length and
+/// drops the rest, still refusing a goal that cannot fit at a clause.
+pub fn fit_chapter_goal(plan: &mut Value) {
+    let goal = text(&plan["chapterGoal"]).to_string();
+    if goal.chars().count() <= GOAL_CHARS {
+        return;
+    }
+    let mut kept = String::new();
+    for clause in goal.split_inclusive(['，', '；', '。']) {
+        if kept.chars().count() + clause.chars().count() > GOAL_CHARS {
+            break;
+        }
+        kept.push_str(clause);
+    }
+    let kept = kept.trim_end_matches(['，', '；', '、', '。']).trim();
+    if !kept.is_empty() {
+        plan["chapterGoal"] = json!(format!("{kept}。"));
+    }
 }
 
 /// Takes the quote marks out of every craft value (owner decision
@@ -1010,6 +1123,13 @@ impl WritingContext {
             present.into_iter().collect(),
             everyone.into_iter().collect(),
         )
+    }
+
+    /// Batch 19 (B12): this chapter's recorded appearance returning to an
+    /// older chapter's wording after a later chapter moved it on, as a
+    /// reminder for the owner.
+    pub fn appearance_regressions(&self, audit: &Value, body: &str) -> Vec<Value> {
+        crate::chapter_craft::appearance_regression_findings(&self.memories, audit, body)
     }
 
     pub fn for_chapter(
@@ -1292,19 +1412,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch1_a_goal_still_written_as_steps_is_not_accepted_leniently() {
+        let scripts = "沈砚先到旧库房，用改锥撬开第三块地板，取出藏着的U盘，再绕到后巷回到车里，逐页比对那份名单，确认之后才收起来。";
+        assert!(direction_length_problem(&json!({"chapterGoal":scripts})).is_some());
+        let direction = "沈砚拿到名单，却发现自己也在上面。";
+        assert!(direction_length_problem(&json!({"chapterGoal":direction})).is_none());
+    }
+
+    #[test]
     fn round90_endings_on_the_same_thing_repeat_even_when_worded_differently() {
         let names = ["沈砚", "陈默"];
         let third = "沈砚站在B区旧库房通道口，把那截蓝丝带缠上左手小指。远处社区公告栏方向，陈默正踩着凳子贴新纸，喷漆枪又一次晃了。";
         let fourth = "沈砚把缠满蓝丝带的左手按在消防栓锈面上，七道浅痕与刮擦痕严丝合缝。远处公告栏方向，喷漆枪又晃了一下。";
         assert_eq!(
-            shared_thing(third, fourth, &names).as_deref(),
+            shared_thing_outside_places(third, fourth, &names, &[]).as_deref(),
             Some("蓝丝带")
         );
         let other = "沈砚把U盘塞回口袋，抽出单子对着灯光，签字栏铝痕微微发亮。";
-        assert_eq!(shared_thing(third, other, &names), None);
-        assert_eq!(shared_thing("陈默正在门口", "陈默正在门口", &names), None);
+        assert_eq!(shared_thing_outside_places(third, other, &names, &[]), None);
         assert_eq!(
-            shared_thing("他抬起头，推开门", "她抬起头，推开门", &names),
+            shared_thing_outside_places("陈默正在门口", "陈默正在门口", &names, &[]),
+            None
+        );
+        assert_eq!(
+            shared_thing_outside_places("他抬起头，推开门", "她抬起头，推开门", &names, &[]),
             None
         );
     }

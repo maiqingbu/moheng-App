@@ -942,6 +942,7 @@ pub struct ChapterPlanR1ContinuityActionsItem {
 pub struct ChapterPlanR2 {
     pub payload_schema: serde_json::Value,
     pub chapter_id: String,
+    pub chapter_title: String,
     pub compiled_from_project_revision: i64,
     pub compiled_from_state_digest: String,
     pub context_manifest_ref: ArtifactRef,

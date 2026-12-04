@@ -252,6 +252,22 @@ impl ProductionRepository {
         ).optional()?)
     }
 
+    /// Batch 5: a chapter that is committed after a held draft was retried
+    /// and passed no longer waits for its author, but the job it was held
+    /// from stays `BLOCKED` for good. Cancel those holds so the job list
+    /// shows only what still needs a decision.
+    pub(crate) fn supersede_review_holds(
+        connection: &Connection,
+        project_id: &str,
+        chapter_id: &str,
+        now: &str,
+    ) -> Result<usize, ProductionRepositoryError> {
+        Ok(connection.execute(
+            "UPDATE jobs SET status='CANCELLED',error_code=NULL,updated_at=?3 WHERE project_id=?1 AND chapter_id=?2 AND job_type='CHAPTER' AND status='BLOCKED' AND error_code=?4",
+            libsql_rusqlite::params![project_id, chapter_id, now, NARRATIVE_REVIEW_REQUIRED],
+        )?)
+    }
+
     /// Whether the plan's model run completed on this chapter's retry chain:
     /// the previous job, or one of the jobs it retried.
     pub fn plan_run_is_on_retry_chain(

@@ -210,13 +210,23 @@ fn create_staged_export_from_snapshot(
         return Err("NO_CURRENT_FINAL_CHAPTERS".into());
     }
     for chapter in &mut chapters {
-        chapter.character_count = crate::repositories::export::stream_final_chapter_body(
+        // Batch 8: the reader's count is the chapter's word count, which every
+        // other surface reports without whitespace.
+        let mut visible = 0_u64;
+        crate::repositories::export::stream_final_chapter_body(
             connection,
             job.project_id,
             chapter,
             EXPORT_CHUNK_CHARACTERS,
-            |_| Ok(()),
+            |chunk| {
+                visible += chunk
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .count() as u64;
+                Ok(())
+            },
         )?;
+        chapter.character_count = visible;
     }
     let total_characters = chapters.iter().map(|chapter| chapter.character_count).sum();
     publish_progress(
@@ -244,10 +254,13 @@ fn create_staged_export_from_snapshot(
         writer
             .write_all(heading.as_bytes())
             .map_err(|_| "EXPORT_IO_ERROR".to_string())?;
-        output_characters += heading.chars().count() as u64;
+        output_characters += heading
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .count() as u64;
 
         let mut streamed_characters = 0_u64;
-        let streamed = crate::repositories::export::stream_final_chapter_body(
+        crate::repositories::export::stream_final_chapter_body(
             connection,
             job.project_id,
             chapter,
@@ -260,10 +273,14 @@ fn create_staged_export_from_snapshot(
                 writer
                     .write_all(chunk.as_bytes())
                     .map_err(|_| "EXPORT_IO_ERROR".to_string())?;
-                completed_characters += chunk_characters as u64;
-                output_characters += chunk_characters as u64;
+                let counted = chunk
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .count() as u64;
+                completed_characters += counted;
+                output_characters += counted;
                 max_chunk_characters = max_chunk_characters.max(chunk_characters);
-                streamed_characters += chunk_characters as u64;
+                streamed_characters += counted;
                 publish_progress(
                     progress_path,
                     &ExportProgress {
@@ -278,13 +295,12 @@ fn create_staged_export_from_snapshot(
                 )
             },
         )?;
-        if streamed != chapter.character_count || streamed_characters != chapter.character_count {
+        if streamed_characters != chapter.character_count {
             return Err("EXPORT_SOURCE_CHANGED".into());
         }
         writer
             .write_all(b"\n\n")
             .map_err(|_| "EXPORT_IO_ERROR".to_string())?;
-        output_characters += 2;
         completed_characters = chapters[..=index]
             .iter()
             .map(|chapter| chapter.character_count)

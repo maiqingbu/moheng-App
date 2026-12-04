@@ -9,6 +9,70 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const CHAPTER_ROLES: [&str; 7] = ["普通", "过渡", "重要", "升级", "回报", "高潮前", "高潮"];
 
+/// Batch 11: a chapter's name is the chapter's own, not the placeholder the
+/// row is created with (`第N章 · 开篇` / `第N章 · 当前卷推进`). Long enough to
+/// lose that shape, short enough to stay a name.
+pub const CHAPTER_TITLE_MAX_CHARS: usize = 20;
+
+/// Whether `title` is still the placeholder a chapter row is created with,
+/// before its plan names the chapter.
+pub fn is_placeholder_chapter_title(title: &str) -> bool {
+    let title = title.trim();
+    if matches!(title, "开篇" | "当前卷推进") {
+        return true;
+    }
+    let Some(rest) = title.strip_prefix('第') else {
+        return false;
+    };
+    let digits = rest
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    if digits.is_empty() {
+        return false;
+    }
+    let Some(rest) = rest[digits.len()..].strip_prefix('章') else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(['·', ' ', '　', '-', '—', '：', ':']);
+    rest.is_empty() || matches!(rest, "开篇" | "当前卷推进")
+}
+
+/// Why a chapter title cannot name a chapter, if it cannot.
+pub fn chapter_title_problem(title: &str) -> Option<&'static str> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Some("empty");
+    }
+    if title.contains(['\n', '\r']) {
+        return Some("multiline");
+    }
+    if is_placeholder_chapter_title(title) {
+        return Some("placeholder");
+    }
+    if title.chars().count() > CHAPTER_TITLE_MAX_CHARS {
+        return Some("too_long");
+    }
+    None
+}
+
+/// A model-written title with any placeholder prefix trimmed away, so a
+/// plan that answers `第3章 · 门禁记录` still names itself `门禁记录`.
+pub fn clean_chapter_title(title: &str) -> String {
+    let title = title.trim();
+    let trimmed = title
+        .strip_prefix('第')
+        .and_then(|rest| {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            (digits > 0).then(|| &rest[digits..])
+        })
+        .and_then(|rest| rest.strip_prefix('章'))
+        .map(|rest| rest.trim_start_matches(['·', ' ', '　', '-', '—', '：', ':']))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(title);
+    trimmed.trim().to_owned()
+}
+
 /// Where in the user's range a chapter of this role should land.
 pub fn role_range(role: &str, range: ChapterLengthRange) -> ChapterLengthRange {
     let span = range.max - range.min;
@@ -853,8 +917,156 @@ pub fn craft_rule_findings(
             );
         }
     }
+    for finding in pronoun_findings(body, bible) {
+        if !findings
+            .iter()
+            .any(|known| known["quote"] == finding["quote"])
+        {
+            findings.push(finding);
+        }
+    }
     findings.truncate(8);
     findings
+}
+
+/// Batch 6: how many gender-contradicting pronouns a chapter is told about.
+const MAX_PRONOUN_FINDINGS: usize = 2;
+
+/// Batch 6: a chapter sentence that names exactly one character of known
+/// gender but calls them by the other pronoun — the setting fixed 「吴医生，
+/// 女」 and the chapter writes 「他抬起头」 — or a sentence that opens with
+/// the other pronoun right after a sentence naming that character. A
+/// sentence naming two characters is skipped because the pronoun may point
+/// at either; a pronoun inside quotation is the speaker's word; and 「他们」
+/// or 「她母亲」 do not refer to the character alone.
+fn pronoun_findings(body: &str, bible: &Value) -> Vec<Value> {
+    let people = bible_people(bible);
+    let spans = sentence_spans(body);
+    let mut findings: Vec<Value> = Vec::new();
+    for (index, &(start, end)) in spans.iter().enumerate() {
+        if findings.len() == MAX_PRONOUN_FINDINGS {
+            break;
+        }
+        let sentence = &body[start..end];
+        let named = people
+            .iter()
+            .filter(|(name, _)| sentence.contains(name.as_str()))
+            .collect::<Vec<_>>();
+        let [only] = named.as_slice() else {
+            continue;
+        };
+        let (name, expected) = (only.0.as_str(), only.1);
+        let other = if expected == '他' { '她' } else { '他' };
+        if pronoun_starts_a_clause(&outside_quotes(sentence), other) {
+            push_pronoun_finding(&mut findings, sentence, name, expected, other, false);
+            continue;
+        }
+        let Some(&(next_start, next_end)) = spans.get(index + 1) else {
+            continue;
+        };
+        let next = &body[next_start..next_end];
+        let named_later = people.iter().any(|(name, _)| next.contains(name.as_str()));
+        if !named_later && pronoun_starts_a_clause(&outside_quotes(next), other) {
+            push_pronoun_finding(&mut findings, next, name, expected, other, true);
+        }
+    }
+    findings
+}
+
+fn push_pronoun_finding(
+    findings: &mut Vec<Value>,
+    sentence: &str,
+    name: &str,
+    expected: char,
+    other: char,
+    from_earlier: bool,
+) {
+    if findings
+        .iter()
+        .any(|known| known["quote"].as_str() == Some(sentence))
+        || findings.len() == MAX_PRONOUN_FINDINGS
+    {
+        return;
+    }
+    let problem = if from_earlier {
+        format!(
+            "上一句写的是{name}，设定里{}，这一句却用「{other}」接下去",
+            gender_name(expected)
+        )
+    } else {
+        format!(
+            "设定里{name}是{}，这一句却用了「{other}」",
+            gender_name(expected)
+        )
+    };
+    findings.push(rule_finding(
+        "gender_inconsistent",
+        "MEDIUM",
+        sentence,
+        problem,
+        format!("按设定改成「{expected}」，或直接换成{name}，不要混用").as_str(),
+    ));
+}
+
+fn gender_name(pronoun: char) -> &'static str {
+    if pronoun == '他' {
+        "男"
+    } else {
+        "女"
+    }
+}
+
+/// Every person the bible gives a gender to, with the pronoun the setting
+/// calls them by.
+fn bible_people(bible: &Value) -> Vec<(String, char)> {
+    std::iter::once(&bible["protagonist"])
+        .chain(std::iter::once(&bible["antagonist"]))
+        .chain(bible["cast"].as_array().into_iter().flatten())
+        .filter_map(|person| {
+            let name = person["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())?
+                .to_string();
+            let pronoun = match person["gender"].as_str() {
+                Some("男") => '他',
+                Some("女") => '她',
+                _ => return None,
+            };
+            Some((name, pronoun))
+        })
+        .collect()
+}
+
+/// `sentence` without its quotation.
+fn outside_quotes(sentence: &str) -> String {
+    let mut outside = String::new();
+    let mut quoted = false;
+    for character in sentence.chars() {
+        match character {
+            '“' => quoted = true,
+            '”' => quoted = false,
+            _ if !quoted => outside.push(character),
+            _ => {}
+        }
+    }
+    outside
+}
+
+/// Whether `text` starts a clause with `pronoun`: after punctuation or at
+/// the sentence's start, so it points back at the sentence's subject.
+/// 「看见他」, 「递给他」 and 「她母亲」 are not the character the sentence
+/// named.
+fn pronoun_starts_a_clause(text: &str, pronoun: char) -> bool {
+    const KIN: &str = "们父母爸妈哥姐弟妹儿女夫妻叔伯婶姨爷奶孙";
+    text.char_indices().any(|(index, character)| {
+        if character != pronoun {
+            return false;
+        }
+        let before = text[..index].chars().next_back();
+        let next = text[index..].chars().nth(1);
+        (before.is_none() || "，。！？；：、".contains(before.unwrap()))
+            && !next.is_some_and(|next| KIN.contains(next))
+    })
 }
 
 /// Phrases of `LOOP_CHARACTERS` characters (no punctuation) used three or
@@ -1003,10 +1215,10 @@ fn line_key(line: &str) -> &str {
     line.trim_end_matches(['。', '！', '？', '…', '，', '.', '!', '?'])
 }
 
-/// The whole short lines in quotes (such as “记着。”) of `text`: two to
-/// `SHORT_LINE_CHARS` characters, and not only common words, so 好 or 是的
-/// never count.
-fn short_lines(text: &str) -> BTreeSet<&str> {
+/// The whole short lines in quotes (such as “记着。”) of `text`, in speaking
+/// order: two to `SHORT_LINE_CHARS` characters, and not only common words,
+/// so 好 or 是的 never count.
+fn short_lines_in_order(text: &str) -> Vec<&str> {
     text.split('“')
         .skip(1)
         .filter_map(|rest| rest.split_once('”').map(|(line, _)| line.trim()))
@@ -1017,6 +1229,20 @@ fn short_lines(text: &str) -> BTreeSet<&str> {
                     .chars()
                     .any(|c| is_han(c) && !COMMON_CHARACTERS.contains(c))
         })
+        .collect()
+}
+
+fn short_lines(text: &str) -> BTreeSet<&str> {
+    short_lines_in_order(text).into_iter().collect()
+}
+
+/// The short exchanges `text` speaks: each line with the line that answers
+/// it. Batch 7: a lone short line is often a natural reply (“上个月。”), so
+/// only the same question and answer together count as a repetition.
+fn short_exchanges(text: &str) -> BTreeSet<(String, String)> {
+    short_lines_in_order(text)
+        .windows(2)
+        .map(|pair| (line_key(pair[0]).to_string(), line_key(pair[1]).to_string()))
         .collect()
 }
 
@@ -1033,31 +1259,51 @@ pub fn recent_short_lines(history: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// A finding for each sentence of `body` that speaks one of the short
-/// `lines` the latest chapter spoke.
-pub(crate) fn short_line_findings(lines: &[String], body: &str) -> Vec<Value> {
-    let keys = lines
-        .iter()
-        .map(|line| line_key(line))
-        .collect::<BTreeSet<_>>();
+/// A finding for each exchange of `body` whose short question and short
+/// answer the latest chapter of `history` (newest first) already spoke.
+pub(crate) fn short_line_findings(history: &[String], body: &str) -> Vec<Value> {
+    let exchanged = history
+        .first()
+        .map(|latest| short_exchanges(latest))
+        .unwrap_or_default();
+    if exchanged.is_empty() {
+        return Vec::new();
+    }
     let spans = sentence_spans(body);
-    spans
+    let turns = spans
         .iter()
         .enumerate()
-        .filter_map(|(index, &(start, end))| {
-            let line = short_lines(&body[start..end])
+        .flat_map(|(index, &(start, end))| {
+            short_lines_in_order(&body[start..end])
                 .into_iter()
-                .find(|line| keys.contains(line_key(line)))?;
-            let quote = unique_quote_ending_at(body, &spans, index)?;
-            Some(rule_finding(
-                "word_repetition",
-                "MEDIUM",
-                quote,
-                format!("「{line}」上一章说过，这一章又说"),
-                "换一句这个场面才有的话，或删掉这一问一答",
-            ))
+                .map(move |line| (index, line))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let mut findings: Vec<Value> = Vec::new();
+    for pair in turns.windows(2) {
+        let (first_index, first) = pair[0];
+        let (_, second) = pair[1];
+        if !exchanged.contains(&(line_key(first).to_string(), line_key(second).to_string())) {
+            continue;
+        }
+        let Some(quote) = unique_quote_ending_at(body, &spans, first_index) else {
+            continue;
+        };
+        if findings
+            .iter()
+            .any(|known| known["quote"].as_str() == Some(quote))
+        {
+            continue;
+        }
+        findings.push(rule_finding(
+            "word_repetition",
+            "MEDIUM",
+            quote,
+            format!("「{first}」到「{second}」这一问一答上一章说过"),
+            "换一组这个场面才有的话，或删掉这段对白",
+        ));
+    }
+    findings
 }
 
 /// Phrases of `text` whose third (or later) use, counting `history`, would
@@ -1503,7 +1749,16 @@ pub fn motif_findings(motifs: &[String], body: &str) -> Vec<Value> {
 /// QC-1: how long a sentence copied from a recent chapter must be to count,
 /// and how many chapters back copies are looked for.
 const COPIED_SENTENCE_CHARACTERS: usize = 15;
-const COPIED_SENTENCE_WINDOW: usize = 3;
+/// Batch 13 (ten-chapter review 2026-12-04): the copied-sentence and gesture
+/// checks read the same eight chapters the repetition checks already read,
+/// so a sentence reused three chapters back is no longer out of reach.
+const COPIED_SENTENCE_WINDOW: usize = 8;
+/// Batch 13: a sentence this long staged this many times in one chapter is
+/// the same gesture written again, not prose.
+const REPEATED_SENTENCE_CHARACTERS: usize = 8;
+const REPEATED_SENTENCE_TIMES: usize = 3;
+/// How many copied sentences one rewrite is asked to reword.
+const MAX_COPIED_SENTENCE_FINDINGS: usize = 4;
 
 /// An expansion must not increase the number of copies of a complete sentence
 /// already present in its draft.
@@ -1538,15 +1793,19 @@ pub fn copied_sentence_findings(history: &[String], body: &str) -> Vec<Value> {
         .enumerate()
         .filter_map(|(index, &(start, end))| {
             let sentence = &body[start..end];
-            if sentence.chars().count() < COPIED_SENTENCE_CHARACTERS {
-                return None;
-            }
-            let problem = if body[..start].contains(sentence) {
+            let length = sentence.chars().count();
+            let prior_in_chapter = body[..start].matches(sentence).count();
+            let problem = if length >= REPEATED_SENTENCE_CHARACTERS
+                && prior_in_chapter + 1 >= REPEATED_SENTENCE_TIMES
+            {
+                "这句在本章里已经第三次出现"
+            } else if length >= COPIED_SENTENCE_CHARACTERS && prior_in_chapter > 0 {
                 "这句和本章前面的一句一字不差"
-            } else if history
-                .iter()
-                .take(COPIED_SENTENCE_WINDOW)
-                .any(|text| text.contains(sentence))
+            } else if length >= REPEATED_SENTENCE_CHARACTERS
+                && history
+                    .iter()
+                    .take(COPIED_SENTENCE_WINDOW)
+                    .any(|text| text.contains(sentence))
             {
                 "这句和最近几章里的一句一字不差"
             } else {
@@ -1560,7 +1819,184 @@ pub fn copied_sentence_findings(history: &[String], body: &str) -> Vec<Value> {
                 "换一种写法，或删去重复的交代，意思和信息不变",
             ))
         })
+        .take(MAX_COPIED_SENTENCE_FINDINGS)
         .collect()
+}
+
+/// How many appearance regressions one chapter's reminder lists.
+const MAX_APPEARANCE_REGRESSIONS: usize = 5;
+
+/// B12 (real run 2026-12-04): the crack crossed the collar in chapter 6, but
+/// chapters 7 and 9 described it from shoulder to chin again. A person's
+/// recorded appearance that returns to an older chapter's wording after a
+/// later chapter moved it on is compared here across chapters. Only an exact
+/// return counts and it is a reminder, not a block: a look may legitimately
+/// change back (a bandage taken off, a sleeve rolled down).
+pub fn appearance_regression_findings(
+    earlier: &[crate::work_memory::Memory],
+    audit: &Value,
+    body: &str,
+) -> Vec<Value> {
+    let normalized = |text: &str| {
+        text.chars()
+            .filter(|character| {
+                !character.is_whitespace()
+                    && !"，。、；：！？“”‘’（）《》…—,.;:!?\"'()[]{}".contains(*character)
+            })
+            .collect::<String>()
+    };
+    let mut histories: BTreeMap<&str, Vec<(i64, String)>> = BTreeMap::new();
+    for memory in earlier.iter().filter(|memory| memory.kind == "APPEARANCE") {
+        let history = histories.entry(memory.subject.as_str()).or_default();
+        match history.last_mut() {
+            Some((chapter, detail)) if *chapter == memory.chapter => {
+                *detail = memory.detail.clone()
+            }
+            _ => history.push((memory.chapter, memory.detail.clone())),
+        }
+    }
+    audit["continuityDetails"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["kind"].as_str() == Some("APPEARANCE"))
+        .filter_map(|item| {
+            let quote = item["quote"].as_str().unwrap_or_default().trim();
+            let subject = item["subject"].as_str().unwrap_or_default().trim();
+            let detail = item["detail"].as_str().unwrap_or_default().trim();
+            if quote.is_empty() || detail.is_empty() || !body.contains(quote) {
+                return None;
+            }
+            let history = histories.get(subject)?;
+            let (previous_chapter, previous_detail) = history.last()?;
+            if history.len() < 2 {
+                return None;
+            }
+            let current = normalized(detail);
+            if current.is_empty() || current == normalized(previous_detail) {
+                return None;
+            }
+            let (returned_from_chapter, _) = history[..history.len() - 1]
+                .iter()
+                .rev()
+                .find(|(_, older)| normalized(older) == current)?;
+            Some(json!({
+                "code":"appearance_regression",
+                "subject":subject,
+                "detail":detail,
+                "previousDetail":previous_detail,
+                "previousChapter":previous_chapter,
+                "returnedFromChapter":returned_from_chapter,
+                "evidence":{"quote":quote}
+            }))
+        })
+        .take(MAX_APPEARANCE_REGRESSIONS)
+        .collect()
+}
+
+/// Batch 5 (real run 2026-12-02): how many recent chapters a replayed
+/// gesture is looked for in, and how long the shared run must be. Batch 13
+/// widened the window to the eight chapters the repetition checks read.
+const GESTURE_WINDOW: usize = 8;
+/// How many replayed gestures one chapter is asked to rewrite.
+const MAX_GESTURE_FINDINGS: usize = 2;
+const GESTURE_RUN: usize = 8;
+
+pub fn replayed_gesture_findings(bodies: &[String], body: &str, motif_text: &str) -> Vec<Value> {
+    let motif = motif_text
+        .chars()
+        .filter(|character| is_han(*character))
+        .collect::<String>();
+    let spans = sentence_spans(body);
+    let mut findings = Vec::new();
+    for (index, &(start, end)) in spans.iter().enumerate() {
+        if findings.len() == MAX_GESTURE_FINDINGS {
+            break;
+        }
+        let sentence = &body[start..end];
+        if bodies
+            .iter()
+            .take(GESTURE_WINDOW)
+            .any(|earlier| earlier.contains(sentence))
+        {
+            // A whole sentence copied verbatim is the copied-sentence
+            // check's finding, not this one.
+            continue;
+        }
+        let shared_run = |earlier: &str| {
+            sentence_spans(earlier)
+                .into_iter()
+                .filter_map(|(from, to)| {
+                    shared_han_run(sentence, &earlier[from..to], &motif, GESTURE_RUN)
+                })
+                .next()
+        };
+        let Some((back, run)) = bodies
+            .iter()
+            .take(GESTURE_WINDOW)
+            .enumerate()
+            .find_map(|(back, earlier)| shared_run(earlier).map(|run| (back, run)))
+        else {
+            continue;
+        };
+        let Some(quote) = unique_quote_ending_at(body, &spans, index) else {
+            continue;
+        };
+        let mut finding = rule_finding(
+            "repeated_event",
+            "MEDIUM",
+            quote,
+            format!("「{run}」这个动作，往前数第 {} 章已经演过一次", back + 1),
+            "把这个动作换成本章独有的写法，或删掉这段动作，信息不变",
+        );
+        finding["comparison"] = json!({"gesture":run});
+        findings.push(finding);
+    }
+    findings
+}
+
+/// The longest run of at least `minimum` Chinese characters `a` and `b`
+/// share in the same order, ignoring everything that is not Chinese, and
+/// not named by `motif`: a gesture the plan or bible names is intended.
+fn shared_han_run(a: &str, b: &str, motif: &str, minimum: usize) -> Option<String> {
+    let run = longest_common_han_run(a, b);
+    if run.len() < minimum {
+        return None;
+    }
+    // Checking the shortest named windows is enough: a longer substring of
+    // the run inside the motif contains one of them.
+    let named = run.windows(minimum).any(|window| {
+        let part = window.iter().collect::<String>();
+        motif.contains(part.as_str())
+    });
+    (!named).then(|| run.iter().collect())
+}
+
+fn longest_common_han_run(a: &str, b: &str) -> Vec<char> {
+    let a = a
+        .chars()
+        .filter(|character| is_han(*character))
+        .collect::<Vec<_>>();
+    let b = b
+        .chars()
+        .filter(|character| is_han(*character))
+        .collect::<Vec<_>>();
+    let mut previous = vec![0usize; b.len() + 1];
+    let mut current = vec![0usize; b.len() + 1];
+    let mut best = (0usize, 0usize);
+    for (index, left) in a.iter().enumerate() {
+        current.fill(0);
+        for (offset, right) in b.iter().enumerate() {
+            if left == right {
+                current[offset + 1] = previous[offset] + 1;
+                if current[offset + 1] > best.0 {
+                    best = (current[offset + 1], index + 1);
+                }
+            }
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    a[best.1 - best.0..best.1].to_vec()
 }
 
 /// All that follows 迫近的威胁 in chapter 1's first scene.
@@ -1844,6 +2280,362 @@ pub fn contradiction_findings(contradictions: &[Value], body: &str) -> Vec<Value
             ))
         })
         .collect()
+}
+
+/// Places a plan can leave an object that the object does not travel in.
+const FIXED_PLACE_MARKERS: [&str; 6] = ["仍留在", "留在", "放在", "收在", "锁在", "搁在"];
+/// A place the character carries with them: using the object elsewhere is
+/// not a contradiction.
+const CARRIED_PLACE_MARKERS: [&str; 9] = ["包", "袋", "兜", "口袋", "怀", "手", "身", "衣", "裤"];
+/// What the prose does with an object. Merely mentioning it is not use.
+const OBJECT_USE_MARKERS: [&str; 15] = [
+    "拿起", "端起", "摸出", "拿出", "取出", "握着", "攥着", "放进", "收进", "放在", "搁在", "扣回",
+    "倒进", "喝", "带着",
+];
+
+/// Batch 12: the plan's chapter-end situation can say where a fixed object
+/// stays ("陶瓷杯仍留在B区库房抽屉内"). When the prose uses that object and
+/// never touches that place again, the object is in two places at once.
+pub fn planned_object_state_findings(plan: &Value, body: &str) -> Vec<Value> {
+    let after = plan
+        .pointer("/craft/situationChange/after")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut findings = Vec::new();
+    for (object, location) in planned_placements(after) {
+        if CARRIED_PLACE_MARKERS
+            .iter()
+            .any(|marker| location.contains(marker))
+        {
+            continue;
+        }
+        let Some(quote) = body_uses_object_away_from(body, &object, &location) else {
+            continue;
+        };
+        findings.push(rule_finding(
+            "planned_object_state_conflict",
+            "HIGH",
+            &quote,
+            format!(
+                "计划里「{object}」章末仍在「{location}」，正文却在别处用它，全章没有回到那里取出它"
+            ),
+            "改写用它的这句：先写清怎么从原处取出，或让它留在原处；确实换了地方就写出转移动作",
+        ));
+    }
+    findings
+}
+
+/// The object states a plan's situation text declares, as object and place.
+fn planned_placements(text: &str) -> Vec<(String, String)> {
+    let mut placements = Vec::new();
+    for clause in text.split(['，', '。', '；', '！', '？', '\n']) {
+        let Some((marker, at)) = FIXED_PLACE_MARKERS
+            .iter()
+            .filter_map(|marker| clause.find(marker).map(|at| (*marker, at)))
+            .min_by_key(|(_, at)| *at)
+        else {
+            continue;
+        };
+        let before = &clause[..at];
+        let after = &clause[at + marker.len()..];
+        let object = before
+            .rsplit(['把', '将', '被', '的'])
+            .next()
+            .unwrap_or(before)
+            .trim()
+            .trim_start_matches(['了', '仍'])
+            .to_owned();
+        let location = after
+            .trim()
+            .trim_end_matches(['内', '里', '中', '上', '下'])
+            .trim()
+            .to_owned();
+        if object.is_empty()
+            || object.chars().count() > 8
+            || location.is_empty()
+            || location.chars().count() > 20
+            || !object.chars().all(is_han)
+        {
+            continue;
+        }
+        placements.push((object, location));
+    }
+    placements
+}
+
+/// The first sentence of `body` that uses `object` while the body never
+/// reaches `location` again.
+fn body_uses_object_away_from(body: &str, object: &str, location: &str) -> Option<String> {
+    if body_reaches_place(body, location) {
+        return None;
+    }
+    sentence_spans(body).into_iter().find_map(|(start, end)| {
+        let sentence = body[start..end].trim();
+        (object_is_named(object, sentence)
+            && OBJECT_USE_MARKERS
+                .iter()
+                .any(|marker| sentence.contains(marker)))
+        .then(|| sentence.to_owned())
+    })
+}
+
+/// Whether the body names the place again, by any two-character run of its
+/// name ("B区库房抽屉" is reached by "库房" or "抽屉").
+fn body_reaches_place(body: &str, location: &str) -> bool {
+    let chars = location.chars().collect::<Vec<_>>();
+    chars
+        .windows(2)
+        .map(|pair| pair.iter().collect::<String>())
+        .filter(|pair| pair.chars().all(is_han))
+        .any(|pair| body.contains(&pair))
+}
+
+/// Whether a sentence names the object, allowing the everyday short form
+/// ("杯子" for 陶瓷杯, "盒子" for 胶片盒).
+fn object_is_named(object: &str, sentence: &str) -> bool {
+    if sentence.contains(object) {
+        return true;
+    }
+    object
+        .chars()
+        .last()
+        .is_some_and(|last| "杯盒瓶罐刀".contains(last) && sentence.contains(&format!("{last}子")))
+}
+
+/// Batch 14: a year that is also the last segment of a coded identifier in
+/// the bible ("B-12-1987" is an ID tail, not a year) must not be written as a
+/// year of a person or an event, and a countdown must end at the deadline it
+/// is counting to.
+pub fn number_time_findings(bible: &str, plan: &Value, body: &str) -> Vec<Value> {
+    let coded = coded_identifier_years(&format!("{bible}{}", plan["craft"]));
+    let mut findings = Vec::new();
+    let spans = sentence_spans(body);
+    for &(start, end) in &spans {
+        let sentence = body[start..end].trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        if let Some(year) = year_claimed_in(sentence) {
+            if coded.contains(&year)
+                && ["岁", "出生", "操作", "最后", "时间", "记录"]
+                    .iter()
+                    .any(|marker| sentence.contains(marker))
+                && !sentence.contains("编号")
+                && !sentence.contains("尾号")
+            {
+                findings.push(rule_finding(
+                    "identifier_year_misuse",
+                    "MEDIUM",
+                    sentence,
+                    format!("「{year}」在设定里是编号的一部分，不是年份"),
+                    "改掉这句里的年份；如果指的是编号，写成编号而不是年份",
+                ));
+            }
+        }
+    }
+    if let Some((quote, mismatch)) = countdown_mismatch(body) {
+        if mismatch > 60 {
+            findings.push(rule_finding(
+                "countdown_deadline_mismatch",
+                "MEDIUM",
+                &quote,
+                "倒计时加在当前时刻之后，落不到本章说的截止时刻".into(),
+                "改倒计时或截止时刻，让两者对得上",
+            ));
+        }
+    }
+    findings
+}
+
+/// Four-digit years that appear as the last segment of a coded identifier.
+fn coded_identifier_years(text: &str) -> BTreeSet<String> {
+    let mut years = BTreeSet::new();
+    for (index, _) in text.match_indices(|character: char| character.is_ascii_digit()) {
+        let digits = text[index..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>();
+        if digits.len() != 4 {
+            continue;
+        }
+        let year = digits.parse::<i64>().unwrap_or_default();
+        if !(1900..=2100).contains(&year) {
+            continue;
+        }
+        let before = text[..index].trim_end();
+        let Some(without_dash) = before.strip_suffix('-') else {
+            continue;
+        };
+        let middle = without_dash.rsplit('-').next().unwrap_or_default().trim();
+        if !middle.is_empty() && middle.chars().all(|character| character.is_ascii_digit()) {
+            years.insert(digits);
+        }
+    }
+    years
+}
+
+/// The year a sentence claims as a year, if it does.
+fn year_claimed_in(sentence: &str) -> Option<String> {
+    let mut rest = sentence;
+    while let Some(at) = rest.find('年') {
+        let before = &rest[..at];
+        let year = before
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>();
+        if year.len() == 4 {
+            return Some(year);
+        }
+        rest = &rest[at + '年'.len_utf8()..];
+    }
+    None
+}
+
+/// The chapter's countdown sentence and how many minutes its end misses the
+/// nearest deadline the chapter states.
+fn countdown_mismatch(body: &str) -> Option<(String, i64)> {
+    let (quote, seconds) = sentence_spans(body).into_iter().find_map(|(start, end)| {
+        let sentence = body[start..end].trim();
+        countdown_seconds(sentence).map(|seconds| (sentence.to_owned(), seconds))
+    })?;
+    let clock = first_clock(body)?;
+    let deadline = first_deadline(&quote).or_else(|| first_deadline(body))?;
+    let end = (clock + seconds / 60).rem_euclid(24 * 60);
+    let difference = (end - deadline).abs();
+    let mismatch = difference.min(24 * 60 - difference);
+    Some((quote, mismatch))
+}
+
+/// A countdown written HH:MM:SS somewhere in `text`, as seconds.
+fn countdown_seconds(text: &str) -> Option<i64> {
+    let characters = text.chars().collect::<Vec<_>>();
+    for start in 0..characters.len() {
+        let Some((hours, next)) = digits_at(&characters, start) else {
+            continue;
+        };
+        if next + 2 >= characters.len() || characters[next] != ':' {
+            continue;
+        }
+        let Some((minutes, next)) = digits_at(&characters, next + 1) else {
+            continue;
+        };
+        if next + 2 >= characters.len() || characters[next] != ':' {
+            continue;
+        }
+        let Some((seconds, next)) = digits_at(&characters, next + 1) else {
+            continue;
+        };
+        let continues = characters
+            .get(next)
+            .is_some_and(|character| character.is_ascii_digit() || *character == ':');
+        if !continues && hours <= 48 && minutes < 60 && seconds < 60 {
+            return Some(hours * 3600 + minutes * 60 + seconds);
+        }
+    }
+    None
+}
+
+/// One or two digits at `start`, as a number and the index after them.
+fn digits_at(characters: &[char], start: usize) -> Option<(i64, usize)> {
+    let mut index = start;
+    while index < characters.len() && characters[index].is_ascii_digit() && index - start < 2 {
+        index += 1;
+    }
+    if index == start {
+        return None;
+    }
+    let digits = characters[start..index].iter().collect::<String>();
+    Some((digits.parse().ok()?, index))
+}
+
+/// The first HH:MM clock in the body, as minutes past midnight.
+fn first_clock(body: &str) -> Option<i64> {
+    let characters = body.chars().collect::<Vec<_>>();
+    for start in 0..characters.len() {
+        let Some((hours, next)) = digits_at(&characters, start) else {
+            continue;
+        };
+        if hours >= 24 || next >= characters.len() || characters[next] != ':' {
+            continue;
+        }
+        let Some((minutes, next)) = digits_at(&characters, next + 1) else {
+            continue;
+        };
+        let further = characters
+            .get(next)
+            .is_some_and(|character| character.is_ascii_digit() || *character == ':');
+        if minutes < 60 && !further {
+            return Some(hours * 60 + minutes);
+        }
+    }
+    None
+}
+
+/// The first deadline the chapter names ("凌晨四点", "今晚十二点前"), as
+/// minutes past midnight.
+fn first_deadline(body: &str) -> Option<i64> {
+    for (marker, offset) in [
+        ("凌晨", 0),
+        ("早上", 0),
+        ("上午", 0),
+        ("中午", 12),
+        ("下午", 12),
+        ("晚上", 12),
+        ("今晚", 12),
+    ] {
+        let Some(at) = body.find(marker) else {
+            continue;
+        };
+        let rest = &body[at + marker.len()..];
+        let Some(hour) = rest
+            .chars()
+            .take_while(|character| *character != '点')
+            .collect::<String>()
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| chinese_hour(&rest.chars().take_while(|c| *c != '点').collect::<String>()))
+        else {
+            continue;
+        };
+        if hour <= 12 {
+            return Some(((hour + offset) % 24) * 60);
+        }
+    }
+    None
+}
+
+/// A spelled-out hour up to twelve ("四" → 4, "十二" → 12).
+fn chinese_hour(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text == "十" {
+        return Some(10);
+    }
+    let digits = [
+        ("一", 1),
+        ("二", 2),
+        ("三", 3),
+        ("四", 4),
+        ("五", 5),
+        ("六", 6),
+        ("七", 7),
+        ("八", 8),
+        ("九", 9),
+    ];
+    if let Some(rest) = text.strip_prefix('十') {
+        return digits
+            .iter()
+            .find(|(word, _)| *word == rest)
+            .map(|(_, value)| 10 + value);
+    }
+    digits
+        .iter()
+        .find(|(word, _)| *word == text)
+        .map(|(_, value)| *value)
 }
 
 pub(crate) fn numbered_body_sentences(body: &str) -> Vec<Value> {
@@ -2918,6 +3710,22 @@ fn quote_around<'a>(
     })
 }
 
+/// A model may file `REPEATED_EVENT` while its own reason says the two acts
+/// differ. Such a self-contradicting finding never holds a chapter.
+fn denies_repetition(reason: &str) -> bool {
+    [
+        "无重复动作",
+        "不构成重复",
+        "并非重复",
+        "没有重复",
+        "并未重复",
+        "不是重复",
+        "不属于重复",
+    ]
+    .iter()
+    .any(|phrase| reason.contains(phrase))
+}
+
 /// Require an exact passage from a supplied final chapter or an earlier
 /// passage of this chapter before admitting a narrative finding.
 pub fn narrative_continuity_findings(
@@ -2932,6 +3740,10 @@ pub fn narrative_continuity_findings(
         .filter_map(|item| {
             let index = usize::try_from(item["sentence"].as_u64()?).ok()?;
             let reason = item["reason"].as_str()?;
+            let kind = item["kind"].as_str()?;
+            if kind == "REPEATED_EVENT" && denies_repetition(reason) {
+                return None;
+            }
             let prior_index = usize::try_from(item["priorSentence"].as_u64()?).ok()?;
             let current_quote = item["currentQuote"].as_str()?;
             let prior_quote = item["priorQuote"].as_str()?;
@@ -2962,7 +3774,7 @@ pub fn narrative_continuity_findings(
                 )?;
                 (quote, format!("第 {chapter} 章原文"), entry.get("source"))
             };
-            let (code, fix) = match item["kind"].as_str()? {
+            let (code, fix) = match kind {
                 "REPEATED_EVENT" => ("repeated_event", "承接事件已经发生的结果，写出本章真正新增的行动或后果。若是再次尝试或回忆，明确写出区别。"),
                 "STATE_CONFLICT" => ("cross_chapter_state_conflict", "承接前文已经确立的状态。若本章确实有状态变化，用现有情节交代变化的过程。"),
                 _ => return None,
@@ -3073,6 +3885,104 @@ mod tests {
         assert!(phrase.contains(&added));
         assert!(added_overused_phrase(&history, &after, &format!("{after}她走进屋。")).is_none());
         assert!(added_overused_phrase(&history, &after, before).is_none());
+    }
+
+    #[test]
+    fn batch5_a_gesture_replayed_with_a_new_tail_is_flagged() {
+        let earlier = vec!["林薇没说话。她把杯子端起来，转了小半圈，又放下。".to_string()];
+        let body = "林薇把杯子端起来，转了小半圈，没喝。";
+        let findings = replayed_gesture_findings(&earlier, body, "");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["code"], "repeated_event");
+        assert!(
+            findings[0]["problem"]
+                .as_str()
+                .unwrap()
+                .contains("转了小半圈"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn batch5_an_ordinary_short_line_is_not_a_gesture_replay() {
+        let earlier = vec!["沈砚没说话。".to_string()];
+        let body = "他把档案合上。沈砚没说话。";
+        assert!(replayed_gesture_findings(&earlier, body, "").is_empty());
+    }
+
+    #[test]
+    fn batch5_a_gesture_the_plan_names_is_an_intended_motif() {
+        let earlier = vec!["她把杯子端起来，转了小半圈，又放下。".to_string()];
+        let body = "她把杯子端起来，转了小半圈，没喝。";
+        let motif = "她习惯把杯子端起来，转了小半圈，再开口";
+        assert!(replayed_gesture_findings(&earlier, body, motif).is_empty());
+    }
+
+    #[test]
+    fn batch6_a_wrong_pronoun_for_a_known_character_is_flagged() {
+        let bible = json!({
+            "protagonist":{"name":"吴医生","gender":"女"},
+            "antagonist":{},
+            "cast":[]
+        });
+        let findings = pronoun_findings("吴医生把病历翻过一页，他抬起头。", &bible);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["code"], "gender_inconsistent");
+    }
+
+    #[test]
+    fn batch6_a_pronoun_beside_two_named_characters_is_skipped() {
+        let bible = json!({
+            "protagonist":{"name":"吴医生","gender":"女"},
+            "antagonist":{"name":"陈默","gender":"男"},
+            "cast":[]
+        });
+        assert!(pronoun_findings("吴医生看着陈默，他没有说话。", &bible).is_empty());
+    }
+
+    #[test]
+    fn batch6_a_kinship_pronoun_is_not_the_character() {
+        let bible = json!({
+            "protagonist":{"name":"吴医生","gender":"男"},
+            "antagonist":{},
+            "cast":[]
+        });
+        assert!(pronoun_findings("吴医生想起她母亲。", &bible).is_empty());
+    }
+
+    #[test]
+    fn batch6_a_pronoun_inside_quotation_is_the_speakers_word() {
+        let bible = json!({
+            "protagonist":{"name":"吴医生","gender":"女"},
+            "antagonist":{},
+            "cast":[]
+        });
+        assert!(pronoun_findings("吴医生说：“他明天会来。”", &bible).is_empty());
+    }
+
+    #[test]
+    fn batch6_a_pronoun_after_a_verb_is_not_the_named_character() {
+        let bible = json!({
+            "protagonist":{"name":"阿秋","gender":"女"},
+            "antagonist":{},
+            "cast":[]
+        });
+        assert!(pronoun_findings("阿秋看见他站在门口。", &bible).is_empty());
+    }
+
+    #[test]
+    fn batch6_a_pronoun_opening_the_next_sentence_follows_the_named_character() {
+        let bible = json!({
+            "protagonist":{"name":"吴医生","gender":"女"},
+            "antagonist":{},
+            "cast":[]
+        });
+        let findings = pronoun_findings("吴医生把病历合上。他推了推眼镜。", &bible);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0]["quote"]
+            .as_str()
+            .unwrap()
+            .contains("推了推眼镜"));
     }
 
     #[test]
@@ -3303,6 +4213,37 @@ mod tests {
             "art:opening:two"
         );
         assert_eq!(findings[0]["evidence"]["priorSentence"], 75);
+    }
+
+    #[test]
+    fn a_reason_that_denies_repetition_cannot_hold_the_chapter() {
+        let earlier = "他掏出手机，对着工牌背面拍了一张。";
+        let current = "他把它往里推了半寸，推到夹层最深处。";
+        let prior = [json!({"chapterNo":5,"sentences":numbered_body_sentences(earlier)})];
+        let issue = |reason: &str| {
+            json!({
+                "sentence":0,"chapter":5,"priorSentence":0,
+                "priorQuote":earlier,"currentQuote":current,
+                "kind":"REPEATED_EVENT","reason":reason
+            })
+        };
+        assert!(narrative_continuity_findings(
+            &[issue(
+                "两处均为对关键物的主动位移操作，但对象、工具、目的均不同，无重复动作"
+            )],
+            &prior,
+            current,
+        )
+        .is_empty());
+        assert_eq!(
+            narrative_continuity_findings(
+                &[issue("两次拍工牌背面照片的动作完全相同")],
+                &prior,
+                current
+            )
+            .len(),
+            1
+        );
     }
     #[test]
     fn material_outcome_candidates_cover_disclosures_and_actions_outside_the_verb_list() {
@@ -3733,6 +4674,41 @@ mod tests {
     }
 
     #[test]
+    fn batch19_an_appearance_that_returns_to_an_older_chapter_is_a_reminder() {
+        let memory = |chapter: i64, detail: &str| crate::work_memory::Memory {
+            chapter,
+            subject: "沈砚".into(),
+            kind: "APPEARANCE".into(),
+            detail: detail.into(),
+        };
+        let earlier = vec![
+            memory(5, "裂纹从肩头延伸到下巴"),
+            memory(6, "裂纹斜着爬过领口"),
+        ];
+        let audit = json!({"continuityDetails":[
+            {"subject":"沈砚","kind":"APPEARANCE","detail":"裂纹从肩头延伸到下巴","quote":"他抬手，裂纹从肩头延伸到下巴。"},
+            {"subject":"沈砚","kind":"APPEARANCE","detail":"裂纹斜着爬过领口","quote":"领口的扣子松着。"},
+            {"subject":"沈砚","kind":"PREFERENCE","detail":"喝豆浆不加糖","quote":"他端起碗。"}
+        ]});
+        let body = "他抬手，裂纹从肩头延伸到下巴。领口的扣子松着。他端起碗。";
+        let findings = appearance_regression_findings(&earlier, &audit, body);
+        assert_eq!(codes(&findings), vec!["appearance_regression"]);
+        assert_eq!(findings[0]["returnedFromChapter"], 5);
+        assert_eq!(findings[0]["previousChapter"], 6);
+        assert_eq!(findings[0]["previousDetail"], "裂纹斜着爬过领口");
+        // The same look as the latest chapter is not a regression.
+        let latest = json!({"continuityDetails":[
+            {"subject":"沈砚","kind":"APPEARANCE","detail":"裂纹斜着爬过领口","quote":"领口的扣子松着。"}
+        ]});
+        assert!(appearance_regression_findings(&earlier, &latest, body).is_empty());
+        // A quote the body no longer holds proves nothing.
+        let absent = json!({"continuityDetails":[
+            {"subject":"沈砚","kind":"APPEARANCE","detail":"裂纹从肩头延伸到下巴","quote":"正文里没有这句。"}
+        ]});
+        assert!(appearance_regression_findings(&earlier, &absent, body).is_empty());
+    }
+
+    #[test]
     fn craft_rule_findings_flag_plan_wording_copied_into_the_prose() {
         let plan = json!({"chapterGoal":"沈砚决定追查姐姐的下落","sceneExecution":[
             {"beats":["沈砚眼神从迷茫转为坚定，决定反击"]}]});
@@ -3943,10 +4919,55 @@ mod tests {
         ];
         assert_eq!(recent_short_lines(&history), ["上个月。", "什么时候的事。"]);
         assert!(recent_short_lines(&[]).is_empty());
-        let body = "陈伯点头。\n“上个月。”\n“记着。”\n“好。”";
-        let findings = short_line_findings(&recent_short_lines(&history), body);
+        let body = "陈伯点头。\n“什么时候的事。”\n“上个月。”\n“记着。”";
+        let findings = short_line_findings(&history, body);
         assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0]["quote"], "“上个月。”");
+        assert!(findings[0]["quote"]
+            .as_str()
+            .unwrap()
+            .contains("什么时候的事"));
+    }
+
+    #[test]
+    fn batch7_a_lone_short_line_out_of_its_exchange_is_not_flagged() {
+        // Batch 7: “上个月。” alone is a natural reply; only the same
+        // question and answer together are a repetition.
+        let history = ["“什么时候的事。”\n“上个月。”".to_string()];
+        let body = "陈伯点头。\n“上个月。”\n“记着。”";
+        assert!(short_line_findings(&history, body).is_empty());
+    }
+
+    #[test]
+    fn batch7_the_same_exchange_with_other_punctuation_is_still_flagged() {
+        let history = ["“什么时候的事。”\n“上个月。”".to_string()];
+        let body = "“什么时候的事？”\n“上个月！”";
+        assert_eq!(short_line_findings(&history, body).len(), 1);
+    }
+
+    #[test]
+    fn batch8_the_cup_gesture_of_the_real_sample_is_flagged() {
+        // The 2026-12-03 acceptance: chapter 7 staged the cup this way, and
+        // chapter 8 restaged it with a new tail, which the terminal review
+        // caught by hand.
+        let history = vec!["林薇没说话。她把杯子端起来，转了小半圈，又放下。".to_string()];
+        let body = "“三遍。”她把杯子端起来，转了小半圈，又放下，“你那个数，跟这个，对得上。”";
+        let findings = replayed_gesture_findings(&history, body, "");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("转了小半圈"));
+        // The new tail is why the copied-sentence check let it through.
+        assert!(copied_sentence_findings(&history, body).is_empty());
+    }
+
+    #[test]
+    fn batch8_a_five_character_gesture_stays_below_the_threshold() {
+        // A known boundary: the earlier cup beat shares only five
+        // characters, below the eight the gesture check looks for.
+        let history = vec!["她把杯子端起来，转了小半圈，又放下。".to_string()];
+        let body = "她捏着杯耳转了小半圈，没喝。";
+        assert!(replayed_gesture_findings(&history, body, "").is_empty());
     }
 
     #[test]
@@ -3970,5 +4991,118 @@ mod tests {
         );
         assert!(overused_phrases(&history, "他什么也没看见。").is_empty());
         assert!(overused_phrases(&history[..1], &format!("又是{motif}。")).is_empty());
+    }
+
+    #[test]
+    fn batch11_placeholder_titles_are_recognised() {
+        for title in [
+            "第1章 · 开篇",
+            "第12章 · 当前卷推进",
+            "第3章",
+            "开篇",
+            "当前卷推进",
+        ] {
+            assert!(is_placeholder_chapter_title(title), "{title}");
+            assert!(chapter_title_problem(title).is_some(), "{title}");
+        }
+        for title in ["门禁记录少了一页", "杯耳的缺口", "第37份备份"] {
+            assert!(!is_placeholder_chapter_title(title), "{title}");
+            assert!(chapter_title_problem(title).is_none(), "{title}");
+        }
+    }
+
+    #[test]
+    fn batch11_a_models_title_keeps_its_own_words_only() {
+        assert_eq!(clean_chapter_title("第3章 · 门禁记录"), "门禁记录");
+        assert_eq!(clean_chapter_title("第10章：杯耳的缺口"), "杯耳的缺口");
+        assert_eq!(clean_chapter_title("  杯耳的缺口  "), "杯耳的缺口");
+        assert_eq!(clean_chapter_title("第一份备份"), "第一份备份");
+        assert_eq!(
+            chapter_title_problem(&"长".repeat(CHAPTER_TITLE_MAX_CHARS + 1)),
+            Some("too_long")
+        );
+    }
+
+    #[test]
+    fn batch12_an_object_left_at_a_fixed_place_is_not_used_elsewhere() {
+        let plan = json!({"craft":{"situationChange":{"before":"","after":"胶片显影成功；陶瓷杯仍留在B区库房抽屉内。"}}});
+        let body = "母亲端着水杯回来，放下。\n沈砚拿起杯子，没喝。\n沈砚把水喝完，杯底扣回茶几，杯耳缺口朝上。";
+        let findings = planned_object_state_findings(&plan, body);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "planned_object_state_conflict");
+        assert_eq!(findings[0]["severity"], "HIGH");
+        assert_eq!(findings[0]["quote"], "沈砚拿起杯子，没喝。");
+    }
+
+    #[test]
+    fn batch12_returning_to_the_place_or_carrying_the_object_is_fine() {
+        let plan = json!({"craft":{"situationChange":{"after":"陶瓷杯仍留在B区库房抽屉内。"}}});
+        let body = "他回到B区库房，拉开抽屉，把杯子拿出来喝了一口。";
+        assert!(planned_object_state_findings(&plan, body).is_empty());
+        let carried = json!({"craft":{"situationChange":{"after":"胶片放在背包侧袋里。"}}});
+        assert!(planned_object_state_findings(&carried, "他摸出胶片，对着灯看。").is_empty());
+        assert!(planned_object_state_findings(&plan, "他推门出去，雨还在下。").is_empty());
+    }
+
+    #[test]
+    fn batch13_a_short_sentence_staged_three_times_in_one_chapter_is_a_repeat() {
+        let body = "沈砚把左手从裤袋里拿出来。\n他说了句什么。\n沈砚把左手从裤袋里拿出来。\n她看着。\n沈砚把左手从裤袋里拿出来。";
+        let findings = copied_sentence_findings(&[], body);
+        assert!(findings.iter().any(|finding| finding["problem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("第三次")));
+    }
+
+    #[test]
+    fn batch13_a_short_second_use_across_chapters_is_rewritten() {
+        let history = vec!["前文。她扣上盒盖，抱在怀里。".to_string()];
+        let body = "小满把纽扣放进盒里。她扣上盒盖，抱在怀里。";
+        let findings = copied_sentence_findings(&history, body);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0]["problem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("一字不差"));
+    }
+
+    #[test]
+    fn batch13_a_gesture_is_looked_for_in_eight_chapters() {
+        let history = (0..8)
+            .map(|index| {
+                if index == 6 {
+                    "她昨天把杯子端起来，转了小半圈，又放下。".to_string()
+                } else {
+                    format!("第{index}章的正文。")
+                }
+            })
+            .collect::<Vec<_>>();
+        let body = "林薇把杯子端起来，转了小半圈，没喝。";
+        assert!(!replayed_gesture_findings(&history, body, "").is_empty());
+    }
+
+    #[test]
+    fn batch14_an_identifier_tail_is_not_a_year() {
+        let bible = "编号 B-12-1987 对应沈瑶身份证尾号。";
+        let plan = json!({"craft":{"situationChange":{"after":"拿到登记簿。"}}});
+        let findings = number_time_findings(bible, &plan, "1987年，沈瑶二十岁。");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "identifier_year_misuse");
+        assert!(number_time_findings(bible, &plan, "2024年，他回到上海。").is_empty());
+        assert!(number_time_findings(bible, &plan, "他想起编号B-12-1987。").is_empty());
+    }
+
+    #[test]
+    fn batch14_a_countdown_must_end_at_the_deadline() {
+        let plan = json!({"craft":{}});
+        let body = "7:03。倒计时浮窗跳着03:59:47。凌晨四点，批量覆盖。";
+        let findings = number_time_findings("", &plan, body);
+        assert!(findings
+            .iter()
+            .any(|finding| finding["code"] == "countdown_deadline_mismatch"));
+        let consistent = "23:07。倒计时浮窗跳着04:53:00。凌晨四点，批量覆盖。";
+        assert!(!number_time_findings("", &plan, consistent)
+            .iter()
+            .any(|finding| finding["code"] == "countdown_deadline_mismatch"));
     }
 }

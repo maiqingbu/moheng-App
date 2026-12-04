@@ -30,11 +30,20 @@ pub fn normalize_legacy_book_plan_payload(payload: &Value) -> (Value, Vec<String
 /// `chapter-plan.r2`, earlier chapters stay readable as `chapter-plan.r1`.
 pub fn validate_chapter_plan(plan: &Value) -> Result<(), String> {
     if crate::chapter_craft::is_craft_plan(plan) {
-        validate_chapter_plan_r2(plan)
+        validate_chapter_plan_r2(plan).map_err(|error| format!("CHAPTER_PLAN_CONTRACT:{error}"))?;
+        // Batch 11: the chapter's own name. The row is created with a
+        // placeholder, so a plan that keeps one leaves the chapter unnamed.
+        if let Some(problem) = plan
+            .get("chapterTitle")
+            .and_then(Value::as_str)
+            .and_then(crate::chapter_craft::chapter_title_problem)
+        {
+            return Err(format!("CHAPTER_PLAN_TITLE_INVALID:{problem}"));
+        }
+        Ok(())
     } else {
-        validate_chapter_plan_r1(plan)
+        validate_chapter_plan_r1(plan).map_err(|error| format!("CHAPTER_PLAN_CONTRACT:{error}"))
     }
-    .map_err(|error| format!("CHAPTER_PLAN_CONTRACT:{error}"))
 }
 
 pub fn normalize_chapter_plan_model_output(
@@ -53,6 +62,7 @@ pub fn normalize_chapter_plan_model_output(
                     | "compiledFromProjectRevision"
                     | "compiledFromStateDigest"
                     | "contextManifestRef"
+                    | "chapterTitle"
                     | "chapterGoal"
                     | "chapterRole"
                     | "activeTaskRefs"
@@ -76,6 +86,63 @@ pub fn normalize_chapter_plan_model_output(
             object.remove("chapterRole");
         }
     }
+    // Batch 17 acceptance: a craft object may carry fields the r2 contract
+    // does not define (the planner nested `openingThreat` there), which
+    // rejects the whole plan after two wasted attempts. Keep only the
+    // contract's fields; `fold_opening_threat` has already read that one.
+    if let Some(craft) = plan.get_mut("craft").and_then(Value::as_object_mut) {
+        craft.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "bigTurn"
+                    | "smallDiscovery"
+                    | "protagonistWin"
+                    | "device"
+                    | "warmth"
+                    | "emotionalBeat"
+                    | "situationChange"
+                    | "scenes"
+                    | "newLosses"
+                    | "endHook"
+            )
+        });
+        if let Some(change) = craft
+            .get_mut("situationChange")
+            .and_then(Value::as_object_mut)
+        {
+            change.retain(|key, _| matches!(key.as_str(), "before" | "after"));
+        }
+        if let Some(device) = craft.get_mut("device").and_then(Value::as_object_mut) {
+            device.retain(|key, _| matches!(key.as_str(), "name" | "status" | "howUsed"));
+        }
+        if let Some(scenes) = craft.get_mut("scenes").and_then(Value::as_array_mut) {
+            for scene in scenes {
+                let Some(scene) = scene.as_object_mut() else {
+                    continue;
+                };
+                scene.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "place"
+                            | "people"
+                            | "conflict"
+                            | "events"
+                            | "readerQuestion"
+                            | "estimatedCharacters"
+                    )
+                });
+                if let Some(people) = scene.get_mut("people").and_then(Value::as_array_mut) {
+                    for person in people {
+                        if let Some(person) = person.as_object_mut() {
+                            person.retain(|key, _| {
+                                matches!(key.as_str(), "name" | "wants" | "hides" | "whyHere")
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
     // A plan carrying the CRAFT v3 decisions is r2, which replaces the
     // scene/beat execution list.
     if plan.get("craft").is_some_and(Value::is_object) {
@@ -83,6 +150,29 @@ pub fn normalize_chapter_plan_model_output(
         crate::craft_plan::strip_plan_quotes(&mut plan);
         if let Some(object) = plan.as_object_mut() {
             object.remove("sceneExecution");
+        }
+        if let Some(title) = plan
+            .get("chapterTitle")
+            .and_then(Value::as_str)
+            .map(crate::chapter_craft::clean_chapter_title)
+        {
+            plan["chapterTitle"] = json!(title);
+        }
+        // Batch 11 acceptance: qwen-plus sometimes leaves out an empty list
+        // the r2 contract requires (requiredStateOutcomes), and the plan was
+        // rejected after three attempts. An omitted empty list means none.
+        for field in [
+            "activeTaskRefs",
+            "continuityActions",
+            "requiredStateOutcomes",
+            "forbiddenTransitions",
+            "knowledgeBoundaries",
+            "reservationRefs",
+            "horizonPreview",
+        ] {
+            if !plan.get(field).is_some_and(Value::is_array) {
+                plan[field] = json!([]);
+            }
         }
     } else {
         plan["payloadSchema"] = json!("chapter-plan.r1");
@@ -1361,6 +1451,20 @@ fn stage_goal_estimate(stage: &Value, goal_id: &str) -> Option<i64> {
     Some((estimate / count + i64::from((index as i64) < estimate % count)).max(1))
 }
 
+/// The two people a relationship direction names, from the description
+/// `A与B：从X走向Y` that `book_direction::apply` writes. A constraint
+/// without names gives none.
+fn relation_participants(description: &str) -> Option<Vec<String>> {
+    let pair = description.split_once('：')?.0;
+    let names = pair
+        .split('与')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    (names.len() == 2).then_some(names)
+}
+
 pub fn compile_volume_plan_from_authority(
     volume_no: i64,
     volume_intent_ref: &ArtifactRef,
@@ -1466,6 +1570,16 @@ pub fn compile_volume_plan_from_authority(
     {
         for item in items.iter().filter(for_this_volume).take(8) {
             let id = item.get("id").and_then(Value::as_str).unwrap_or("relation");
+            let mut predicate = json!({"kind":"RELATION_STATE_MATCH","value":{"relationId":id,"expectedTransition":"ADVANCED","requiresNewEvidence":true}});
+            // The audit often names the relation wrong; the pair lets the
+            // completion check read this chapter's own evidence instead.
+            if let Some(participants) = relation_participants(
+                item.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ) {
+                predicate["value"]["participants"] = json!(participants);
+            }
             tasks.push(json!({
                 "taskId":format!("task:optional:{id}"),
                 "class":"OPTIONAL",
@@ -1473,7 +1587,7 @@ pub fn compile_volume_plan_from_authority(
                 "dependsOnTaskIds":[],
                 "continuityThreadRefs":continuity_refs,
                 "reservationRefs":[],
-                "completionPredicate":{"kind":"RELATION_STATE_MATCH","value":{"relationId":id,"expectedTransition":"ADVANCED","requiresNewEvidence":true}},
+                "completionPredicate":predicate,
                 "estimatedChapterCost":{"preferred":1}
             }));
         }
@@ -3429,6 +3543,14 @@ pub fn recompile_chapter_plan_owner_with_decisions(
         &reservation_volume_numbers,
     )?;
     let artifact_id = format!("plan:chapterplan:{chapter_id}");
+    // Batch 11: the plan names the chapter; the row was created with a
+    // placeholder before the plan existed.
+    if let Some(title) = bound_plan.get("chapterTitle").and_then(Value::as_str) {
+        crate::repositories::narrative::NarrativeRepository::update_chapter_title(
+            connection, project_id, chapter_id, title, now,
+        )
+        .map_err(|error| error.to_string())?;
+    }
     let version = crate::repositories::narrative::NarrativeRepository::next_artifact_version(
         connection,
         project_id,
@@ -3700,6 +3822,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn craft_plan_normalization_reads_a_nested_opening_threat_and_drops_craft_extras() {
+        // Batch 17 acceptance: the planner nested `openingThreat` under
+        // `craft`, the contract rejected it twice, and the retry cost two
+        // model calls. It now folds from either place and the r2 contract's
+        // craft shape stays clean.
+        let plan = normalize_chapter_plan_model_output(
+            json!({
+                "chapterGoal":"目标",
+                "craft":{
+                    "openingThreat":{
+                        "event":"沈砚接到房东的电话，说今晚十二点前不交钱就清房",
+                        "deadline":"今晚十二点前",
+                        "onPage":"房东把催缴单从门缝塞了进来"
+                    },
+                    "situationChange":{"before":"欠着房租","after":"被限期清房","stray":true},
+                    "scenes":[{
+                        "place":"出租屋",
+                        "people":[{"name":"沈砚","wants":"保住房子","hides":"没钱","whyHere":"回家"}],
+                        "conflict":"房东要清房",
+                        "events":["沈砚读催缴单"],
+                        "readerQuestion":"钱从哪里来"
+                    }],
+                    "endHook":"门外有人敲门",
+                    "stray":"契约外字段"
+                }
+            }),
+            &[],
+            &json!({}),
+        );
+        let craft = plan["craft"].as_object().unwrap();
+        assert!(craft.get("openingThreat").is_none());
+        assert!(craft.get("stray").is_none());
+        assert_eq!(craft["situationChange"].get("stray"), None);
+        let conflict = craft["scenes"][0]["conflict"].as_str().unwrap();
+        assert!(conflict.contains("今晚十二点前"), "{conflict}");
+    }
+
     fn fx17_real_horizon_items() -> Vec<Value> {
         let fixture: Value = serde_json::from_str(include_str!(
             "../tests/fixtures/fx17_plan_horizon_45_items.json"
@@ -3761,6 +3921,72 @@ mod tests {
 
     fn chapter_plan() -> Value {
         json!({"payloadSchema":"chapter-plan.r1","chapterId":"chapter:1","compiledFromProjectRevision":1,"compiledFromStateDigest":"a".repeat(64),"contextManifestRef":{"artifactId":"context:1","version":1,"payloadHash":"b".repeat(64)},"chapterGoal":"advance","activeTaskRefs":["task:required"],"continuityActions":[{"threadRef":"thread:promise","disposition":"DEFER_WITH_BRIDGE","bridge":"interrupted meeting"}],"requiredStateOutcomes":[],"forbiddenTransitions":[],"knowledgeBoundaries":[],"reservationRefs":[],"sceneExecution":[],"horizonPreview":[{"slotNo":1,"objective":"one","tentative":true},{"slotNo":2,"objective":"two","tentative":true},{"slotNo":3,"objective":"three","tentative":true}]})
+    }
+
+    fn craft_chapter_plan(title: &str) -> Value {
+        json!({
+            "payloadSchema":"chapter-plan.r2","chapterId":"chapter:1","chapterTitle":title,
+            "compiledFromProjectRevision":1,"compiledFromStateDigest":"a".repeat(64),
+            "contextManifestRef":{"artifactId":"context:1","version":1,"payloadHash":"b".repeat(64)},
+            "chapterGoal":"沈砚拿到门禁记录","activeTaskRefs":[],
+            "continuityActions":[],"requiredStateOutcomes":[],"forbiddenTransitions":[],
+            "knowledgeBoundaries":[],"reservationRefs":[],"horizonPreview":[],
+            "craft":{
+                "situationChange":{"before":"没有记录","after":"拿到记录"},
+                "scenes":[{"place":"档案室","people":[{"name":"沈砚","wants":"取记录","hides":"怕被发现","whyHere":"值班"}],"conflict":"门禁失效","events":["他在纸质登记本上找到记录"],"readerQuestion":"谁删的"}],
+                "endHook":"登记本上少了一页"
+            }
+        })
+    }
+
+    #[test]
+    fn batch11_a_craft_plan_names_its_chapter_and_rejects_placeholders() {
+        assert!(validate_chapter_plan(&craft_chapter_plan("门禁记录少了一页")).is_ok());
+        assert_eq!(
+            validate_chapter_plan(&craft_chapter_plan("第3章 · 当前卷推进")),
+            Err("CHAPTER_PLAN_TITLE_INVALID:placeholder".into())
+        );
+        assert_eq!(
+            validate_chapter_plan(&craft_chapter_plan("第3章 · 开篇")),
+            Err("CHAPTER_PLAN_TITLE_INVALID:placeholder".into())
+        );
+    }
+
+    #[test]
+    fn batch11_a_models_placeholder_prefix_is_not_kept_as_the_name() {
+        let plan = craft_chapter_plan("第3章 · 门禁记录少了一页");
+        let normalized = normalize_chapter_plan_model_output(
+            plan,
+            &[],
+            &json!({
+                "chapterId":"chapter:1",
+                "compiledFromProjectRevision":1,
+                "compiledFromStateDigest":"a".repeat(64),
+                "contextManifestRef":{"artifactId":"context:1","version":1,"payloadHash":"b".repeat(64)}
+            }),
+        );
+        assert_eq!(normalized["chapterTitle"], "门禁记录少了一页");
+    }
+
+    #[test]
+    fn batch11_an_omitted_empty_list_is_filled_not_rejected() {
+        let mut plan = craft_chapter_plan("门禁记录少了一页");
+        let object = plan.as_object_mut().unwrap();
+        object.remove("requiredStateOutcomes");
+        object.remove("activeTaskRefs");
+        let normalized = normalize_chapter_plan_model_output(
+            plan,
+            &[],
+            &json!({
+                "chapterId":"chapter:1",
+                "compiledFromProjectRevision":1,
+                "compiledFromStateDigest":"a".repeat(64),
+                "contextManifestRef":{"artifactId":"context:1","version":1,"payloadHash":"b".repeat(64)}
+            }),
+        );
+        assert_eq!(normalized["requiredStateOutcomes"], json!([]));
+        assert_eq!(normalized["activeTaskRefs"], json!([]));
+        assert!(validate_chapter_plan(&normalized).is_ok());
     }
 
     #[test]

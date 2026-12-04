@@ -435,6 +435,12 @@ fn commit_confirmation(
     CommitService::commit(connection, &commit, now).map_err(|error| error.to_string())
 }
 
+/// Batch 19: the story bible owner checks the owner-edited change when it is
+/// submitted, not only when the change request is executed.
+pub fn validate_story_bible_change(payload: &Value) -> Result<Value, String> {
+    (STORY_BIBLE.check)(payload.clone())
+}
+
 /// P3 (owner decision 2026-11-03): the story bible change the model drafted
 /// from the owner's words (`output`: `applies` and `changes`, each a dotted
 /// `path` into the bible and its new value `after`), or `None` when the words
