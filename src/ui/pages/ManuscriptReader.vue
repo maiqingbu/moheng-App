@@ -55,6 +55,7 @@ function exportErrorMessage(error: unknown) {
     EXPORT_PROJECT_MISMATCH: '导出回执与当前作品或请求不匹配，未显示该回执。',
     EXPORT_ALREADY_RUNNING: '这项导出仍在处理中，请稍后查看进度。',
     EXPORT_PROJECT_NOT_READY: '作品当前不可导出，请完成恢复或维护后重试。',
+    EXPORT_FILE_UNAVAILABLE: '此前导出的文件已不可用，可以重新导出。',
     EXPORT_FINALIZE_FAILED: '导出文件未能正式完成，请重试。',
     NO_CURRENT_FINAL_CHAPTERS: '当前作品还没有可导出的正式章节。',
   }
@@ -245,7 +246,7 @@ onUnmounted(() => {
 
 <template>
   <div class="page">
-    <PageHeader title="资料 · 成品阅读" subtitle="按卷打开正式章节，也可以从人物、事件、线索与设定角度查看作品记录。">
+    <PageHeader title="稿件" subtitle="按卷阅读已入库的章节，查看版本、导出成品；人物和线索在“资料库”。">
       <div class="actions"><input v-model="query" class="input" style="width:220px" placeholder="搜索正文 / 人名 / 地点" @keyup.enter="search"><button class="btn" @click="search">搜索</button></div>
     </PageHeader>
 
@@ -285,7 +286,7 @@ onUnmounted(() => {
           <p v-if="exportError" class="banner warning" role="alert">{{ exportError }}</p>
           <div v-if="exportReceipt?.status === 'COMPLETED'" class="banner success" aria-live="polite">
             <strong>正式成品已生成：{{ exportReceipt.fileName }}</strong>
-            <div>{{ exportReceipt.chapters.length }} 章 · {{ exportReceipt.sourceCharacterCount.toLocaleString() }} 字 · SHA-256 {{ exportReceipt.sha256 }}</div>
+            <div>{{ exportReceipt.chapters.length }} 章 · {{ exportReceipt.sourceCharacterCount.toLocaleString() }} 字 · 校验码 {{ exportReceipt.sha256 }}</div>
             <div class="export-path">{{ exportReceipt.finalPath }}</div>
           </div>
           <button class="btn" style="width:100%;margin-top:8px" :disabled="!exportCapability?.available || exporting" @click="exportFinal">

@@ -54,12 +54,15 @@ fn main() {
             let app_data = std::env::var_os("MOHENG_REAL_APP_DATA_DIR")
                 .map(PathBuf::from)
                 .unwrap_or(app.path().app_data_dir()?);
-            app.manage(
+            let state =
                 KernelState::with_skill_bundle_loader(AppPaths::new(app_data), skill_bundle_loader)
                     .with_market_source_adapter(std::sync::Arc::new(
                         ai_novel_production_system_core::market_source::FanqieWriterZoneAdapter,
-                    )),
-            );
+                    ));
+            if let Err(error) = state.manager.recover_interrupted_restores() {
+                eprintln!("PROJECT_RESTORE_RECOVERY:{error}");
+            }
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(ai_novel_production_system_core::commands::handler())

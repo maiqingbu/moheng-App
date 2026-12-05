@@ -44,6 +44,20 @@ fn reconcile_adopts_catalog_missing_create_orphan() {
     assert_eq!(count, 1);
 }
 
+#[test]
+fn interrupted_restore_reopens_the_previous_authority() {
+    let temp = tempdir().unwrap();
+    let manager = new_manager(&temp);
+    drop(manager.create("proj-a", "第一本", NOW).unwrap());
+    let path = AppPaths::new(temp.path()).project_dir("proj-a").unwrap();
+    let live = path.join("project.db");
+    fs::rename(&live, live.with_extension("db.pre-restore")).unwrap();
+
+    let restarted = new_manager(&temp);
+    restarted.reconcile(NOW).unwrap();
+    assert!(restarted.open("proj-a", "", NOW).is_ok());
+}
+
 /// H-01: reconcile cleans stale `.staging` directories left by a pre-rename crash.
 #[test]
 fn reconcile_cleans_stale_staging_dir() {

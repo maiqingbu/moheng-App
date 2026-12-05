@@ -210,13 +210,23 @@ fn create_staged_export_from_snapshot(
         return Err("NO_CURRENT_FINAL_CHAPTERS".into());
     }
     for chapter in &mut chapters {
-        chapter.character_count = crate::repositories::export::stream_final_chapter_body(
+        // Batch 8: the reader's count is the chapter's word count, which every
+        // other surface reports without whitespace.
+        let mut visible = 0_u64;
+        crate::repositories::export::stream_final_chapter_body(
             connection,
             job.project_id,
             chapter,
             EXPORT_CHUNK_CHARACTERS,
-            |_| Ok(()),
+            |chunk| {
+                visible += chunk
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .count() as u64;
+                Ok(())
+            },
         )?;
+        chapter.character_count = visible;
     }
     let total_characters = chapters.iter().map(|chapter| chapter.character_count).sum();
     publish_progress(
@@ -244,10 +254,13 @@ fn create_staged_export_from_snapshot(
         writer
             .write_all(heading.as_bytes())
             .map_err(|_| "EXPORT_IO_ERROR".to_string())?;
-        output_characters += heading.chars().count() as u64;
+        output_characters += heading
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .count() as u64;
 
         let mut streamed_characters = 0_u64;
-        let streamed = crate::repositories::export::stream_final_chapter_body(
+        crate::repositories::export::stream_final_chapter_body(
             connection,
             job.project_id,
             chapter,
@@ -260,10 +273,14 @@ fn create_staged_export_from_snapshot(
                 writer
                     .write_all(chunk.as_bytes())
                     .map_err(|_| "EXPORT_IO_ERROR".to_string())?;
-                completed_characters += chunk_characters as u64;
-                output_characters += chunk_characters as u64;
+                let counted = chunk
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .count() as u64;
+                completed_characters += counted;
+                output_characters += counted;
                 max_chunk_characters = max_chunk_characters.max(chunk_characters);
-                streamed_characters += chunk_characters as u64;
+                streamed_characters += counted;
                 publish_progress(
                     progress_path,
                     &ExportProgress {
@@ -278,13 +295,12 @@ fn create_staged_export_from_snapshot(
                 )
             },
         )?;
-        if streamed != chapter.character_count || streamed_characters != chapter.character_count {
+        if streamed_characters != chapter.character_count {
             return Err("EXPORT_SOURCE_CHANGED".into());
         }
         writer
             .write_all(b"\n\n")
             .map_err(|_| "EXPORT_IO_ERROR".to_string())?;
-        output_characters += 2;
         completed_characters = chapters[..=index]
             .iter()
             .map(|chapter| chapter.character_count)
@@ -521,9 +537,8 @@ pub fn query_latest_receipt(project_dir: &Path) -> Result<Value, String> {
         if !name.starts_with("export-") {
             continue;
         }
-        let receipt_path = entry.path().join("receipt.json");
-        let receipt = match read_receipt(&receipt_path) {
-            Ok(receipt) if receipt.status == "COMPLETED" => receipt,
+        let receipt = match read_existing_receipt(&entry.path()) {
+            Ok(Some(receipt)) => receipt,
             _ => continue,
         };
         if latest.as_ref().is_none_or(|current| {
@@ -588,7 +603,19 @@ fn read_existing_receipt(path: &Path) -> Result<Option<ExportReceipt>, String> {
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err("EXPORT_PATH_INVALID".into());
     }
-    read_receipt(&path.join("receipt.json")).map(Some)
+    let receipt = read_receipt(&path.join("receipt.json"))?;
+    let file_name = Path::new(&receipt.file_name);
+    if file_name.file_name() != Some(file_name.as_os_str()) {
+        return Err("EXPORT_RECEIPT_CORRUPT".into());
+    }
+    let file = path.join(file_name);
+    if !fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_file()) {
+        return Err("EXPORT_FILE_UNAVAILABLE".into());
+    }
+    Ok(Some(ExportReceipt {
+        final_path: file.to_string_lossy().into_owned(),
+        ..receipt
+    }))
 }
 
 fn export_key(project_id: &str, request_id: &str, format: &str) -> String {
@@ -695,6 +722,35 @@ mod tests {
         assert_eq!(progress["status"], "RUNNING");
         assert_eq!(progress["completedChapters"], 1);
         assert_eq!(progress["currentChapterNumber"], 2);
+    }
+
+    #[test]
+    fn removed_export_does_not_read_as_completed() {
+        let temp = tempfile::tempdir().unwrap();
+        let key = export_key("project:a", "audit", "TXT");
+        let dir = temp.path().join("exports").join(format!("export-{key}"));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("book.txt");
+        fs::write(&file, "文").unwrap();
+        let receipt = json!({
+            "schema":"export.receipt.r1","status":"COMPLETED","receiptId":"audit",
+            "requestId":"audit","projectId":"project:a","format":"TXT","fileName":"book.txt",
+            "finalPath":file,"createdAtEpochMs":1,"elapsedMs":0,"sourceProjectRevision":1,
+            "chapters":[],"sourceCharacterCount":1,"outputCharacterCount":1,"outputByteCount":3,
+            "sha256":"fixture","maxChunkCharacters":8192,"maxWorkingBufferBytes":8192
+        });
+        fs::write(dir.join("receipt.json"), receipt.to_string()).unwrap();
+        assert_eq!(
+            query_latest_receipt(temp.path()).unwrap()["status"],
+            "COMPLETED"
+        );
+        fs::remove_file(&file).unwrap();
+
+        assert_eq!(query_latest_receipt(temp.path()).unwrap()["status"], "NONE");
+        assert_eq!(
+            query_receipt(temp.path(), "project:a", "audit").unwrap_err(),
+            "EXPORT_FILE_UNAVAILABLE"
+        );
     }
 
     #[test]
