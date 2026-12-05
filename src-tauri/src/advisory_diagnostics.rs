@@ -500,6 +500,11 @@ const BODY_PART_PHRASES: [&str; 10] = [
 const NON_OBJECTS: [&str; 12] = [
     "目光", "视线", "心思", "声音", "语气", "注意", "力气", "呼吸", "心跳", "情绪", "念头", "回忆",
 ];
+/// A bare phenomenon or simile marker is not a prop ("光压在纸上"、"像压在
+/// 门缝里"). Matched whole, so "光盘" and "画像" stay trackable.
+const BARE_PHENOMENA: [&str; 11] = [
+    "光", "像", "似", "影子", "风", "雨", "雾", "烟", "气味", "味道", "回声",
+];
 
 /// Rejects pronouns, body parts and abstract nouns so the grammar frames do
 /// not turn "他把目光放在…" into a tracked object. The rules describe
@@ -516,6 +521,9 @@ fn object_is_trackable(text: &str) -> bool {
         return false;
     }
     if BODY_PARTS.contains(&text) {
+        return false;
+    }
+    if BARE_PHENOMENA.contains(&text) {
         return false;
     }
     if BODY_PART_PHRASES.iter().any(|word| text.contains(word)) {
@@ -942,16 +950,88 @@ pub(crate) fn state_ledger(prior_bodies: &[String]) -> Value {
     })
 }
 
-const STATE_NOUNS: [&str; 5] = ["裂纹", "裂缝", "纹路", "印记", "刻度"];
-const STATE_PROGRESSIONS: [&str; 8] = [
-    "指节", "指根", "蔓延", "扩大", "加深", "退至", "停在", "永久",
+/// Batch 23: the lasting marks the next chapter must not reset — the original
+/// crack-like progressions and the marks a body or object carries.
+const STATE_NOUNS: [&str; 15] = [
+    "裂纹", "裂缝", "纹路", "印记", "刻度", "红印", "红痕", "淤青", "淤痕", "青紫", "刮痕", "擦痕",
+    "伤口", "疤痕", "茧",
+];
+/// The body parts this story writes its cost on; a part with a change is a
+/// marker even when the prose names no separate mark.
+const COST_BODY_PARTS: [&str; 15] = [
+    "指甲", "小指", "指根", "指节", "指尖", "掌心", "虎口", "手腕", "手背", "后颈", "左耳", "右耳",
+    "耳朵", "耳廓", "耳垂",
+];
+/// How the mark or part changes: reaching, spreading, deepening, fading, or
+/// being produced.  A bare mention of the noun is not a change.
+const STATE_CHANGES: [&str; 29] = [
+    "蔓延",
+    "扩大",
+    "加深",
+    "变深",
+    "变浅",
+    "退至",
+    "停在",
+    "永久",
+    "压出",
+    "勒出",
+    "浮起",
+    "显出",
+    "多出",
+    "又添",
+    "添了",
+    "肿",
+    "渗",
+    "裂",
+    "断",
+    "缺",
+    "透明",
+    "听不见",
+    "融进",
+    "发麻",
+    "麻木",
+    "不听使唤",
+    "震颤",
+    "没了",
+    "漫",
+];
+/// A body part needs a change of its own state; a position word such as
+/// "停在" describes a momentary action and is not a lasting change.
+const BODY_CHANGES: [&str; 27] = [
+    "蔓延",
+    "扩大",
+    "加深",
+    "变深",
+    "变浅",
+    "永久",
+    "压出",
+    "勒出",
+    "浮起",
+    "显出",
+    "多出",
+    "又添",
+    "添了",
+    "肿",
+    "渗",
+    "裂",
+    "断",
+    "缺",
+    "透明",
+    "听不见",
+    "融进",
+    "发麻",
+    "麻木",
+    "不听使唤",
+    "震颤",
+    "没了",
+    "漫",
 ];
 
 /// The newest chapter's explicit state changes, such as where the crack has
-/// reached.  The planner gets them so the next chapter continues the same
-/// progression instead of resetting it.
+/// reached or which body part now carries the cost.  The planner gets them so
+/// the next chapter continues the same progression instead of resetting it.
 fn state_markers(body: &str) -> Vec<Value> {
-    let mut markers = Vec::new();
+    let mut markers: Vec<Value> = Vec::new();
     for sentence in sentences(body) {
         if markers.len() >= 3 {
             break;
@@ -961,17 +1041,28 @@ fn state_markers(body: &str) -> Vec<Value> {
             if clause.is_empty() {
                 continue;
             }
-            let Some(noun) = STATE_NOUNS.iter().find(|noun| clause.contains(**noun)) else {
+            let name = STATE_NOUNS
+                .iter()
+                .find(|noun| clause.contains(**noun))
+                .copied()
+                .filter(|_| STATE_CHANGES.iter().any(|token| clause.contains(*token)))
+                .or_else(|| {
+                    COST_BODY_PARTS
+                        .iter()
+                        .find(|part| clause.contains(**part))
+                        .copied()
+                        .filter(|_| BODY_CHANGES.iter().any(|token| clause.contains(*token)))
+                });
+            let Some(name) = name else {
                 continue;
             };
-            if !STATE_PROGRESSIONS
-                .iter()
-                .any(|token| clause.contains(*token))
-            {
+            // One marker per mark or body part: the same cost repeated in
+            // several clauses must not fill all three slots.
+            if markers.iter().any(|marker| marker["name"] == name) {
                 continue;
             }
             markers.push(json!({
-                "name": noun,
+                "name": name,
                 "value": clause.chars().take(120).collect::<String>(),
                 "quote": clause
             }));
@@ -1265,6 +1356,21 @@ mod tests {
     }
 
     #[test]
+    fn state_ledger_does_not_track_light_or_a_simile_as_an_object() {
+        let prior = ["光压在纸上。像压在门缝里压久了。他把光盘收进抽屉。".to_owned()];
+        let ledger = state_ledger(&prior);
+        let names = ledger["openObjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|object| object["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(!names.contains(&"光"), "{names:?}");
+        assert!(!names.contains(&"像"), "{names:?}");
+        assert!(names.contains(&"光盘"), "{names:?}");
+    }
+
+    #[test]
     fn state_ledger_tracks_an_object_in_another_genre() {
         let prior = ["他把残玉放进青囊里。".to_owned()];
         let ledger = state_ledger(&prior);
@@ -1397,6 +1503,48 @@ mod tests {
             "动作很熟，闭着眼都能做，可今天他拖到第三遍时，指尖停在了半空——那批标注为“损坏”的旧记忆档案里，有一份的损坏纹路不对"
                 .to_owned(),
         ];
+        let ledger = state_ledger(&prior);
+        assert!(ledger["markers"].as_array().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
+    fn state_ledger_reports_the_mark_a_body_carries() {
+        // Batch 23: the story's cost is written as a mark, not only as a crack.
+        let prior =
+            ["掌心有一圈秤盘压出的红印。铁皮发红，靠近柜底的地方又添了一道刮痕。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["markers"][0]["name"], "红印");
+        assert_eq!(ledger["markers"][1]["name"], "刮痕");
+    }
+
+    #[test]
+    fn state_ledger_reports_a_body_part_that_changed() {
+        let prior = ["他的左耳轮廓显出来，右耳还埋在阴影里。".to_owned()];
+        let ledger = state_ledger(&prior);
+        assert_eq!(ledger["markers"][0]["name"], "左耳");
+    }
+
+    #[test]
+    fn state_ledger_reads_the_cost_the_prose_actually_writes() {
+        // Batch 23: the acceptance chapters write the cost as numbness, a
+        // spreading feeling, or a part that stops obeying, not only as a mark.
+        let prior = [
+            "起初只是发麻，从指根往掌心漫。他的右手小指不听使唤。签名栏干干净净，刮痕没了。"
+                .to_owned(),
+        ];
+        let ledger = state_ledger(&prior);
+        let names: Vec<&str> = ledger["markers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|marker| marker["name"].as_str())
+            .collect();
+        assert_eq!(names, ["指根", "小指", "刮痕"]);
+    }
+
+    #[test]
+    fn state_markers_do_not_read_a_momentary_action_as_a_lasting_state() {
+        let prior = ["他用指节敲了敲门。指尖停在了半空。她把橡皮筋从手腕上褪下来。".to_owned()];
         let ledger = state_ledger(&prior);
         assert!(ledger["markers"].as_array().is_some_and(Vec::is_empty));
     }

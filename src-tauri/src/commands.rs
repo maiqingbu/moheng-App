@@ -829,18 +829,35 @@ pub fn classify_assistant_intent_impl(
     Ok(crate::assistant_intent::resolve_intent(state, project_id, entry, question, now).to_json())
 }
 
-/// P3: the story bible change the owner's words ask for, as a draft the
-/// owner reviews before any change request is made.
+/// P3: the change the owner's words ask for, as a draft the owner reviews
+/// before any change request is made. Batch 22 also drafts changes to the
+/// whole-book plan and the current volume's route.
 pub fn draft_setup_change_impl(state: &KernelState, request: Value) -> Result<Value, String> {
     let request = request.get("request").cloned().unwrap_or(request);
     let project_id = required_string(&request, "projectId")?;
     let question = required_string(&request, "question")?;
+    let target_type = request
+        .get("targetType")
+        .and_then(Value::as_str)
+        .unwrap_or(crate::assistant_intent::STORY_BIBLE);
+    if !matches!(
+        target_type,
+        crate::assistant_intent::STORY_BIBLE
+            | crate::assistant_intent::BOOK_PLAN
+            | crate::assistant_intent::VOLUME_PLAN
+    ) {
+        return Err("IPC_INVALID:targetType".into());
+    }
     let now = request
         .get("requestedAt")
         .and_then(Value::as_str)
         .unwrap_or("2026-01-01T00:00:00Z");
     Ok(crate::assistant_intent::draft_setup_change(
-        state, project_id, question, now,
+        state,
+        project_id,
+        question,
+        target_type,
+        now,
     ))
 }
 
@@ -4923,6 +4940,91 @@ impl ReadCapabilityAdapter for RepositoryReadAdapter<'_> {
                 .map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?,
+            "query_story_premise" => {
+                let stages: [(&str, &[&str]); 2] = [
+                    (
+                        "StoryBible",
+                        &[
+                            "angle",
+                            "normalWorld",
+                            "mechanism",
+                            "protagonist",
+                            "emotionalAnchor",
+                            "antagonist",
+                            "openingArc",
+                        ],
+                    ),
+                    (
+                        "BookPlan",
+                        &[
+                            "storyPromise",
+                            "protagonistMacroDirection",
+                            "endingBoundary",
+                            "mustNotBreak",
+                            "openingHypotheses",
+                        ],
+                    ),
+                ];
+                let mut items = Vec::new();
+                for (artifact_type, fields) in stages {
+                    let head = crate::repositories::change_retcon::load_authority_head(
+                        self.connection,
+                        self.project_id,
+                        Some(artifact_type),
+                        None,
+                        None,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let Some(head) = head else {
+                        continue;
+                    };
+                    let premise: serde_json::Map<String, Value> = fields
+                        .iter()
+                        .filter_map(|field| {
+                            head.payload
+                                .get(*field)
+                                .map(|value| ((*field).to_owned(), value.clone()))
+                        })
+                        .collect();
+                    items.push(json!({
+                        "artifactId": head.artifact_id,
+                        "artifactType": artifact_type,
+                        "premise": Value::Object(premise)
+                    }));
+                }
+                json!({"items": items})
+            }
+            "search_project_text" => {
+                let query = input
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|query| !query.is_empty() && query.chars().count() <= 80)
+                    .ok_or_else(|| "CAPABILITY_INPUT_INVALID:query".to_string())?;
+                let limit = bounds.max_results.clamp(1, 20);
+                let prose = crate::repositories::ops::SearchService::search_prose(
+                    self.connection,
+                    self.project_id,
+                    query,
+                    limit,
+                )
+                .map_err(|e| e.to_string())?;
+                if !prose.items.is_empty() {
+                    json!({"items": prose.items, "total": prose.total})
+                } else {
+                    let page = crate::repositories::ops::SearchService::search(
+                        self.connection,
+                        self.project_id,
+                        query,
+                        None,
+                        limit,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    truncated = page.next_cursor.is_some();
+                    json!({"items": page.items, "total": page.total})
+                }
+            }
             "query_canon" => {
                 let (records, was_truncated) =
                     crate::repositories::narrative::NarrativeRepository::current_canon_bounded(
@@ -5395,6 +5497,7 @@ impl ReadCapabilityAdapter for RepositoryReadAdapter<'_> {
                         "eventId",
                         "evidenceId",
                         "findingId",
+                        "docId",
                     ]
                     .into_iter()
                     .find_map(|key| item.get(key).and_then(Value::as_str).map(ToOwned::to_owned))
@@ -5655,6 +5758,7 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
         (Some(directory), Some(session)) => {
             crate::assistant_answer::plan_with_model_in_session(session, question, directory, None)
                 .ok()
+                .map(|planned| crate::assistant_answer::ensure_question_coverage(question, planned))
         }
         _ => None,
     };

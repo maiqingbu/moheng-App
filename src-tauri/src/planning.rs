@@ -1836,6 +1836,98 @@ pub fn normalize_volume_plan_candidate(
     Ok(candidate)
 }
 
+/// Batch 22: the whole-book plan fields the assistant may draft a change for.
+pub const BOOK_PLAN_DRAFT_FIELDS: &[&str] = &[
+    "storyPromise",
+    "protagonistMacroDirection",
+    "endingBoundary",
+    "mustAchieve",
+    "mustNotBreak",
+    "relationshipMacroDirections",
+    "majorMysteryGoals",
+    "futureReservations",
+    "volumeIntentSeeds",
+    "openingHypotheses",
+    "globalLengthBudget",
+];
+
+/// Batch 22: the volume route fields the assistant may draft a change for.
+pub const VOLUME_PLAN_DRAFT_FIELDS: &[&str] = &[
+    "tasks",
+    "routeInvariants",
+    "requiredExitConditions",
+    "capacityBudget",
+    "climaxReservation",
+];
+
+/// The BookPlan check a change must pass, whether it comes from the page
+/// being submitted or from an assistant draft.
+pub fn validate_book_plan_change(candidate: &Value) -> Result<(), String> {
+    let (candidate, _) = normalize_legacy_book_plan_payload(candidate);
+    validate_book_plan_r1(&candidate).map_err(|error| format!("BOOK_PLAN_CONTRACT:{error}"))?;
+    if !matches!(
+        candidate.get("planningMaturity").and_then(Value::as_str),
+        Some("SEED" | "APPROVED")
+    ) {
+        return Err("BOOK_PLAN_MATURITY_INVALID".into());
+    }
+    Ok(())
+}
+
+/// Batch 22: the plan change the model drafted from the owner's words
+/// (`output`: `applies` and `changes`, each an existing dotted `path` into the
+/// plan and its new value `after`), or `None` when the words are not about the
+/// plan. Each change is an item with what the plan says now (`before`); `patch`
+/// carries the whole top-level fields it touches, and the changed plan passes
+/// the same owner check as a submitted change.
+pub fn draft_plan_change(
+    artifact_type: &str,
+    artifact_id: &str,
+    plan: &Value,
+    output: &Value,
+    fields: &[&str],
+    check: impl FnOnce(&Value) -> Result<(), String>,
+) -> Result<Option<Value>, String> {
+    let changes = output["changes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if output["applies"] != json!(true) || changes.is_empty() {
+        return Ok(None);
+    }
+    let mut changed = plan.clone();
+    let mut items = Vec::new();
+    let mut touched: Vec<&str> = Vec::new();
+    for change in changes {
+        let path = change["path"].as_str().unwrap_or_default();
+        let invalid = || format!("PLAN_DRAFT_PATH_INVALID:{path}");
+        let field = path.split('.').next().unwrap_or_default();
+        if !fields.contains(&field) || change["after"].is_null() {
+            return Err(invalid());
+        }
+        let pointer = format!("/{}", path.replace('.', "/"));
+        let slot = changed.pointer_mut(&pointer).ok_or_else(invalid)?;
+        let before = std::mem::replace(slot, change["after"].clone());
+        items.push(json!({"path":path,"before":before,"after":change["after"]}));
+        if !touched.contains(&field) {
+            touched.push(field);
+        }
+    }
+    check(&changed)?;
+    let pick = |source: &Value| {
+        touched
+            .iter()
+            .map(|field| ((*field).to_owned(), source[*field].clone()))
+            .collect::<serde_json::Map<_, _>>()
+    };
+    Ok(Some(json!({
+        "targetAuthority":{"artifactType":artifact_type,"artifactId":artifact_id},
+        "items":items,
+        "base":pick(plan),
+        "patch":pick(&changed)
+    })))
+}
+
 /// B07's semantic boundary for a Change target.  B12 may assemble the outer
 /// CommitBundle, but it cannot turn a JSON patch into a planning authority
 /// without this owner validation having accepted the candidate.
@@ -1847,17 +1939,7 @@ pub fn validate_change_target_owner(
     scope: &Value,
 ) -> Result<(), String> {
     match artifact_type {
-        "BookPlan" => {
-            let (candidate, _) = normalize_legacy_book_plan_payload(candidate);
-            validate_book_plan_r1(&candidate)
-                .map_err(|error| format!("BOOK_PLAN_CONTRACT:{error}"))?;
-            if !matches!(
-                candidate.get("planningMaturity").and_then(Value::as_str),
-                Some("SEED" | "APPROVED")
-            ) {
-                return Err("BOOK_PLAN_MATURITY_INVALID".into());
-            }
-        }
+        "BookPlan" => validate_book_plan_change(candidate)?,
         "ChapterPlan" => {
             validate_chapter_plan(candidate)?;
             let scope_chapter = scope
@@ -4241,6 +4323,103 @@ mod tests {
             validate_volume_route(&route),
             Err("VOLUME_PLAN_STATIC_CHAPTERS_FORBIDDEN".into())
         );
+    }
+
+    #[test]
+    fn a_drafted_book_plan_change_shows_before_and_after_and_passes_the_owner_check() {
+        let plan = json!({"payloadSchema":"book-plan.r1","planningMaturity":"SEED","storyPromise":"旧承诺","protagonistMacroDirection":"direction","endingBoundary":"end","mustNotBreak":[],"openingHypotheses":[],"globalLengthBudget":{"preferredWords":1000}});
+        let draft = draft_plan_change(
+            "BookPlan",
+            "book-plan:1",
+            &plan,
+            &json!({"applies":true,"changes":[{"path":"storyPromise","after":"新承诺"}]}),
+            BOOK_PLAN_DRAFT_FIELDS,
+            validate_book_plan_change,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            draft["targetAuthority"],
+            json!({"artifactType":"BookPlan","artifactId":"book-plan:1"})
+        );
+        assert_eq!(
+            draft["items"][0],
+            json!({"path":"storyPromise","before":"旧承诺","after":"新承诺"})
+        );
+        assert_eq!(draft["base"]["storyPromise"], "旧承诺");
+        assert_eq!(draft["patch"]["storyPromise"], "新承诺");
+        // The plan itself is not changed.
+        assert_eq!(plan["storyPromise"], "旧承诺");
+    }
+
+    #[test]
+    fn a_drafted_plan_change_refuses_fields_and_paths_it_cannot_touch() {
+        let plan = json!({"payloadSchema":"book-plan.r1","planningMaturity":"SEED","storyPromise":"旧承诺","protagonistMacroDirection":"direction","endingBoundary":"end","mustNotBreak":[],"openingHypotheses":[],"globalLengthBudget":{"preferredWords":1000}});
+        for change in [
+            json!({"path":"planningMaturity","after":"APPROVED"}),
+            json!({"path":"storyPromise.missing","after":"新"}),
+            json!({"path":"storyPromise","after":null}),
+        ] {
+            let error = draft_plan_change(
+                "BookPlan",
+                "book-plan:1",
+                &plan,
+                &json!({"applies":true,"changes":[change]}),
+                BOOK_PLAN_DRAFT_FIELDS,
+                validate_book_plan_change,
+            )
+            .unwrap_err();
+            assert!(error.starts_with("PLAN_DRAFT_PATH_INVALID"), "{error}");
+        }
+        let none = draft_plan_change(
+            "BookPlan",
+            "book-plan:1",
+            &plan,
+            &json!({"applies":false,"changes":[]}),
+            BOOK_PLAN_DRAFT_FIELDS,
+            validate_book_plan_change,
+        )
+        .unwrap();
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn a_drafted_volume_route_change_keeps_the_route_contract() {
+        let route = json!({
+            "payloadSchema":"volume-plan.r1",
+            "volumeIntentRef":{"artifactId":"intent:1","version":1,"payloadHash":"a".repeat(64)},
+            "routeVersion":1,
+            "tasks":[{"taskId":"task:1","class":"REQUIRED","objective":"比对碎纸","dependsOnTaskIds":[],"continuityThreadRefs":[],"reservationRefs":[],"completionPredicate":{"kind":"TASK_EVIDENCE_RECORDED","value":{}},"estimatedChapterCost":{"preferred":2}}],
+            "routeInvariants":["不提前写出卷末高潮"],
+            "requiredExitConditions":[{"kind":"TASK_SATISFIED","value":"task:1"}],
+            "capacityBudget":{"minChapters":1,"preferredChapters":2,"maxChapters":3}
+        });
+        let draft = draft_plan_change(
+            "VolumePlan",
+            "volume-plan:1",
+            &route,
+            &json!({"applies":true,"changes":[{"path":"tasks.0.objective","after":"比对碎纸和扫描件"}]}),
+            VOLUME_PLAN_DRAFT_FIELDS,
+            validate_volume_route,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            draft["items"][0],
+            json!({"path":"tasks.0.objective","before":"比对碎纸","after":"比对碎纸和扫描件"})
+        );
+        assert_eq!(draft["patch"]["tasks"][0]["objective"], "比对碎纸和扫描件");
+        // A route breaking the contract is refused, not shown as a draft.
+        let error = draft_plan_change(
+            "VolumePlan",
+            "volume-plan:1",
+            &route,
+            &json!({"applies":true,"changes":[{"path":"tasks.0.class","after":"UNKNOWN"}]}),
+            VOLUME_PLAN_DRAFT_FIELDS,
+            validate_volume_route,
+        )
+        .unwrap_err();
+        assert!(error.starts_with("VOLUME_PLAN_CONTRACT"), "{error}");
     }
 
     #[test]

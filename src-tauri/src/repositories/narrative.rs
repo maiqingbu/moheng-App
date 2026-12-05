@@ -2465,6 +2465,21 @@ impl NarrativeRepository {
             .map_err(Into::into)
     }
 
+    /// Batch 22: the volume the project is working in (the last one).
+    pub fn current_volume_id(
+        connection: &Connection,
+        project_id: &str,
+    ) -> Result<Option<String>, NarrativeRepositoryError> {
+        connection
+            .query_row(
+                "SELECT volume_id FROM volumes WHERE project_id=?1 ORDER BY volume_no DESC, volume_id DESC LIMIT 1",
+                [project_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn volume_number(
         connection: &Connection,
         project_id: &str,

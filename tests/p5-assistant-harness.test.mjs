@@ -34,9 +34,9 @@ const deterministicIds = [...new Set(
 )]
 
 test('P5 只读能力注册表与助手规划菜单可逐项对照', () => {
-  assert.equal(new Set(registryIds).size, 25, '底层注册表应提供 25 项只读能力')
-  assert.equal(menu.length, 15, '作品问答菜单应为 15 项')
-  assert.equal(new Set(menu.map(item => item.capabilityId)).size, 15, '规划菜单能力不应重复')
+  assert.equal(new Set(registryIds).size, 27, '底层注册表应提供 27 项只读能力')
+  assert.equal(menu.length, 17, '作品问答菜单应为 17 项')
+  assert.equal(new Set(menu.map(item => item.capabilityId)).size, 17, '规划菜单能力不应重复')
   for (const item of menu) {
     assert.ok(registryIds.includes(item.capabilityId), `${item.capabilityId} 必须已登记`)
     for (const required of item.required) {

@@ -29,6 +29,7 @@ import type {
   RetconContextProjection,
   StorySetupProjection,
   CraftSetupProjection,
+  SetupDraftTarget,
   SupportSessionProjection,
   StoryDirectionProjection,
   VersionProjection,
@@ -548,9 +549,9 @@ export const useProjectStore = defineStore('project-projection', () => {
     return frontendPort.classifyAssistantIntent(request)
   }
 
-  /** P3: a story bible change drafted from the owner's words (writes nothing). */
-  async function draftSetupChange(question: string) {
-    return frontendPort.draftSetupChange({ ...queryBase('assistant-setup-draft', 1), question, requestedAt: new Date().toISOString() })
+  /** P3/Batch 22: a story bible or plan change drafted from the owner's words (writes nothing). */
+  async function draftSetupChange(question: string, targetType: SetupDraftTarget = 'StoryBible') {
+    return frontendPort.draftSetupChange({ ...queryBase('assistant-setup-draft', 1), question, targetType, requestedAt: new Date().toISOString() })
   }
 
   async function queryAssistantRepairPlan(question: string): Promise<AssistantRepairPlan> {

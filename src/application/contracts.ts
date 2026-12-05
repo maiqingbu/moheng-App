@@ -164,9 +164,11 @@ export interface SetupDraftItem {
   /** P3: sentences of written chapters that still say the old value. */
   writtenConflicts?: { chapterNo: number; quote: string }[]
 }
-/** P3: a story bible change drafted from the owner's words; nothing is written yet. */
+/** Batch 22: what a drafted change may target. */
+export type SetupDraftTarget = 'StoryBible' | 'BookPlan' | 'VolumePlan'
+/** P3: a change drafted from the owner's words; nothing is written yet. */
 export interface SetupChangeDraft {
-  targetAuthority: { artifactType: 'StoryBible'; artifactId: string }
+  targetAuthority: { artifactType: SetupDraftTarget; artifactId: string; volumeId?: string }
   items: SetupDraftItem[]
   /** The touched top-level fields as they are now. */
   base: Record<string, unknown>
@@ -1207,7 +1209,7 @@ export interface FrontendPort {
   queryAssistantRepairPlan(request: ProjectQueryRequest & { question: string }): Promise<AssistantRepairPlan>
   queryBackups(request: ProjectQueryRequest): Promise<{ projectId: string; backups: BackupEntry[] }>
   classifyAssistantIntent(request: ProjectQueryRequest & { question: string; entry: 'DIAGNOSE' | 'CHANGE' | 'REPAIR' }): Promise<AssistantIntentResolution>
-  draftSetupChange(request: ProjectQueryRequest & { question: string; requestedAt?: string }): Promise<SetupChangeDraftResult>
+  draftSetupChange(request: ProjectQueryRequest & { question: string; targetType?: SetupDraftTarget; requestedAt?: string }): Promise<SetupChangeDraftResult>
   queryProductionCenter(request: ProjectQueryRequest): Promise<ProductionCenterProjection>
   queryVolumeList(request: ProjectQueryRequest): Promise<PageResult<VolumeSummary>>
   queryVolumeDetail(request: ProjectQueryRequest & { volumeId: string }): Promise<VolumeDetailProjection>

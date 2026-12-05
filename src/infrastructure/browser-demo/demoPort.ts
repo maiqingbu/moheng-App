@@ -4,6 +4,7 @@ import type {
   AssistantIntentResolution,
   ProviderModelList,
   SetupChangeDraftResult,
+  SetupDraftTarget,
   BackupEntry,
   BookHealthProjection,
   ChapterListItem,
@@ -482,7 +483,7 @@ export class BrowserDemoPort implements FrontendPort {
     return { projectId: request.projectId, backups: [] }
   }
 
-  async draftSetupChange(_request: ProjectQueryRequest & { question: string; requestedAt?: string }): Promise<SetupChangeDraftResult> {
+  async draftSetupChange(_request: ProjectQueryRequest & { question: string; targetType?: SetupDraftTarget; requestedAt?: string }): Promise<SetupChangeDraftResult> {
     await wait(10)
     // The demo has no model: the words are proposed as they are.
     return { draft: null, reason: 'DEMO_NO_MODEL' }

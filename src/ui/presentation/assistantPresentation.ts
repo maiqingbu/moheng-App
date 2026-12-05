@@ -37,7 +37,8 @@ const STEP_LABELS: Record<string, string> = {
   query_events: '查章节里发生的事', query_evidence: '查正文原句', query_obligations: '查还没兑现的剧情承诺',
   query_foreshadows: '查没回收的伏笔', query_mysteries: '查没解开的谜团', query_continuity: '查剧情线',
   query_task_states: '查任务进度', query_volume_progress: '查分卷进度', query_plan_route: '查本卷路线',
-  query_context_manifest: '查当前章节上下文',
+  query_context_manifest: '查当前章节上下文', query_story_premise: '查故事设定',
+  search_project_text: '搜正文里的原句',
   diagnose_planning_constraints: '查规划限制', diagnose_knowledge_event: '核对人物知情是否有正文依据',
   diagnose_canon_evidence: '核对事实是否有正文依据', query_project_meta: '查作品目标',
 }

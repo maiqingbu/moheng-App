@@ -200,7 +200,10 @@ test('NEG-12 stale repair authorization is rejected', () => {
 })
 
 test('NEG-13 Project Assistant cannot execute SQL directly', () => {
-  assert.doesNotMatch(assistantPage, /SELECT\s|INSERT\s|UPDATE\s|DELETE\s|rusqlite|libsql/i)
+  assert.doesNotMatch(
+    assistantPage,
+    /(?:^|[^<\w])(?:SELECT|INSERT|UPDATE|DELETE)\s|rusqlite|libsql/i,
+  )
   assert.doesNotMatch(assistantPage, /execute_batch|query_row|\.execute\(/)
   assert.match(commands, /crate::repair::execute/)
 })

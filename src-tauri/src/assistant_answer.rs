@@ -17,8 +17,10 @@ pub const CHECK_ASSISTANT_ANSWER: &str = "CHECK_ASSISTANT_ANSWER";
 pub const MAX_PLANNED_STEPS: usize = 5;
 /// The most steps one follow-up round may add.
 pub const MAX_FOLLOW_UP_STEPS: usize = 2;
-/// How much of one result the composer reads.
-pub const RESULT_PROMPT_CHARS: usize = 2_500;
+/// How much of one result the composer reads. Prose search returns several
+/// chapter excerpts, and cutting them too early can hide the one passage that
+/// answers the question.
+pub const RESULT_PROMPT_CHARS: usize = 4_000;
 
 /// One capability the planner may choose: what it answers, the inputs the
 /// repository adapter reads for it, and the ones it cannot run without.
@@ -53,6 +55,12 @@ pub const PLANNER_MENU: &[MenuItem] = &[
         &[],
     ),
     item(
+        "query_story_premise",
+        "the work's premise: who the protagonist is, what they want, the central mechanism, the antagonist and the promised ending",
+        &[],
+        &[],
+    ),
+    item(
         "query_relations",
         "current relationships between the named characters",
         &["entityIds"],
@@ -75,6 +83,12 @@ pub const PLANNER_MENU: &[MenuItem] = &[
         "the prose passages behind the given record ids",
         &["references"],
         &["references"],
+    ),
+    item(
+        "search_project_text",
+        "verbatim passages from the written chapters that contain the search words; use the most specific words from the question",
+        &["query"],
+        &["query"],
     ),
     item(
         "query_obligations",
@@ -358,6 +372,84 @@ pub fn is_empty_result(result: &Value) -> bool {
     }
 }
 
+/// Batch 25: a question about who someone is, what they want or what the work
+/// promises must consult the premise. The model plan alone sometimes answers
+/// a nearby relationship instead of the premise, so the step is added when
+/// missing.
+pub fn ensure_question_coverage(question: &str, planned: Vec<PlannedCall>) -> Vec<PlannedCall> {
+    let asks_premise = [
+        "在找",
+        "找谁",
+        "寻找",
+        "是谁",
+        "什么人",
+        "想要",
+        "目标",
+        "愿望",
+        "承诺",
+        "故事讲",
+        "设定",
+    ]
+    .iter()
+    .any(|term| question.contains(term));
+    let mut covered = Vec::new();
+    if asks_premise
+        && !planned
+            .iter()
+            .any(|call| call.capability_id == "query_story_premise")
+    {
+        covered.push(PlannedCall {
+            capability_id: "query_story_premise".into(),
+            input: json!({}),
+        });
+    }
+    covered.extend(planned);
+    // A condition that only exists in prose ("which hand went wrong") cannot be
+    // found when the search words are abstract; search the body part itself.
+    let body_nouns = [
+        "手", "指", "掌", "腕", "臂", "耳", "眼", "肩", "背", "腰", "腿", "脚", "头", "颈", "牙",
+        "鼻",
+    ];
+    let asks_body_condition = [
+        "出问题",
+        "出了问题",
+        "不对劲",
+        "不对",
+        "异常",
+        "不舒服",
+        "受伤",
+        "失灵",
+        "怎么了",
+        "毛病",
+    ]
+    .iter()
+    .any(|term| question.contains(term));
+    if asks_body_condition {
+        if let Some(noun) = body_nouns
+            .iter()
+            .copied()
+            .find(|noun| question.contains(*noun))
+        {
+            let already_searched = covered.iter().any(|call| {
+                call.capability_id == "search_project_text"
+                    && call
+                        .input
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .is_some_and(|query| query.contains(noun))
+            });
+            if !already_searched {
+                covered.push(PlannedCall {
+                    capability_id: "search_project_text".into(),
+                    input: json!({"query": noun}),
+                });
+            }
+        }
+    }
+    covered.truncate(6);
+    covered
+}
+
 /// The steps the configured model plans for `question` over the planner
 /// menu, checked; `earlier` holds the results of a first round when this
 /// is the follow-up round.
@@ -497,6 +589,80 @@ fn verify_with_model_using(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch25_the_planner_can_consult_the_premise_and_search_prose() {
+        // The premise answers "who is the protagonist looking for"; the text
+        // search reaches a state that only exists in prose.
+        let directory = Directory {
+            entities: vec![("沈砚".to_owned(), "沈砚".to_owned(), "character".to_owned())],
+            chapters: Vec::new(),
+        };
+        let plan = checked_plan(
+            &json!({"steps":[
+                {"capabilityId":"query_story_premise","input":{}},
+                {"capabilityId":"search_project_text","input":{"query":"小指 震颤"}}
+            ]}),
+            &directory,
+            6,
+        )
+        .unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[1].input["query"], "小指 震颤");
+        // A search without words is not a usable step.
+        assert!(checked_plan(
+            &json!({"steps":[{"capabilityId":"search_project_text","input":{}}]}),
+            &directory,
+            6
+        )
+        .is_err());
+        for id in ["query_story_premise", "search_project_text"] {
+            assert!(PLANNER_MENU.iter().any(|item| item.capability_id == id));
+        }
+    }
+
+    #[test]
+    fn batch25_a_premise_question_always_consults_the_premise() {
+        let planned = vec![PlannedCall {
+            capability_id: "query_relations".into(),
+            input: json!({}),
+        }];
+        let covered = ensure_question_coverage("沈砚在找的人是谁？", planned.clone());
+        assert_eq!(covered[0].capability_id, "query_story_premise");
+        assert_eq!(covered.len(), 2);
+        // A question about a relationship is left as planned.
+        assert_eq!(
+            ensure_question_coverage("沈砚和老周现在是什么关系？", planned).len(),
+            1
+        );
+        // The step is not added twice.
+        let already = vec![PlannedCall {
+            capability_id: "query_story_premise".into(),
+            input: json!({}),
+        }];
+        assert_eq!(ensure_question_coverage("沈砚在找谁？", already).len(), 1);
+    }
+
+    #[test]
+    fn batch25_a_body_condition_question_searches_the_body_part_itself() {
+        let planned = vec![PlannedCall {
+            capability_id: "search_project_text".into(),
+            input: json!({"query":"出问题 怎么办"}),
+        }];
+        let covered = ensure_question_coverage("沈砚的哪只手出了问题？", planned);
+        assert_eq!(covered.len(), 2);
+        assert_eq!(covered[1].capability_id, "search_project_text");
+        assert_eq!(covered[1].input["query"], "手");
+        // A search that already names the part is not repeated.
+        let already = vec![PlannedCall {
+            capability_id: "search_project_text".into(),
+            input: json!({"query":"右手 小指"}),
+        }];
+        assert_eq!(
+            ensure_question_coverage("沈砚的哪只手出了问题？", already).len(),
+            1
+        );
+    }
 
     #[test]
     fn p5_task_state_menu_matches_the_global_task_capability() {

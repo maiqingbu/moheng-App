@@ -6,8 +6,8 @@ import CommandFeedback from '../components/CommandFeedback.vue'
 import BaseModal from '../components/BaseModal.vue'
 import { useProjectStore } from '../stores/projectStore'
 import { presentAssistantSession } from '../presentation/assistantPresentation'
-import { assistantIntentLabel, changeTypeForIntent, setupChangeRequest, setupPathLabel } from '../presentation/assistantIntent'
-import type { SetupChangeDraft } from '../../application/contracts'
+import { assistantIntentLabel, changeTypeForIntent, setupChangeRequest, setupPathLabel, setupTargetLabel } from '../presentation/assistantIntent'
+import type { SetupChangeDraft, SetupDraftTarget } from '../../application/contracts'
 import type { AssistantPresentation } from '../presentation/assistantPresentation'
 import {
   createGroundedAssistantRetcon,
@@ -51,6 +51,8 @@ const rememberState = computed(() => store.commandState('assistant-remember'))
 // P3 (owner decision 2026-11-03): a story bible change, each item shown as
 // what it is and what it becomes, sent as a change request only on submit.
 const setupDraft = ref<SetupChangeDraft | null>(null)
+// Batch 22: which authority the owner asks the assistant to draft a change for.
+const draftTarget = ref<SetupDraftTarget>('StoryBible')
 const setupDraftState = computed(() => store.commandState('assistant-change-proposal'))
 const displayValue = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value)
 
@@ -189,10 +191,18 @@ async function proposeChange() {
       router.push({ path: `/projects/${projectId}/history`, query: { changeRequestId: grounded.changeRequestId } })
       return
     }
-    const drafted = await store.draftSetupChange(question.value)
+    const drafted = await store.draftSetupChange(question.value, draftTarget.value)
     if (drafted?.draft) {
       setupDraft.value = drafted.draft
-      changeMessage.value = '这是对故事底稿的修改。请逐项核对“原来”和“改成”，可以直接改“改成”的内容，提交后再到版本与变更记录批准。'
+      changeMessage.value = `这是对${setupTargetLabel(draftTarget.value)}的修改。请逐项核对“原来”和“改成”，可以直接改“改成”的内容，提交后再到版本与变更记录批准。`
+      return
+    }
+    if (drafted?.reason === 'BOOK_PLAN_NOT_CONFIRMED') {
+      changeMessage.value = '这本作品还没有已确认的全书规划，暂时无法起草全书规划的修改。'
+      return
+    }
+    if (drafted?.reason === 'VOLUME_PLAN_NOT_CONFIRMED') {
+      changeMessage.value = '本卷还没有已确认的卷规划，暂时无法起草卷规划的修改。'
       return
     }
     await store.runCommand('assistant-change-proposal', {
@@ -285,6 +295,7 @@ onMounted(() => {
     </PageHeader>
     <section class="card pad">
       <label class="field"><span class="field-label">你想确认什么</span><textarea v-model="question" class="textarea" /></label>
+      <label class="field" style="max-width:260px;margin-top:12px"><span class="field-label">起草目标</span><select v-model="draftTarget" class="select" @change="setupDraft = null"><option value="StoryBible">故事底稿</option><option value="BookPlan">全书规划</option><option value="VolumePlan">本卷规划</option></select></label>
       <div class="actions" style="justify-content:flex-end;margin-top:14px"><button class="btn primary" @click="ask">查询当前作品记录</button><button class="btn" @click="prepareRepair">准备一次可核对的修复</button><button class="btn warning" @click="proposeChange">建立变更提案</button></div>
       <CommandFeedback :state="queryState" />
       <p v-if="intentLabel" class="muted" data-assistant-intent style="font-size:12px;margin-top:6px">{{ intentLabel }}</p>

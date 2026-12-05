@@ -70,6 +70,8 @@ impl CapabilityRegistry {
     pub fn read_only_r1() -> Self {
         let ids = [
             "query_project_meta",
+            "query_story_premise",
+            "search_project_text",
             "query_canon",
             "query_relations",
             "query_knowledge",

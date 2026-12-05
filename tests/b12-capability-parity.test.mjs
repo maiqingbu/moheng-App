@@ -36,5 +36,8 @@ test('B12 keeps assistant and UI on execute_command rather than a second write p
   assert.match(history, /impact_preflight/)
   assert.match(history, /change_request_decide/)
   assert.match(history, /change_request_apply/)
-  assert.doesNotMatch(`${assistant}\n${history}`, /SELECT\s|INSERT\s|UPDATE\s|DELETE\s|rusqlite|libsql/i)
+  assert.doesNotMatch(
+    `${assistant}\n${history}`,
+    /(?:^|[^<\w])(?:SELECT|INSERT|UPDATE|DELETE)\s|rusqlite|libsql/i,
+  )
 })

@@ -39,6 +39,7 @@ import type {
   AssistantIntentResolution,
   ProviderModelList,
   SetupChangeDraftResult,
+  SetupDraftTarget,
   BackupEntry,
   OpeningReadyProjection,
   StoryDirectionProjection,
@@ -113,7 +114,7 @@ export class TauriFrontendPort implements FrontendPort {
   queryAssistantRepairPlan(request: ProjectQueryRequest & { question: string }) { return invokeQuery<AssistantRepairPlan>(this.ipc, 'query_assistant_repair_plan', { request }) }
   queryBackups(request: ProjectQueryRequest) { return invokeQuery<{ projectId: string; backups: BackupEntry[] }>(this.ipc, 'query_backups', { request }) }
   classifyAssistantIntent(request: ProjectQueryRequest & { question: string; entry: 'DIAGNOSE' | 'CHANGE' | 'REPAIR' }) { return invokeQuery<AssistantIntentResolution>(this.ipc, 'classify_assistant_intent', { request }) }
-  draftSetupChange(request: ProjectQueryRequest & { question: string; requestedAt?: string }) { return invokeQuery<SetupChangeDraftResult>(this.ipc, 'draft_setup_change', { request }) }
+  draftSetupChange(request: ProjectQueryRequest & { question: string; targetType?: SetupDraftTarget; requestedAt?: string }) { return invokeQuery<SetupChangeDraftResult>(this.ipc, 'draft_setup_change', { request }) }
   queryProductionCenter(request: ProjectQueryRequest) { return invokeQuery<ProductionCenterProjection>(this.ipc, 'query_production_center', { request }) }
   queryVolumeList(request: ProjectQueryRequest) { return invokeQuery<PageResult<VolumeSummary>>(this.ipc, 'query_volume_list', { request }) }
   queryVolumeDetail(request: Parameters<FrontendPort['queryVolumeDetail']>[0]) { return invokeQuery<VolumeDetailProjection>(this.ipc, 'query_volume_detail', { request }) }

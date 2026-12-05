@@ -48,7 +48,7 @@ describe('FX-21 助手语义理解', () => {
     expect(base.antagonist.method).toBe('借据')
     const page = source('src/ui/pages/ProjectAssistant.vue')
     const propose = page.slice(page.indexOf('async function proposeChange'), page.indexOf('async function confirmRemember'))
-    expect(propose).toContain('store.draftSetupChange(question.value)')
+    expect(propose).toContain('store.draftSetupChange(question.value, draftTarget.value)')
     expect(propose).not.toContain('change_request_apply')
     const submit = page.slice(page.indexOf('async function submitSetupDraft'))
     expect(submit).toContain('payload: setupChangeRequest(changeId, setupDraft.value, question.value.trim())')
@@ -63,6 +63,22 @@ describe('FX-21 助手语义理解', () => {
     expect(page).toContain('setupDraft.writtenConflictsJudgedUnavailable')
     expect(source('src/application/contracts.ts')).toContain('writtenConflicts?: { chapterNo: number; quote: string }[]')
     expect(source('src/infrastructure/tauri/frontendPort.ts')).toContain("'draft_setup_change'")
+  })
+
+  it('Given 全书规划或卷规划 When 助手起草 Then 按选定目标逐项核对，数组项按下标改成', () => {
+    const page = source('src/ui/pages/ProjectAssistant.vue')
+    expect(page).toContain('v-model="draftTarget"')
+    expect(page).toContain('<option value="BookPlan">全书规划</option>')
+    expect(page).toContain('<option value="VolumePlan">本卷规划</option>')
+    expect(page).toContain('store.draftSetupChange(question.value, draftTarget.value)')
+    expect(source('src/application/contracts.ts')).toContain("export type SetupDraftTarget = 'StoryBible' | 'BookPlan' | 'VolumePlan'")
+    expect(source('src/infrastructure/tauri/frontendPort.ts')).toContain('targetType?: SetupDraftTarget')
+    const base = { tasks: [{ objective: '旧目标' }], capacityBudget: { minChapters: 1 } }
+    const patch = setupDraftPatch(base, [{ path: 'tasks.0.objective', before: '旧目标', after: '新目标' }])
+    expect(patch).toEqual({ tasks: [{ objective: '新目标' }], capacityBudget: { minChapters: 1 } })
+    expect(base.tasks[0].objective).toBe('旧目标')
+    expect(setupPathLabel('tasks.0.objective')).toBe('卷路线任务 1 · 目标')
+    expect(setupPathLabel('storyPromise')).toBe('全书承诺')
   })
 
   it('Given 三种运行环境 When 检查接线 Then 桌面端调用后端命令、演示端有关键词兜底', () => {

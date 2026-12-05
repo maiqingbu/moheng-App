@@ -279,6 +279,7 @@ fn estimate_output_tokens(capability: &str, input: &Value) -> i64 {
         "PLAN_ASSISTANT_QUERY" => 300,
         "COMPOSE_ASSISTANT_ANSWER" | "CHECK_ASSISTANT_ANSWER" => 600,
         "DRAFT_SETUP_CHANGE" => 400,
+        "DRAFT_PLAN_CHANGE" => 800,
         "CHECK_SETUP_CONFLICTS" => 300,
         "AUDIT_EXTRACT" => 1_200,
         "REPAIR_CANDIDATE" => 1_200,

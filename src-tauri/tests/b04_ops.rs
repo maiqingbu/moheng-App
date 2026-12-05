@@ -277,6 +277,59 @@ fn b04_commit_updates_search_projection_inside_the_same_transaction() {
 }
 
 #[test]
+fn b04_prose_search_returns_the_chapter_passage_around_the_term() {
+    let (_temp, _manager, connection) = project();
+    let filler = "雨声盖住了走廊尽头的脚步。".repeat(20);
+    SearchService::index_document(
+        &connection,
+        &SearchDocument {
+            project_id: "p1".into(),
+            doc_id: "chapter:chap:one".into(),
+            chapter_id: Some("chap:one".into()),
+            volume_id: Some("vol:one".into()),
+            title: "第一章".into(),
+            body: format!("{filler}他抬起右手，右手小指震颤了一瞬。"),
+            kind: "CHAPTER".into(),
+        },
+        NOW,
+    )
+    .unwrap();
+    SearchService::index_document(
+        &connection,
+        &SearchDocument {
+            project_id: "p1".into(),
+            doc_id: "artifact:review:one:1".into(),
+            chapter_id: Some("chap:one".into()),
+            volume_id: None,
+            title: "review:one".into(),
+            body: "复核记录：右手小指震颤已由任务状态覆盖。".into(),
+            kind: "ReviewReport".into(),
+        },
+        NOW,
+    )
+    .unwrap();
+    SearchService::index_document(
+        &connection,
+        &SearchDocument {
+            project_id: "p1".into(),
+            doc_id: "chapter:chap:two".into(),
+            chapter_id: Some("chap:two".into()),
+            volume_id: Some("vol:one".into()),
+            title: "第二章".into(),
+            body: "沈砚把小指压在纸页边缘。".into(),
+            kind: "CHAPTER".into(),
+        },
+        NOW,
+    )
+    .unwrap();
+    let page = SearchService::search_prose(&connection, "p1", "小指 震颤", 5).unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].doc_id, "chapter:chap:one");
+    assert!(page.items[0].excerpt.contains("右手小指震颤"));
+    assert_eq!(page.items[1].doc_id, "chapter:chap:two");
+}
+
+#[test]
 fn b04_search_uses_fts_and_server_side_cursor_pagination() {
     let (_temp, _manager, connection) = project();
     SearchService::index_document(

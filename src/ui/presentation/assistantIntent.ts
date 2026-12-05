@@ -38,6 +38,25 @@ const setupFieldLabels: Record<string, string> = {
   contrastWithProtagonist: '和主角的反差', firstAppears: '首次出场章', experience: '体验', rules: '规则',
   rule: '规则', numbers: '数值', howReadersSeeIt: '读者怎么看到', object: '物件', memorySummary: '记忆',
   direction: '走向', protagonistWin: '主角的胜利', chapter: '章',
+  // Batch 22: the whole-book plan and the volume route.
+  storyPromise: '全书承诺', protagonistMacroDirection: '主角长期走向', endingBoundary: '结局边界',
+  mustAchieve: '必须达成', mustNotBreak: '不可破坏', relationshipMacroDirections: '关系长期走向',
+  majorMysteryGoals: '主要谜题', futureReservations: '保留项', volumeIntentSeeds: '分卷种子',
+  openingHypotheses: '开篇假设', globalLengthBudget: '全书字数', id: '编号', description: '说明',
+  volumeNo: '卷号', tasks: '卷路线任务', taskId: '任务', class: '类别', objective: '目标',
+  dependsOnTaskIds: '依赖任务', continuityThreadRefs: '关联线索', reservationRefs: '关联保留项',
+  completionPredicate: '完成条件', estimatedChapterCost: '预计章数', routeInvariants: '路线约束',
+  requiredExitConditions: '离开条件', capacityBudget: '章数预算', climaxReservation: '高潮保留',
+  volumeIntentRef: '卷意图', routeVersion: '路线版本', minChapters: '最少章', preferredChapters: '预计章',
+  maxChapters: '最多章', preferred: '预计', min: '最少', max: '最多', value: '取值',
+}
+
+const setupTargetLabels: Record<string, string> = {
+  StoryBible: '故事底稿', BookPlan: '全书规划', VolumePlan: '本卷规划',
+}
+
+export function setupTargetLabel(target: string): string {
+  return setupTargetLabels[target] ?? '设定'
 }
 
 export function setupPathLabel(path: string): string {
@@ -69,7 +88,7 @@ export function setupChangeRequest(changeRequestId: string, draft: SetupChangeDr
     changeType: 'CHANGE',
     scope: 'PROJECT',
     summary: words,
-    reason: '用户从项目助手修改故事底稿',
+    reason: `用户从项目助手修改${setupTargetLabel(draft.targetAuthority.artifactType)}`,
     sourceRefs: [draft.targetAuthority.artifactId],
     requestedChange: {
       targetAuthority: draft.targetAuthority,

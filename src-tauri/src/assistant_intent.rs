@@ -375,12 +375,33 @@ pub fn resolve_intent_in_session(
 
 pub const DRAFT_SETUP_CHANGE: &str = "DRAFT_SETUP_CHANGE";
 pub const CHECK_SETUP_CONFLICTS: &str = "CHECK_SETUP_CONFLICTS";
+pub const DRAFT_PLAN_CHANGE: &str = "DRAFT_PLAN_CHANGE";
 
-/// P3 (owner decision 2026-11-03): the story bible change the owner's words
-/// ask for, drafted by the model and checked by the bible's owner, as
-/// `{"draft":…}`; without a usable draft, `{"draft":null,"reason":…}` and
-/// the assistant proposes the words as they are. Nothing is written.
+pub const STORY_BIBLE: &str = "StoryBible";
+pub const BOOK_PLAN: &str = "BookPlan";
+pub const VOLUME_PLAN: &str = "VolumePlan";
+
+/// P3 (owner decision 2026-11-03): the change the owner's words ask for,
+/// drafted by the model and checked by the target's owner, as `{"draft":…}`;
+/// without a usable draft, `{"draft":null,"reason":…}` and the assistant
+/// proposes the words as they are. The story bible is the original target;
+/// batch 22 adds the whole-book plan and the current volume's route. Nothing
+/// is written.
 pub fn draft_setup_change(
+    state: &KernelState,
+    project_id: &str,
+    request: &str,
+    target_type: &str,
+    now: &str,
+) -> Value {
+    match target_type {
+        BOOK_PLAN => draft_plan_change(state, project_id, request, BOOK_PLAN, now),
+        VOLUME_PLAN => draft_plan_change(state, project_id, request, VOLUME_PLAN, now),
+        _ => draft_story_bible_change(state, project_id, request, now),
+    }
+}
+
+fn draft_story_bible_change(
     state: &KernelState,
     project_id: &str,
     request: &str,
@@ -484,6 +505,154 @@ pub fn draft_setup_change(
             json!({"draft":draft,"modelRunId":model_run_id})
         }
         Ok((None, _)) => no_draft("NOT_ABOUT_THE_STORY_BIBLE".into()),
+        Err(error) => no_draft(error),
+    }
+}
+
+/// Batch 22: the whole-book plan change or the current volume's route change
+/// the owner's words ask for. The plan is read from its canonical head, the
+/// model drafts each existing field, and the planning owner checks the result
+/// before the owner sees it.
+fn draft_plan_change(
+    state: &KernelState,
+    project_id: &str,
+    request: &str,
+    artifact_type: &str,
+    now: &str,
+) -> Value {
+    let no_draft = |reason: String| json!({"draft":null,"reason":reason});
+    let gateway: &dyn ProductionModelGateway = state.production_gateway.as_ref();
+    if !gateway.classifies_assistant_intent() {
+        return no_draft("MODEL_NOT_CONFIGURED".into());
+    }
+    let loaded = state
+        .manager
+        .with_read_connection(project_id, now, |connection| {
+            let repository_error =
+                |error: String| crate::project_db::ManagerError::ProjectCommand(error.to_string());
+            if artifact_type == BOOK_PLAN {
+                let head = crate::repositories::change_retcon::load_authority_head(
+                    connection,
+                    project_id,
+                    Some(BOOK_PLAN),
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(|error| repository_error(error.to_string()))?;
+                return Ok(
+                    head.map(|head| (head.artifact_id, head.payload_hash, None, head.payload))
+                );
+            }
+            let volume_id = crate::repositories::narrative::NarrativeRepository::current_volume_id(
+                connection, project_id,
+            )
+            .map_err(|error| repository_error(error.to_string()))?;
+            let Some(volume_id) = volume_id else {
+                return Ok(None);
+            };
+            let Some(route) =
+                crate::repositories::narrative::NarrativeRepository::volume_plan_route(
+                    connection, project_id, &volume_id,
+                )
+                .map_err(|error| repository_error(error.to_string()))?
+            else {
+                return Ok(None);
+            };
+            let payload =
+                crate::repositories::narrative::NarrativeRepository::artifact_payload_by_ref(
+                    connection, project_id, &route,
+                )
+                .map_err(|error| repository_error(error.to_string()))?;
+            Ok(payload.map(|payload| {
+                (
+                    route.artifact_id,
+                    route.payload_hash,
+                    Some(volume_id),
+                    payload,
+                )
+            }))
+        });
+    let (artifact_id, payload_hash, volume_id, payload) = match loaded {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => {
+            return no_draft(
+                if artifact_type == BOOK_PLAN {
+                    "BOOK_PLAN_NOT_CONFIRMED"
+                } else {
+                    "VOLUME_PLAN_NOT_CONFIRMED"
+                }
+                .into(),
+            )
+        }
+        Err(error) => return no_draft(error.to_string()),
+    };
+    let session = match AssistantModelSession::open(state, project_id, now) {
+        Ok(session) => session,
+        Err(error) => return no_draft(error),
+    };
+    let fields = if artifact_type == BOOK_PLAN {
+        crate::planning::BOOK_PLAN_DRAFT_FIELDS
+    } else {
+        crate::planning::VOLUME_PLAN_DRAFT_FIELDS
+    };
+    let drafted = crate::hash::sha256_canonical(&json!({
+        "request":request,
+        "plan":payload_hash
+    }))
+    .map_err(|error| error.to_string())
+    .and_then(|digest| {
+        session.run(
+            DRAFT_PLAN_CHANGE,
+            format!("plan-change-draft:{}:{now}", &digest[..16]),
+            json!({
+                "request":request,
+                "requestTrustBoundary":QUESTION_TRUST_BOUNDARY,
+                "targetType":artifact_type,
+                "fields":fields,
+                "plan":payload.clone()
+            }),
+        )
+    })
+    .and_then(|(output, model_run_id)| {
+        let check = |candidate: &Value| {
+            if artifact_type == BOOK_PLAN {
+                crate::planning::validate_book_plan_change(candidate)
+            } else {
+                crate::volume_lifecycle::validate_change_target_owner(
+                    session.connection(),
+                    project_id,
+                    VOLUME_PLAN,
+                    candidate,
+                    &json!({"level":"VOLUME","volumeId":volume_id.clone()}),
+                )
+            }
+        };
+        crate::planning::draft_plan_change(
+            artifact_type,
+            &artifact_id,
+            &payload,
+            &output,
+            fields,
+            check,
+        )
+        .map(|draft| (draft, model_run_id))
+    });
+    match drafted {
+        Ok((Some(mut draft), model_run_id)) => {
+            if let Some(volume_id) = volume_id {
+                draft["targetAuthority"]["volumeId"] = json!(volume_id);
+            }
+            json!({"draft":draft,"modelRunId":model_run_id})
+        }
+        Ok((None, _)) => no_draft(
+            if artifact_type == BOOK_PLAN {
+                "NOT_ABOUT_THE_BOOK_PLAN"
+            } else {
+                "NOT_ABOUT_THE_VOLUME_PLAN"
+            }
+            .into(),
+        ),
         Err(error) => no_draft(error),
     }
 }

@@ -4,7 +4,7 @@ use libsql_rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -483,6 +483,116 @@ impl SearchService {
             total,
         })
     }
+
+    /// Searches only the written chapter prose, ranked by relevance. The
+    /// assistant asks this when a detail lives in the text rather than in the
+    /// canon status slot (which a later task status can supersede).
+    ///
+    /// Each whitespace-separated term is matched on its own: a planner word
+    /// like "出问题" must not veto a passage that only says the concrete part,
+    /// so documents matching more terms rank first and the rest still return.
+    pub fn search_prose(
+        connection: &Connection,
+        project_id: &str,
+        text: &str,
+        limit: usize,
+    ) -> Result<SearchPage, OpsError> {
+        if text.trim().is_empty() || !(1..=100).contains(&limit) {
+            return Err(OpsError::InvalidPageRequest);
+        }
+        let terms = text.split_whitespace().collect::<Vec<_>>();
+        if terms.is_empty() {
+            return Err(OpsError::InvalidPageRequest);
+        }
+        let mut matched: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+        let mut term_counts: Vec<(&str, usize)> = Vec::new();
+        for term in &terms {
+            let query = fts_query(term);
+            let mut statement = connection.prepare(
+                "SELECT doc_id, bm25(search_documents_fts) FROM search_documents_fts \
+                 WHERE project_id=?1 AND kind='CHAPTER' AND search_documents_fts MATCH ?2 \
+                 ORDER BY bm25(search_documents_fts) LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                libsql_rusqlite::params![project_id, query, limit as i64],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
+            )?;
+            let docs = rows.collect::<Result<Vec<_>, _>>()?;
+            term_counts.push((term, docs.len()));
+            for (doc_id, rank) in docs {
+                let entry = matched.entry(doc_id).or_insert((0, f64::INFINITY));
+                entry.0 += 1;
+                entry.1 = entry.1.min(rank);
+            }
+        }
+        let total = matched.len() as i64;
+        let mut ranked = matched.into_iter().collect::<Vec<_>>();
+        ranked.sort_by(|left, right| {
+            right
+                .1
+                 .0
+                .cmp(&left.1 .0)
+                .then_with(|| left.1 .1.total_cmp(&right.1 .1))
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        ranked.truncate(limit);
+        let mut items = Vec::new();
+        for (doc_id, _) in ranked {
+            let row = connection
+                .query_row(
+                    "SELECT chapter_id, volume_id, title, body FROM search_documents WHERE project_id=?1 AND doc_id=?2",
+                    libsql_rusqlite::params![project_id, doc_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((chapter_id, volume_id, title, body)) = row else {
+                continue;
+            };
+            let focus = term_counts
+                .iter()
+                .filter(|(term, _)| body.contains(*term))
+                .min_by_key(|(_, count)| *count)
+                .map(|(term, _)| *term)
+                .unwrap_or(text);
+            items.push(SearchHit {
+                doc_id,
+                chapter_id,
+                volume_id,
+                title,
+                excerpt: excerpt_around(&body, focus),
+                matched_by: "keyword".into(),
+            });
+        }
+        Ok(SearchPage {
+            items,
+            next_cursor: None,
+            total,
+        })
+    }
+}
+
+/// Keeps the passage around the first term the reader asked about instead of
+/// the chapter opening, so a detail far into the prose remains visible.
+fn excerpt_around(body: &str, text: &str) -> String {
+    const WINDOW: usize = 240;
+    const LEAD: usize = 60;
+    let position = text
+        .split_whitespace()
+        .filter_map(|term| body.find(term))
+        .min()
+        .map(|byte| body[..byte].chars().count())
+        .unwrap_or(0);
+    body.chars()
+        .skip(position.saturating_sub(LEAD))
+        .take(WINDOW)
+        .collect()
 }
 
 fn upsert_search_document(

@@ -27,6 +27,7 @@ struct CraftGateway {
     /// The next directions reply has two pitches instead of three.
     short_directions_once: AtomicBool,
     draft_inputs: Mutex<Vec<Value>>,
+    plan_draft_inputs: Mutex<Vec<Value>>,
 }
 
 fn bible(index: usize) -> Value {
@@ -115,6 +116,13 @@ impl ProductionModelGateway for CraftGateway {
                 Ok(ProductionModelResponse::deterministic(json!({
                     "applies":true,
                     "changes":[{"path":"antagonist.method","after":"收买码头的账房"}]
+                })))
+            }
+            "DRAFT_PLAN_CHANGE" => {
+                self.plan_draft_inputs.lock().unwrap().push(input.clone());
+                Ok(ProductionModelResponse::deterministic(json!({
+                    "applies":true,
+                    "changes":[{"path":"storyPromise","after":"让每一笔旧账都有代价"}]
                 })))
             }
             other => Err(format!("unexpected capability: {other}")),
@@ -621,4 +629,108 @@ fn p3_the_assistant_drafts_a_story_bible_change_from_the_owners_words() {
             .unwrap(),
         revision
     );
+}
+
+#[test]
+fn batch22_the_assistant_drafts_a_book_plan_change_and_the_submit_checks_it() {
+    // Batch 22: the whole-book plan is drafted from the owner's words and the
+    // owner-edited patch is checked when the change request is submitted.
+    let fixture = project_with_story_setup();
+    let revision = fixture
+        .manager
+        .project_revision(&fixture.project_id)
+        .unwrap();
+    let draft = draft_setup_change_impl(
+        &fixture,
+        json!({"projectId":fixture.project_id,"question":"把全书承诺改成让每一笔旧账都有代价","targetType":"BookPlan","requestedAt":NOW}),
+    )
+    .unwrap();
+    assert_eq!(
+        draft["draft"]["targetAuthority"]["artifactType"],
+        "BookPlan"
+    );
+    assert!(draft["draft"]["targetAuthority"]["artifactId"].is_string());
+    assert_eq!(draft["draft"]["items"][0]["path"], json!("storyPromise"));
+    assert!(draft["draft"]["items"][0]["before"].is_string());
+    let inputs = fixture.gateway.plan_draft_inputs.lock().unwrap();
+    assert_eq!(inputs[0]["targetType"], "BookPlan");
+    assert!(inputs[0]["fields"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("storyPromise")));
+    assert_eq!(inputs[0]["plan"]["planningMaturity"], "SEED");
+    drop(inputs);
+    // A plan draft writes nothing.
+    assert_eq!(
+        fixture
+            .manager
+            .project_revision(&fixture.project_id)
+            .unwrap(),
+        revision
+    );
+    // Submitting the owner's edited patch passes the planning owner's check.
+    let patch = draft["draft"]["patch"].clone();
+    let submitted = command(
+        &fixture,
+        "change_request_create",
+        "batch22:book-plan-change",
+        json!({
+            "changeRequestId":"change:book-plan:1",
+            "changeType":"CHANGE",
+            "scope":"PROJECT",
+            "summary":"把全书承诺改成让每一笔旧账都有代价",
+            "reason":"用户从项目助手修改全书规划",
+            "sourceRefs":[draft["draft"]["targetAuthority"]["artifactId"]],
+            "requestedChange":{
+                "targetAuthority":draft["draft"]["targetAuthority"],
+                "patch":patch,
+                "description":"把全书承诺改成让每一笔旧账都有代价",
+                "source":"PROJECT_ASSISTANT"
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(submitted["result"]["status"], "DRAFT");
+    // A stale or unsupported value is refused at submit, before any apply.
+    let mut broken = draft["draft"]["patch"].clone();
+    broken["storyPromise"] = json!("");
+    let error = command(
+        &fixture,
+        "change_request_create",
+        "batch22:book-plan-change-broken",
+        json!({
+            "changeRequestId":"change:book-plan:2",
+            "changeType":"CHANGE",
+            "scope":"PROJECT",
+            "summary":"把全书承诺改成空",
+            "reason":"用户从项目助手修改全书规划",
+            "sourceRefs":[draft["draft"]["targetAuthority"]["artifactId"]],
+            "requestedChange":{
+                "targetAuthority":draft["draft"]["targetAuthority"],
+                "patch":broken,
+                "description":"把全书承诺改成空",
+                "source":"PROJECT_ASSISTANT"
+            }
+        }),
+    )
+    .unwrap_err();
+    assert!(error.contains("BOOK_PLAN_CONTRACT"), "{error}");
+}
+
+#[test]
+fn batch22_a_volume_plan_draft_needs_a_confirmed_volume_plan() {
+    let fixture = project_with_story_setup();
+    let draft = draft_setup_change_impl(
+        &fixture,
+        json!({"projectId":fixture.project_id,"question":"把本卷第二步改成核对账本","targetType":"VolumePlan","requestedAt":NOW}),
+    )
+    .unwrap();
+    assert!(draft["draft"].is_null());
+    assert_eq!(draft["reason"], "VOLUME_PLAN_NOT_CONFIRMED");
+    let error = draft_setup_change_impl(
+        &fixture,
+        json!({"projectId":fixture.project_id,"question":"随便改点什么","targetType":"StyleCard","requestedAt":NOW}),
+    )
+    .unwrap_err();
+    assert_eq!(error, "IPC_INVALID:targetType");
 }
