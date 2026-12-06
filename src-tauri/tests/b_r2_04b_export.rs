@@ -321,6 +321,29 @@ fn registered_export_reads_current_final_chapters_and_receipt_survives_app_reope
 }
 
 #[test]
+fn batch8_the_export_counts_characters_without_whitespace() {
+    let root = tempdir().unwrap();
+    let body = "第一段。\n\n  第二段。";
+    seed_project(root.path(), &[(1, "空白", body)]);
+
+    let app = build_app(root.path());
+    let webview = build_webview(&app);
+    let receipt = invoke_create_export(&webview, "export-request-batch8").unwrap();
+    assert_eq!(receipt["status"], "COMPLETED");
+    let counted = body
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .count() as u64;
+    assert_eq!(receipt["chapters"][0]["characterCount"], counted);
+    assert_eq!(receipt["sourceCharacterCount"], counted);
+    let heading = "第1章 空白"
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .count() as u64;
+    assert_eq!(receipt["outputCharacterCount"], counted + heading);
+}
+
+#[test]
 fn registered_export_streams_ten_million_chinese_characters_in_bounded_chunks() {
     let root = tempdir().unwrap();
     let body = "界".repeat(10_000_000);
@@ -334,7 +357,9 @@ fn registered_export_streams_ten_million_chinese_characters_in_bounded_chunks() 
     let elapsed_ms = started.elapsed().as_millis();
     assert_eq!(receipt["status"], "COMPLETED");
     assert_eq!(receipt["sourceCharacterCount"], 10_000_000);
-    assert_eq!(receipt["outputCharacterCount"], 10_000_012);
+    // Batch 8: output counts the heading's visible characters only (7),
+    // not its space or the chapter separators.
+    assert_eq!(receipt["outputCharacterCount"], 10_000_007);
     assert!(receipt["maxChunkCharacters"].as_u64().unwrap() <= 49_152);
     assert_eq!(receipt["maxWorkingBufferBytes"], 262_144);
     assert_eq!(receipt["chapters"][0]["chapterNumber"], 1);

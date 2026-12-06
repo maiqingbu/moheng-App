@@ -373,6 +373,9 @@ fn stream_json_string<R: Read>(
         }
         chunk.push(character);
         chunk_count += 1;
+        // Every character handed to the reader, so a lost character shows up
+        // as a count mismatch. Whether whitespace counts as a word is the
+        // export layer's decision.
         total += 1;
         if chunk_count == chunk_characters {
             write_chunk(&chunk)?;

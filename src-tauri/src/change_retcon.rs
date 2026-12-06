@@ -302,6 +302,8 @@ fn target_scope_value(record: &repository::AuthorityHeadRecord) -> Result<Value,
 fn target_class(artifact_type: Option<&str>) -> &'static str {
     match artifact_type {
         Some("BookPlan" | "VolumeIntent" | "VolumePlan" | "ChapterPlan") => "PLAN_CHANGE",
+        // P3: the story bible (people, world, mechanism) is changed by its owner.
+        Some("StoryBible") => "SETUP_CHANGE",
         Some(_) => "UNSUPPORTED",
         None => "PROJECTION_ONLY",
     }
@@ -311,6 +313,7 @@ fn target_owner(artifact_type: &str) -> Option<&'static str> {
     match artifact_type {
         "BookPlan" | "ChapterPlan" => Some("B07::PlanningOwner"),
         "VolumeIntent" | "VolumePlan" => Some("B09::VolumeLifecycleOwner"),
+        "StoryBible" => Some("B11::CraftSetupOwner"),
         _ => None,
     }
 }
@@ -486,6 +489,35 @@ fn resolve_typed_target(
     Ok(Some(record))
 }
 
+/// The mystery changes an approved change to the book plan makes, so its
+/// mysteries stay in step with what the plan now says.
+fn book_plan_mysteries(
+    connection: &Connection,
+    project_id: &str,
+    artifacts: &[crate::generated::types::ArtifactEnvelope],
+) -> Result<Option<Vec<crate::generated::types::ObligationDelta>>, String> {
+    let Some(book_plan) = artifacts
+        .iter()
+        .find(|artifact| artifact.artifact_type == crate::generated::types::ArtifactType::BookPlan)
+    else {
+        return Ok(None);
+    };
+    let payload = serde_json::to_value(&book_plan.payload).map_err(|error| error.to_string())?;
+    let deltas = crate::planning::book_mystery_deltas_for(
+        connection,
+        project_id,
+        &payload,
+        &book_plan.artifact_id,
+        book_plan.version,
+    )?;
+    if deltas.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_value(json!(deltas))
+        .map(Some)
+        .map_err(|error| format!("B12_MYSTERY_DELTA:{error}"))
+}
+
 struct TypedTargetMutation {
     artifact: crate::generated::types::ArtifactEnvelope,
     head: crate::generated::types::HeadChange,
@@ -533,6 +565,18 @@ fn materialize_typed_target(
                 &target.artifact_id,
                 target.version,
                 &target.payload_hash,
+                &scope,
+                patch,
+                decision_id,
+                command_id,
+                now,
+            )?;
+            (mutation.artifact, mutation.head, mutation.owner_receipt)
+        }
+        "StoryBible" => {
+            let mutation = crate::craft_setup::apply_typed_change(
+                project_id,
+                &target,
                 &scope,
                 patch,
                 decision_id,
@@ -2011,6 +2055,7 @@ where
     if let Some(head) = target_head {
         bundle.head_updates = Some(vec![head]);
     }
+    bundle.obligation_delta = book_plan_mysteries(&handle, project_id, &bundle.artifacts)?;
     let impact_id = impact.impact_set_id.clone();
     let seed = change.impact_seed.clone();
     let receipt =
@@ -2306,6 +2351,7 @@ pub fn apply_approved_on_connection(
     if let Some(head) = target_head {
         bundle.head_updates = Some(vec![head]);
     }
+    bundle.obligation_delta = book_plan_mysteries(connection, project_id, &bundle.artifacts)?;
     let impact_id = impact.impact_set_id.clone();
     let seed = change.impact_seed.clone();
     let receipt =
@@ -2405,6 +2451,15 @@ fn create_change(
                 "requestDigest":request_digest,
                 "createdAt":now
             });
+            if change_type == "CHANGE" {
+                validate_requested_change_at_submit(
+                    connection,
+                    project_id,
+                    input,
+                    &seed["requestedChange"],
+                    &seed,
+                )?;
+            }
             repository::insert_change_request(
                 connection,
                 project_id,
@@ -2427,6 +2482,50 @@ fn create_change(
             }))
         },
     )
+}
+
+/// Batch 19 (owner decision 2026-12-04): a change the owner edits on the
+/// page is checked against its target when the change request is submitted,
+/// not only when it is executed. Unsupported or missing targets keep their
+/// existing boundary (decide/apply); only edited values are checked here.
+fn validate_requested_change_at_submit(
+    connection: &Connection,
+    project_id: &str,
+    input: &Value,
+    requested_change: &Value,
+    seed: &Value,
+) -> Result<(), String> {
+    if !requested_change.is_object() {
+        return Ok(());
+    }
+    let target = match resolve_typed_target(connection, project_id, input, requested_change, seed) {
+        Ok(Some(target)) => target,
+        Ok(None) | Err(_) => return Ok(()),
+    };
+    let Some(patch) = target_patch(requested_change) else {
+        return Ok(());
+    };
+    let scope = target_scope_value(&target)?;
+    let mut candidate = target.payload.clone();
+    crate::planning::merge_change_patch(&mut candidate, patch);
+    match target.artifact_type.as_str() {
+        "BookPlan" | "ChapterPlan" => crate::planning::validate_change_target_owner(
+            connection,
+            project_id,
+            &target.artifact_type,
+            &candidate,
+            &scope,
+        ),
+        "VolumeIntent" | "VolumePlan" => crate::volume_lifecycle::validate_change_target_owner(
+            connection,
+            project_id,
+            &target.artifact_type,
+            &candidate,
+            &scope,
+        ),
+        "StoryBible" => crate::craft_setup::validate_story_bible_change(&candidate).map(|_| ()),
+        _ => Ok(()),
+    }
 }
 
 fn validate_retcon_evidence_refs(
