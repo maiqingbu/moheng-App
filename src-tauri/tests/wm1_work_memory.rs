@@ -23,12 +23,15 @@ fn names(list: &[&str]) -> Vec<String> {
 fn filler(chapters: i64) -> Vec<Memory> {
     (1..=chapters)
         .flat_map(|chapter| {
+            // WM-2b: each background detail is stated in two chapters, so the
+            // formal-memory gate keeps it while the count stays the same.
+            let group = (chapter + 1) / 2;
             (0..6).map(move |index| {
                 memory(
                     chapter,
                     "路人",
                     "OBJECT",
-                    &format!("第{chapter}章的第{index}件杂物"),
+                    &format!("第{group}组的第{index}件杂物"),
                 )
             })
         })
@@ -46,9 +49,13 @@ fn details(recalled: &[serde_json::Value]) -> Vec<&str> {
 fn wm1_the_people_on_stage_come_first_and_newest_first() {
     let memories = vec![
         memory(1, "林薇", "HABIT", "喝黑咖啡不加糖"),
+        memory(2, "林薇", "HABIT", "喝黑咖啡不加糖"),
         memory(2, "钟楼", "PLACE", "钟楼顶层的窗玻璃碎了一角"),
+        memory(3, "钟楼", "PLACE", "钟楼顶层的窗玻璃碎了一角"),
         memory(3, "沈砚", "HABIT", "进门先看表"),
+        memory(5, "沈砚", "HABIT", "进门先看表"),
         memory(4, "沈砚", "APPEARANCE", "左手缠着纱布"),
+        memory(6, "沈砚", "APPEARANCE", "左手缠着纱布"),
     ];
     let on_stage = names(&["沈砚"]);
     let people = names(&["沈砚", "林薇"]);
@@ -62,17 +69,20 @@ fn wm1_the_people_on_stage_come_first_and_newest_first() {
         details(&recalled),
         vec!["左手缠着纱布", "进门先看表", "钟楼顶层的窗玻璃碎了一角"]
     );
-    assert_eq!(recalled[0]["chapter"], 4);
+    assert_eq!(recalled[0]["chapter"], 6);
     assert_eq!(recalled[0]["subject"], "沈砚");
     assert_eq!(recalled[0]["kind"], "APPEARANCE");
 }
 
 #[test]
 fn wm1_a_later_detail_of_the_same_thing_comes_before_the_earlier_one() {
-    // 时间敏感: the wound of chapter 3 healed in chapter 9.
+    // 时间敏感: the preference of chapter 3 changed by chapter 9. Both are
+    // stated twice, so WM-2b keeps them; the newer one comes first.
     let memories = vec![
-        memory(3, "沈砚", "APPEARANCE", "左手缠着纱布"),
-        memory(9, "沈砚", "APPEARANCE", "左手的纱布拆了，留下一道疤"),
+        memory(3, "沈砚", "PREFERENCE", "不吃辣"),
+        memory(4, "沈砚", "PREFERENCE", "不吃辣"),
+        memory(9, "沈砚", "PREFERENCE", "爱吃辣"),
+        memory(10, "沈砚", "PREFERENCE", "爱吃辣"),
     ];
     let on_stage = names(&["沈砚"]);
     let query = RecallQuery {
@@ -81,15 +91,18 @@ fn wm1_a_later_detail_of_the_same_thing_comes_before_the_earlier_one() {
         text: "",
     };
     let recalled = recall(&memories, &query, 40);
-    assert_eq!(recalled[0]["chapter"], 9);
-    assert_eq!(recalled[1]["chapter"], 3, "the earlier one stays traceable");
+    assert_eq!(recalled[0]["chapter"], 10);
+    assert_eq!(recalled[1]["chapter"], 4, "the earlier one stays traceable");
 }
 
 #[test]
 fn wm1_a_setup_long_ago_is_recalled_when_the_plan_brings_it_back() {
     // 久远设定: chapter 5's object, chapter 300's plan names it, and 1,800
     // newer details stand in between.
-    let mut memories = vec![memory(5, "铜钥匙", "OBJECT", "钥匙柄上刻着一只缺耳的猫")];
+    let mut memories = vec![
+        memory(5, "铜钥匙", "OBJECT", "钥匙柄上刻着一只缺耳的猫"),
+        memory(6, "铜钥匙", "OBJECT", "钥匙柄上刻着一只缺耳的猫"),
+    ];
     memories.extend(filler(299));
     let on_stage = names(&["沈砚"]);
     let query = RecallQuery {
@@ -109,8 +122,11 @@ fn wm1_an_absent_person_s_traits_are_never_recalled_but_their_things_may_be() {
     // when the plan uses it, still marked as hers.
     let memories = vec![
         memory(2, "林薇", "HABIT", "每天喝黑咖啡"),
+        memory(4, "林薇", "HABIT", "每天喝黑咖啡"),
         memory(2, "林薇", "APPEARANCE", "短发别着铜发夹"),
+        memory(4, "林薇", "APPEARANCE", "短发别着铜发夹"),
         memory(3, "林薇", "OBJECT", "搪瓷咖啡杯缺了一个耳朵"),
+        memory(5, "林薇", "OBJECT", "搪瓷咖啡杯缺了一个耳朵"),
     ];
     let on_stage = names(&["沈砚"]);
     let people = names(&["沈砚", "林薇"]);
@@ -126,7 +142,10 @@ fn wm1_an_absent_person_s_traits_are_never_recalled_but_their_things_may_be() {
 
 #[test]
 fn wm1_a_person_the_plan_mentions_counts_as_in_the_chapter() {
-    let memories = vec![memory(2, "林薇", "HABIT", "每天喝黑咖啡")];
+    let memories = vec![
+        memory(2, "林薇", "HABIT", "每天喝黑咖啡"),
+        memory(4, "林薇", "HABIT", "每天喝黑咖啡"),
+    ];
     let on_stage = names(&["沈砚"]);
     let people = names(&["沈砚", "林薇"]);
     let query = RecallQuery {
@@ -162,6 +181,7 @@ fn wm1_three_thousand_chapters_of_memory_are_recalled_quickly() {
     // 规模: about six details a chapter for 3,000 chapters.
     let mut memories = filler(3000);
     memories.push(memory(12, "铜钥匙", "OBJECT", "钥匙柄上刻着一只缺耳的猫"));
+    memories.push(memory(13, "铜钥匙", "OBJECT", "钥匙柄上刻着一只缺耳的猫"));
     let on_stage = names(&["沈砚"]);
     let query = RecallQuery {
         on_stage: &on_stage,

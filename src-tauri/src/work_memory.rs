@@ -49,6 +49,19 @@ pub struct RecallQuery<'a> {
 /// never recalled for a person absent from the chapter, so they cannot be
 /// written onto someone else (§4, the worst error).
 const PERSONAL_KINDS: [&str; 4] = ["HABIT", "APPEARANCE", "PREFERENCE", "RELATION"];
+/// WM-2c: the memory type a receipt kind belongs to. The map is part of the
+/// design (WORK_MEMORY_DESIGN §3.2), never a model decision. Iron rules,
+/// identity facts and state values live in the story bible and the canon
+/// ledger; the memory table holds lasting details and relations. Relations
+/// weigh more than plain details when both are equally close to the chapter.
+pub fn memory_type(kind: &str) -> &'static str {
+    if kind == "RELATION" {
+        "RELATION"
+    } else {
+        "DETAIL"
+    }
+}
+
 /// How many telling character pairs a detail shares with the plan to count
 /// as what the chapter brings back.
 const RELEVANT_PAIRS: usize = 2;
@@ -138,11 +151,76 @@ pub fn worn(memories: &[Memory]) -> Vec<String> {
         .collect()
 }
 
+/// WM-2b: the memories that may be recalled, one flag per input. A detail is
+/// formally remembered only once two different chapters state it; a single
+/// mention stays in the receipt (and in the table as staging) but does not
+/// reach the planner or the writer. Looks and habits are compared by their
+/// telling pairs, as elsewhere; other kinds need the same subject, kind and
+/// wording.
+fn established(memories: &[Memory]) -> Vec<bool> {
+    let mut established = vec![false; memories.len()];
+    let mut groups: Vec<(Look<'_>, BTreeSet<i64>, Vec<usize>)> = Vec::new();
+    for (index, memory) in memories.iter().enumerate() {
+        let Some(candidate) = look(memory) else {
+            continue;
+        };
+        match groups
+            .iter_mut()
+            .find(|(known, _, _)| same_look(known, &candidate))
+        {
+            Some((_, chapters, members)) => {
+                chapters.insert(memory.chapter);
+                members.push(index);
+            }
+            None => groups.push((
+                candidate,
+                [memory.chapter].into_iter().collect(),
+                vec![index],
+            )),
+        }
+    }
+    for (_, chapters, members) in groups {
+        if chapters.len() >= 2 {
+            for index in members {
+                established[index] = true;
+            }
+        }
+    }
+    let mut occurrences: std::collections::BTreeMap<
+        (String, String, String),
+        (BTreeSet<i64>, Vec<usize>),
+    > = std::collections::BTreeMap::new();
+    for (index, memory) in memories.iter().enumerate() {
+        if look(memory).is_some() {
+            continue;
+        }
+        let entry = occurrences
+            .entry((
+                memory.subject.clone(),
+                memory.kind.clone(),
+                memory.detail.trim().to_string(),
+            ))
+            .or_default();
+        entry.0.insert(memory.chapter);
+        entry.1.push(index);
+    }
+    for (_, (chapters, members)) in occurrences {
+        if chapters.len() >= 2 {
+            for index in members {
+                established[index] = true;
+            }
+        }
+    }
+    established
+}
+
 /// At most `limit` of `memories` for the chapter `query` describes, as
-/// `{chapter, subject, kind, detail}`, each detail once at its newest:
-/// first what the people of the chapter (on stage or named in the plan)
-/// fixed, then the things and places the plan brings back, then the newest
-/// of the rest. An absent person's own traits never come in.
+/// `{chapter, subject, kind, memoryType, detail}`, each detail once at its
+/// newest: first what the people of the chapter (on stage or named in the
+/// plan) fixed, then the things and places the plan brings back, then the
+/// newest of the rest. An absent person's own traits never come in. Only
+/// details two chapters have stated are recalled (WM-2b); relations come
+/// before plain details at the same closeness (WM-2c).
 pub fn recall(memories: &[Memory], query: &RecallQuery<'_>, limit: usize) -> Vec<Value> {
     let plan_pairs = crate::chapter_craft::telling_pairs(query.text);
     let in_chapter = |subject: &str| {
@@ -157,7 +235,13 @@ pub fn recall(memories: &[Memory], query: &RecallQuery<'_>, limit: usize) -> Vec
             !name.is_empty() && (subject.contains(name.as_str()) || name.contains(subject))
         })
     };
-    let mut newest_first = memories.iter().collect::<Vec<_>>();
+    let established = established(memories);
+    let mut newest_first = memories
+        .iter()
+        .zip(&established)
+        .filter(|(_, established)| **established)
+        .map(|(memory, _)| memory)
+        .collect::<Vec<_>>();
     newest_first.sort_by_key(|memory| std::cmp::Reverse(memory.chapter));
     // Real run round 9: a look recorded again each chapter (a ribbon on a
     // finger, bleeding) was recalled as many facts and written every chapter;
@@ -208,13 +292,69 @@ pub fn recall(memories: &[Memory], query: &RecallQuery<'_>, limit: usize) -> Vec
             Some((tier, memory))
         })
         .collect::<Vec<_>>();
-    // Stable, so each tier stays newest first.
-    ranked.sort_by_key(|(tier, _)| *tier);
+    // Stable, so each tier stays newest first. WM-2c: within a tier a
+    // relation weighs more than a plain detail, however old it is.
+    ranked.sort_by_key(|(tier, memory)| (*tier, memory_type(&memory.kind) != "RELATION"));
     ranked
         .into_iter()
         .take(limit)
         .map(|(_, memory)| {
-            json!({"chapter":memory.chapter,"subject":memory.subject,"kind":memory.kind,"detail":memory.detail})
+            json!({"chapter":memory.chapter,"subject":memory.subject,"kind":memory.kind,"memoryType":memory_type(&memory.kind),"detail":memory.detail})
+        })
+        .collect()
+}
+
+/// WM-2d: one recorded event as the story timeline reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkEvent {
+    pub chapter: i64,
+    pub ordinal: i64,
+    pub event_id: String,
+    pub event_type: String,
+    pub story_time: Option<String>,
+    pub subject: String,
+    pub outcome: String,
+}
+
+/// WM-2d: the latest `limit` recorded events in story order, plus any older
+/// event the chapter's plan or stage direction names (at least two telling
+/// pairs with `focus`). The planner reads it to keep an event that already
+/// happened from being planned as new. The duplicate-event check itself is
+/// still deferred; this is its evidence.
+pub fn timeline(events: &[WorkEvent], limit: usize, focus: &str) -> Vec<Value> {
+    if events.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut ordered = events.to_vec();
+    ordered.sort_by(|left, right| {
+        left.chapter
+            .cmp(&right.chapter)
+            .then(left.ordinal.cmp(&right.ordinal))
+            .then(left.event_id.cmp(&right.event_id))
+    });
+    let mut chosen: BTreeSet<usize> =
+        (ordered.len().saturating_sub(limit)..ordered.len()).collect();
+    let focus_pairs = crate::chapter_craft::telling_pairs(focus);
+    if !focus_pairs.is_empty() {
+        for (index, event) in ordered.iter().enumerate() {
+            let pairs =
+                crate::chapter_craft::telling_pairs(&format!("{}{}", event.subject, event.outcome));
+            if pairs.intersection(&focus_pairs).count() >= RELEVANT_PAIRS {
+                chosen.insert(index);
+            }
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|index| {
+            let event = &ordered[index];
+            json!({
+                "chapterNo": event.chapter,
+                "eventType": event.event_type,
+                "subject": event.subject,
+                "storyTime": event.story_time,
+                "outcome": event.outcome
+            })
         })
         .collect()
 }
@@ -245,8 +385,11 @@ mod tests {
             memory(5, "APPEARANCE", "左手小指缠着蓝丝带，旧痕被辣油染成暗红色"),
             memory(7, "APPEARANCE", "左手小指缠着蓝丝带，末端洇出暗红血迹"),
             memory(1, "APPEARANCE", "戴眼镜，镜片会被蒸汽糊住"),
+            memory(3, "APPEARANCE", "戴眼镜，镜片会被蒸汽糊住"),
             memory(1, "HABIT", "习惯把帆布包挂在椅背"),
+            memory(3, "HABIT", "习惯把帆布包挂在椅背"),
             memory(1, "HABIT", "习惯把铅笔别在耳后"),
+            memory(3, "HABIT", "习惯把铅笔别在耳后"),
         ];
         let on_stage = ["沈砚".to_string()];
         let query = RecallQuery {
@@ -280,7 +423,9 @@ mod tests {
             memory(7, "APPEARANCE", "袖口会自然下滑露出手腕"),
             memory(8, "HABIT", "袖口常滑下去露出手腕"),
             memory(8, "HABIT", "习惯把手机扣在桌上"),
+            memory(3, "HABIT", "习惯把手机扣在桌上"),
             memory(1, "APPEARANCE", "戴眼镜，镜片会被蒸汽糊住"),
+            memory(3, "APPEARANCE", "戴眼镜，镜片会被蒸汽糊住"),
         ];
         let on_stage = ["沈砚".to_string()];
         let query = RecallQuery {
@@ -338,5 +483,86 @@ mod tests {
         assert!(!worn(&memories)
             .iter()
             .any(|detail| detail.contains("帆布包")));
+    }
+
+    #[test]
+    fn wm2b_a_detail_seen_in_one_chapter_is_not_recalled_until_a_second_names_it() {
+        let on_stage = ["沈砚".to_string()];
+        let query = RecallQuery {
+            on_stage: &on_stage,
+            people: &on_stage,
+            text: "",
+        };
+        let once = [memory(1, "OBJECT", "钥匙柄上刻着一只缺耳的猫")];
+        assert!(recall(&once, &query, 40).is_empty());
+        let twice = [
+            memory(1, "OBJECT", "钥匙柄上刻着一只缺耳的猫"),
+            memory(3, "OBJECT", "钥匙柄上刻着一只缺耳的猫"),
+        ];
+        let recalled = recall(&twice, &query, 40);
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0]["chapter"], 3);
+    }
+
+    #[test]
+    fn wm2c_a_relation_weighs_more_than_a_detail_of_the_same_closeness() {
+        let on_stage = ["沈砚".to_string()];
+        let query = RecallQuery {
+            on_stage: &on_stage,
+            people: &on_stage,
+            text: "",
+        };
+        let memories = [
+            memory(1, "RELATION", "林薇信任沈砚"),
+            memory(6, "RELATION", "林薇信任沈砚"),
+            memory(9, "HABIT", "进门先看表"),
+            memory(11, "HABIT", "进门先看表"),
+        ];
+        let recalled = recall(&memories, &query, 40);
+        assert_eq!(recalled[0]["detail"], "林薇信任沈砚");
+        assert_eq!(recalled[0]["memoryType"], "RELATION");
+        assert_eq!(recalled[1]["detail"], "进门先看表");
+        assert_eq!(recalled[1]["memoryType"], "DETAIL");
+    }
+
+    #[test]
+    fn wm2d_the_timeline_is_in_story_order_and_keeps_an_older_named_event() {
+        let events = [
+            WorkEvent {
+                chapter: 1,
+                ordinal: 0,
+                event_id: "event:one".into(),
+                event_type: "LOSS".into(),
+                story_time: Some("1998-07-12".into()),
+                subject: "沈砚".into(),
+                outcome: "沈砚的调职文件被人取走".into(),
+            },
+            WorkEvent {
+                chapter: 2,
+                ordinal: 0,
+                event_id: "event:two".into(),
+                event_type: "REVEAL".into(),
+                story_time: None,
+                subject: "林薇".into(),
+                outcome: "林薇承认自己改过档案".into(),
+            },
+            WorkEvent {
+                chapter: 3,
+                ordinal: 0,
+                event_id: "event:three".into(),
+                event_type: "GAIN".into(),
+                story_time: None,
+                subject: "沈砚".into(),
+                outcome: "沈砚拿到一把铜钥匙".into(),
+            },
+        ];
+        let latest = timeline(&events, 1, "");
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0]["chapterNo"], 3);
+        assert_eq!(latest[0]["eventType"], "GAIN");
+        let named = timeline(&events, 1, "沈砚要查那份调职文件被谁取走");
+        assert_eq!(named.len(), 2);
+        assert_eq!(named[0]["chapterNo"], 1);
+        assert_eq!(named[1]["chapterNo"], 3);
     }
 }

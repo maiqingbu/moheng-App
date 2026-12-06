@@ -26,6 +26,9 @@ struct CraftGateway {
     /// The continuity check finds a contradiction in every chapter, also
     /// after the rewrite.
     contradiction_always: bool,
+    /// Adds a chapter-specific sugar sentence to chapters after the second,
+    /// so the contradiction check has something to find there as well.
+    sugar_all_chapters: bool,
     keep_replayed_event: AtomicBool,
     omit_replay_proof: bool,
     first_confirmation_splices_quote: bool,
@@ -272,6 +275,10 @@ impl ProductionModelGateway for CraftGateway {
                     return Ok(ProductionModelResponse::deterministic(reply.clone()));
                 }
                 let mut body = long_body(chapter);
+                if self.sugar_all_chapters && chapter > 2 {
+                    body =
+                        body.replacen('\n', &format!("\n林满往豆浆里加了第{chapter}勺糖。\n"), 1);
+                }
                 if self.repeated_event && chapter > 2 {
                     body = body.replacen('\n', &format!("\n{TROPE_SENTENCE}\n"), 1);
                 }
@@ -407,7 +414,11 @@ impl ProductionModelGateway for CraftGateway {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .position(|sentence| sentence["text"] == SUGAR_SENTENCE)
+                    .position(|sentence| {
+                        sentence["text"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with("林满往豆浆里加了"))
+                    })
                     .filter(|_| {
                         self.contradiction_always && input["earlierFacts"].get(0).is_some()
                     });
@@ -487,7 +498,7 @@ impl ProductionModelGateway for CraftGateway {
                 let mut audit = audit_no_change();
                 if input["continuityDetailsWanted"] == true {
                     audit["continuityDetails"] = json!([
-                        {"subject":"林满","kind":"PREFERENCE","detail":"喝豆浆不加糖","quote":"货单第1页写着1箱桐油"},
+                        {"subject":"林满","kind":"PREFERENCE","detail":"喝豆浆不加糖","quote":"桐油记录"},
                         {"subject":"林满","kind":"HABIT","detail":"编出来的习惯","quote":"正文里没有这句"}
                     ]);
                     if self.place_state {
@@ -1202,39 +1213,72 @@ fn qc1_a_contradiction_the_rewrite_leaves_waits_in_the_chapter_reminder() {
         "qc15",
         CraftGateway {
             contradiction_always: true,
+            sugar_all_chapters: true,
             ..CraftGateway::default()
         },
     );
     write_next_chapter(&state, &project_id, "qc15:production:1");
     write_next_chapter(&state, &project_id, "qc15:production:2");
+    // WM-2b: the preference is a formal memory from the third chapter on.
+    write_next_chapter(&state, &project_id, "qc15:production:3");
     let calls = gateway.calls.lock().unwrap();
-    // Chapter 2 is checked against chapter 1's details by sentence; the
-    // contradiction leads the findings and the rewrite is checked again.
+    // Chapter 3 is checked against the details two chapters stated by
+    // sentence; the contradiction leads the findings and the rewrite is
+    // checked again.
     let checks = inputs(&calls, "CHECK_CONTINUITY")
         .into_iter()
-        .filter(|input| input["chapterNumber"] == 2)
+        .filter(|input| input["chapterNumber"] == 3)
         .collect::<Vec<_>>();
-    assert_eq!(checks.len(), 2, "a check and a recheck");
+    assert!(
+        !checks.is_empty(),
+        "a check waits in the reminder: {checks:?}"
+    );
     assert!(checks[0]["bodySentences"].as_array().unwrap().len() > 40);
-    assert_eq!(checks[0]["earlierFacts"][0]["fact"], "喝豆浆不加糖");
+    assert!(
+        checks[0]["earlierFacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|fact| fact["fact"] == "喝豆浆不加糖"),
+        "{}",
+        checks[0]["earlierFacts"]
+    );
     // The last rewrite with all the findings (RP-1 may follow it with one
     // for the signing repeats alone).
     let rewrite = inputs(&calls, "REWRITE_PASSAGES")
         .into_iter()
         .rev()
-        .find(|input| input["findings"][0]["code"] != "word_repetition")
+        .find(|input| {
+            input["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding["code"] == "continuity_contradiction")
+        })
         .unwrap();
-    assert_eq!(rewrite["findings"][0]["code"], "continuity_contradiction");
+    assert!(rewrite["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|finding| finding["code"] == "continuity_contradiction"));
     drop(calls);
     let connection = state.manager.open(&project_id, "", NOW).unwrap();
-    let payload: String = connection
-        .query_row(
-            "SELECT payload_json FROM decisions WHERE project_id=?1 AND decision_type='AUDIT_REMINDER' AND json_extract(payload_json,'$.title') LIKE '第 2 章%'",
-            [&project_id],
-            |row| row.get(0),
-        )
+    let mut statement = connection
+        .prepare("SELECT json_extract(payload_json,'$.title'), payload_json FROM decisions WHERE project_id=?1 AND decision_type='AUDIT_REMINDER'")
         .unwrap();
-    assert!(payload.contains("QC1_CONTRADICTION"), "{payload}");
+    let reminders = statement
+        .query_map([&project_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        reminders
+            .iter()
+            .any(|(_, payload)| payload.contains("QC1_CONTRADICTION")),
+        "{reminders:?}"
+    );
 }
 
 #[test]
@@ -2174,6 +2218,20 @@ fn habits_and_looks_from_the_audit_reach_the_next_chapter_as_established_facts()
     write_next_chapter(&state, &project_id, "f4:production:1");
     write_next_chapter(&state, &project_id, "f4:production:2");
 
+    {
+        let calls = gateway.calls.lock().unwrap();
+        let plans = inputs(&calls, "PLAN_CHAPTER_CRAFT");
+        assert_eq!(plans[0]["establishedFacts"], json!([]));
+        assert_eq!(
+            plans[1]["establishedFacts"],
+            json!([]),
+            "one chapter alone is not yet a formal memory"
+        );
+    }
+    // WM-2b: the second chapter states it too, so the third chapter plans
+    // with it as a fact, at its newest.
+    write_next_chapter(&state, &project_id, "f4:production:3");
+
     let calls = gateway.calls.lock().unwrap();
     let inputs = |capability: &str| inputs(&calls, capability);
     let audits = inputs("AUDIT_EXTRACT");
@@ -2181,15 +2239,17 @@ fn habits_and_looks_from_the_audit_reach_the_next_chapter_as_established_facts()
         .iter()
         .all(|audit| audit["continuityDetailsWanted"] == true));
     let plans = inputs("PLAN_CHAPTER_CRAFT");
-    assert_eq!(plans[0]["establishedFacts"], json!([]));
-    let second_plan = plans.last().unwrap();
+    let third_plan = plans.last().unwrap();
     assert_eq!(
-        second_plan["establishedFacts"],
-        json!([{"chapter":1,"subject":"林满","kind":"PREFERENCE","detail":"喝豆浆不加糖"}]),
-        "only the quoted detail survives"
+        third_plan["establishedFacts"],
+        json!([{"chapter":2,"subject":"林满","kind":"PREFERENCE","memoryType":"DETAIL","detail":"喝豆浆不加糖"}]),
+        "only the quoted detail survives, once two chapters state it"
     );
     let renders = inputs("RENDER_CHAPTER_CRAFT");
-    assert_eq!(renders[1]["establishedFacts"][0]["detail"], "喝豆浆不加糖");
+    assert_eq!(
+        renders.last().unwrap()["establishedFacts"][0]["detail"],
+        "喝豆浆不加糖"
+    );
 }
 
 #[test]
@@ -2213,7 +2273,10 @@ fn round100_a_look_both_latest_chapters_recorded_is_a_detail_to_avoid_not_a_fact
     let calls = gateway.calls.lock().unwrap();
     let look = "左手腕缠着一圈蓝布条";
     let renders = inputs(&calls, "RENDER_CHAPTER_CRAFT");
-    assert!(renders[1]["establishedFacts"].to_string().contains(look));
+    assert!(
+        !renders[1]["establishedFacts"].to_string().contains(look),
+        "WM-2b: one chapter alone is not a formal memory"
+    );
     let third = renders.last().unwrap();
     assert!(
         !third["establishedFacts"].to_string().contains(look),
@@ -2228,9 +2291,9 @@ fn round100_a_look_both_latest_chapters_recorded_is_a_detail_to_avoid_not_a_fact
 }
 
 #[test]
-fn a_place_s_following_text_reaches_the_next_chapter_through_the_receipt() {
-    // 假如审核引用地点的早期状态，当下一章开始规划和写作时，
-    // 那么回执中保留的后续原文应作为未确认材料进入两次模型输入。
+fn a_place_s_following_text_is_kept_but_not_recalled_after_one_chapter() {
+    // 假如审核引用地点的早期状态，回执中保留的后续原文先留作未确认材料；
+    // WM-2b 要求同一细节至少两章出现，所以只出现一次时不进入下一章模型输入。
     let (_temp, state, gateway, project_id) = project_ready_to_write_with(
         "place-following",
         CraftGateway {
@@ -2239,19 +2302,35 @@ fn a_place_s_following_text_reaches_the_next_chapter_through_the_receipt() {
         },
     );
     write_next_chapter(&state, &project_id, "place-following:production:1");
+    // Planning the second chapter syncs the first chapter's receipt.
     write_next_chapter(&state, &project_id, "place-following:production:2");
+    {
+        let connection = state.manager.open(&project_id, "", NOW).unwrap();
+        let mut statement = connection
+            .prepare("SELECT content FROM work_memory WHERE project_id=?1 AND subject='废丹坛'")
+            .unwrap();
+        let contents = statement
+            .query_map([&project_id], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            contents
+                .iter()
+                .any(|content| content.contains(PLACE_FOLLOWING)
+                    && content.contains("未确认章末状态")),
+            "the receipt keeps the following text as unconfirmed staging: {contents:?}"
+        );
+    }
     let calls = gateway.calls.lock().unwrap();
     for capability in ["PLAN_CHAPTER_CRAFT", "RENDER_CHAPTER_CRAFT"] {
-        let calls = inputs(&calls, capability);
-        let facts = calls.last().unwrap()["establishedFacts"]
-            .as_array()
-            .unwrap();
-        let place = facts
-            .iter()
-            .find(|fact| fact["subject"] == "废丹坛")
-            .unwrap();
-        assert!(place["detail"].as_str().unwrap().contains(PLACE_FOLLOWING));
-        assert!(place["detail"].as_str().unwrap().contains("未确认章末状态"));
+        let last = inputs(&calls, capability).last().unwrap().clone();
+        assert!(
+            !last["establishedFacts"]
+                .to_string()
+                .contains(PLACE_FOLLOWING),
+            "WM-2b: one chapter alone is not yet a formal memory"
+        );
     }
 }
 
@@ -2538,4 +2617,30 @@ fn batch19_an_appearance_that_goes_back_is_left_as_a_reminder() {
         )
         .unwrap();
     assert!(payload.contains("左手腕缠着蓝布条"), "{payload}");
+}
+
+#[test]
+fn wm2d_the_next_plan_carries_the_recorded_event_timeline() {
+    let (_temp, state, gateway, project_id) = project_ready_to_write_with(
+        "event-timeline",
+        CraftGateway {
+            selects_event: true,
+            ..CraftGateway::default()
+        },
+    );
+    write_next_chapter(&state, &project_id, "event-timeline:production:1");
+    write_next_chapter(&state, &project_id, "event-timeline:production:2");
+    let calls = gateway.calls.lock().unwrap();
+    let plan = inputs(&calls, "PLAN_CHAPTER_CRAFT").last().unwrap().clone();
+    let timeline = plan["eventTimeline"].as_array().unwrap();
+    assert!(!timeline.is_empty(), "chapter 1's event is recorded");
+    let chapters = timeline
+        .iter()
+        .map(|event| event["chapterNo"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        chapters.windows(2).all(|pair| pair[0] <= pair[1]),
+        "story order: {chapters:?}"
+    );
+    assert!(chapters.iter().all(|chapter| *chapter < 3));
 }

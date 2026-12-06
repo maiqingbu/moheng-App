@@ -7161,6 +7161,10 @@ fn execute_volume_lifecycle_command(
         .manager
         .open(project_id, "", requested_at)
         .map_err(|error| error.to_string())?;
+    // VD-2 (§7.2): the handoff's direction is planned before the handoff
+    // commits, so the new BookPlan and the next volume's intent/route go into
+    // that one commit instead of two later direction commits.
+    let mut volume_direction = Value::Null;
     let result = match command_type {
         "volume_replan_route" => {
             let volume_id = required_string(payload, "volumeId")?;
@@ -7215,9 +7219,8 @@ fn execute_volume_lifecycle_command(
                 now: requested_at.into(),
             },
         )?,
-        "volume_handoff" => crate::volume_lifecycle::VolumeLifecycleOwner::handoff_next_volume(
-            &handle,
-            crate::volume_lifecycle::NextVolumeHandoffRequest {
+        "volume_handoff" => {
+            let request = crate::volume_lifecycle::NextVolumeHandoffRequest {
                 project_id: project_id.into(),
                 current_volume_id: required_string(payload, "currentVolumeId")?.into(),
                 next_volume_id: required_string(payload, "nextVolumeId")?.into(),
@@ -7238,26 +7241,33 @@ fn execute_volume_lifecycle_command(
                     .and_then(Value::as_i64)
                     .ok_or_else(|| "IPC_INVALID:payload.targetWords".to_string())?,
                 now: requested_at.into(),
-            },
-        )?,
+            };
+            match crate::volume_lifecycle::VolumeLifecycleOwner::handoff_replay(&handle, &request)?
+            {
+                Some(replayed) => replayed,
+                None => {
+                    let direction = plan_next_volume_direction(
+                        state,
+                        &handle,
+                        project_id,
+                        &request,
+                        command_id,
+                        idempotency_key,
+                        requested_at,
+                    );
+                    let handoff = crate::volume_lifecycle::VolumeLifecycleOwner::
+                        handoff_next_volume_with_direction(&handle, request, direction)?;
+                    volume_direction = handoff
+                        .get("directionStatus")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    handoff
+                }
+            }
+        }
         _ => return Err("B09_UNSUPPORTED_LIFECYCLE_COMMAND".into()),
     };
     drop(handle);
-    // VD-2: a volume that opens is planned from what the one before did.
-    let volume_direction = match command_type {
-        // The handoff is committed: planning the volume only improves it,
-        // so a failure is reported, never the command's.
-        "volume_handoff" if result.get("replayed") != Some(&json!(true)) => direct_volume(
-            state,
-            project_id,
-            required_string(payload, "nextVolumeId")?,
-            command_id,
-            idempotency_key,
-            requested_at,
-        )
-        .unwrap_or_else(|error| json!({"status":"FAILED","error":error})),
-        _ => Value::Null,
-    };
     Ok(json!({
         "volumeDirection": volume_direction,
         "commandId": command_id,
@@ -7273,6 +7283,83 @@ fn execute_volume_lifecycle_command(
         "afterRevision": result.get("projectRevision"),
         "result": result,
     }))
+}
+
+/// VD-2 (§7.2): plans the next volume's direction before its handoff commits.
+/// A gateway that plans no directions, or any failure, leaves the template so
+/// the handoff itself still succeeds.
+fn plan_next_volume_direction(
+    state: &KernelState,
+    connection: &libsql_rusqlite::Connection,
+    project_id: &str,
+    request: &crate::volume_lifecycle::NextVolumeHandoffRequest,
+    command_id: &str,
+    idempotency_key: &str,
+    requested_at: &str,
+) -> crate::volume_lifecycle::NextVolumeDirection {
+    if !state.production_gateway.plans_book_direction() {
+        return crate::volume_lifecycle::NextVolumeDirection::default();
+    }
+    let Ok(Some(current)) =
+        crate::repositories::volume_lifecycle::VolumeLifecycleRepository::volume_metadata(
+            connection,
+            project_id,
+            &request.current_volume_id,
+        )
+    else {
+        return crate::volume_lifecycle::NextVolumeDirection::default();
+    };
+    let volume_no = current.volume_no + 1;
+    // A previous attempt may have written the direction and then failed the
+    // handoff; its seed is authoritative, so the model is not asked again.
+    let staged = crate::repositories::narrative::NarrativeRepository::canonical_project_head_ref(
+        connection, project_id, "BookPlan",
+    )
+    .ok()
+    .flatten()
+    .and_then(|reference| {
+        crate::repositories::narrative::NarrativeRepository::artifact_payload_by_ref(
+            connection, project_id, &reference,
+        )
+        .ok()
+        .flatten()
+    })
+    .is_some_and(|plan| {
+        crate::planning::volume_seeds(&plan, volume_no).any(|seed| {
+            seed["stages"]
+                .as_array()
+                .is_some_and(|stages| !stages.is_empty())
+        })
+    });
+    if staged {
+        return crate::volume_lifecycle::NextVolumeDirection::default();
+    }
+    match crate::book_direction::plan_volume_for(
+        connection,
+        state.production_gateway.as_ref(),
+        project_id,
+        crate::book_direction::VolumeSpec {
+            volume_id: &request.next_volume_id,
+            volume_no,
+            chapter_start: request.chapter_start,
+            chapter_end: request.chapter_end,
+            book_id: &current.book_id,
+        },
+        (command_id, idempotency_key, requested_at),
+    ) {
+        Ok(planned) => crate::volume_lifecycle::NextVolumeDirection {
+            book_plan: planned.direction,
+            model_run_id: planned.model_run_id,
+            reminder: planned.reminder,
+        },
+        Err(error) => crate::volume_lifecycle::NextVolumeDirection {
+            reminder: crate::book_direction::volume_reminder(
+                project_id, volume_no, command_id, &error,
+            )
+            .ok(),
+            ..Default::default()
+        },
+    }
 }
 
 /// VD-2 (VOLUME_DIRECTION_DESIGN §7): plans volume `volume_id` once it is

@@ -301,26 +301,26 @@ PLAN_CHAPTER_CRAFT 的输入新增 `volumeDirection`（参考信息，不进硬�
   - 检查用 `volume_problems`：先查不写章表、`description` 不为空，其余与第一卷共用 `stage_problems`。
   - 与 PLAN_BOOK_DIRECTION 共用 `run_direction`，同样是两轮反馈加宽松放行。
 - `book_direction::with_volume_seed`：只替换这一卷的种子，阶段编号为 `stage:卷号:N`。
-- `commands::direct_volume`：`volume_handoff` 提交之后、并且不是重放时执行。生成成功的话，按顺序做三件事：
-  1. 提交一个新版本的全书规划，依赖上一个版本；
-  2. 用 `planning_create_volume_intent` 重新编译这一卷的意图；
-  3. 用 `planning_create_volume_plan` 重新编译这一卷的任务路线。
-
-  新的意图和路线会替换 B09 换卷时编译的那一版。生成失败时，只提交一条“第 N 卷方向没有生成”的规划提醒。命令结果里的 `volumeDirection` 是 `PLANNED`、`TEMPLATE` 或 null（确定性网关）。
-- **出错时**：`direct_volume` 出错不会让 `volume_handoff` 失败，因为换卷已经提交了。结果里的 `volumeDirection` 会记成 `{"status":"FAILED","error":…}`。重试换卷会走重放，不会再规划这一卷，需要负责人看到这个状态后另行处理（欠账）。
-- **欠账**：
-  - 全书规划的新版本直接经 `CommitService` 提交，没有走通用规划提交路径上的那些检查（比如签约是否过期）。
-  - 每次换卷，意图和路线会先由 B09 编译一版，再由 VD-2 编译一版，多出两次提交。
-  - 等以后把方向挪到换卷编译之前（按 §7.2 的原设计）时，这几项一起解决。
-- **偏离 §7.2 的地方**：没有把换卷那次原子提交拆开，而是在它之后另做提交。中途失败时，会停在“换卷完成、方向未更新”的状态，这和现在的行为一样，可以继续写下去。
+- `book_direction::plan_volume_for`：和 `plan_volume` 同一套输入与检查，但卷号、章节范围、`bookId` 由调用方传入，因此可以在换卷提交之前、下一卷的行还不存在时规划。
+- `commands::execute_volume_lifecycle_command` 的 `volume_handoff` 分支（按 §7.2 的原设计）：
+  1. 先查重放；已提交过就直接返回，不再调用模型；
+  2. 调用 `plan_volume_for` 规划下一卷方向（模型调用在提交换卷之前完成）；
+  3. `VolumeLifecycleOwner::handoff_next_volume_with_direction` 提交换卷。若方向已生成，`commit_direction_book_plan` 先用常规检查（当前签约、`validate_book_plan_change`、r1 契约、谜题增量）提交一个新版本的全书规划，再让 B09 用 `planning::compile_volume_intent_from_authority` / `compile_volume_plan_from_authority` 从该版本的种子编译意图和路线，上一卷未完成的任务照旧追加。
+  - 种子没有阶段、或权威编译失败时退回 B09 的模板，并在同一次换卷提交里留下提醒。
+  - 每次换卷只有两次提交：方向的书规划，再是换卷本身；不再出现“模板路线 + VD-2 重编译”的重复提交。
+- `commands::direct_volume`：保留为“卷已打开、方向失败后重试”的入口（`volume_retry_direction`），不再由换卷自动调用；重试时若发现已有该卷的种子，也不会再问一次模型。
+- 命令结果里的 `volumeDirection` 由换卷返回的 `directionStatus` 决定：`PLANNED`、`TEMPLATE` 或 null（确定性网关）。
+- **已关闭的欠账**：新版全书规划已走常规检查；换卷多出的两次提交已消除；方向失败后的补救入口是 `volume_retry_direction`。
 
 ### 7.5 验收
 
-十章验收碰不到换卷。`tests/b2_red_behavior.rs` 的两条 `vd2_*` 测试先插入第二卷，再调用 `direct_volume`：
-- 一条检查第二卷的种子、意图和路线都跟着新阶段走；
-- 一条检查写章表时退回并留下提醒。
+十章验收碰不到换卷。`tests/b2_red_behavior.rs` 的 `vd2_*` 测试覆盖：
+- 第二卷的种子、意图和路线都跟着新阶段走；
+- 写章表时退回并留下提醒；
+- 签约输入变化时不提交方向；
+- 卷已打开后的重试。
 
-真实的换卷验收，等以后做“把第一卷章数临时调小”的专项验收时再跑。
+长篇换卷专项验收 `vd2_a_finished_volume_hands_off_with_one_commit_and_a_planned_direction`：第一卷任务全部满足并关闭后换卷，断言方向为 `PLANNED`、全书规划正好升一版、整次换卷只增加两个修订（方向书规划 + 换卷），第二卷路线来自新种子的 9 个必做步骤。
 
 
 ## 8. 补记（2026-11-02）

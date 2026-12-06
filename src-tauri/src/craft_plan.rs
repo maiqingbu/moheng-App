@@ -998,6 +998,8 @@ struct CraftPlanning {
     established_facts: Vec<Value>,
     /// WM-2a: the owner's corrections.
     corrections: Vec<Value>,
+    /// WM-2d: the recorded events this chapter must not plan as new.
+    event_timeline: Vec<Value>,
 }
 
 /// WM-1: the established facts for a chapter, recalled from the work's
@@ -1229,6 +1231,16 @@ impl ChapterPlanner {
         if let Some(direction) = direction.as_mut() {
             direction["lastAppearances"] = last_appearances(&prior, &bible);
         }
+        // WM-2d: what this chapter's stage and previous craft already name,
+        // so the timeline can keep an older event that must not happen again.
+        let focus = format!(
+            "{}{}",
+            direction.as_ref().map(Value::to_string).unwrap_or_default(),
+            prior
+                .last()
+                .map(|(_, craft)| craft.to_string())
+                .unwrap_or_default()
+        );
         Ok(Self {
             craft: Some(CraftPlanning {
                 corrections: owner_corrections(connection, project_id)?,
@@ -1243,6 +1255,10 @@ impl ChapterPlanner {
                     prior.last().map_or(&Value::Null, |(_, craft)| craft),
                     &[],
                 ),
+                event_timeline: crate::repositories::ops::event_timeline(
+                    connection, project_id, chapter_id, 40, &focus,
+                )
+                .map_err(|error| error.to_string())?,
             }),
             direction,
             chapter,
@@ -1272,6 +1288,9 @@ impl ChapterPlanner {
             input["storyBible"] = craft.bible.clone();
             input["creationLedger"] = prompt_ledger(&craft.ledger);
             input["establishedFacts"] = json!(craft.established_facts);
+            if !craft.event_timeline.is_empty() {
+                input["eventTimeline"] = json!(craft.event_timeline);
+            }
             input["chapterNumber"] = json!(self.chapter);
             if !craft.corrections.is_empty() {
                 input["ownerCorrections"] = json!(craft.corrections);
@@ -1438,5 +1457,29 @@ mod tests {
             shared_thing_outside_places("他抬起头，推开门", "她抬起头，推开门", &names, &[]),
             None
         );
+    }
+
+    #[test]
+    fn wm2c_the_story_bible_reaches_a_chapter_far_into_the_book() {
+        // World rules and identity live in the story bible, which every
+        // planning request carries whole, so neither decays with distance.
+        let planner = ChapterPlanner {
+            craft: Some(CraftPlanning {
+                bible: json!({"world":{"rule":"能力每次使用都会失去一段记忆"}}),
+                ledger: json!({}),
+                established_facts: Vec::new(),
+                corrections: Vec::new(),
+                event_timeline: Vec::new(),
+            }),
+            direction: None,
+            chapter: 800,
+        };
+        let mut input = json!({});
+        planner.extend_input(&mut input);
+        assert_eq!(
+            input["storyBible"]["world"]["rule"],
+            "能力每次使用都会失去一段记忆"
+        );
+        assert_eq!(input["chapterNumber"], 800);
     }
 }

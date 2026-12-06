@@ -1346,6 +1346,36 @@ fn run_direction(
     )
 }
 
+/// The volume to plan. §7.2 plans the next volume before the handoff creates
+/// its row, so its metadata is passed in rather than read from the database.
+pub struct VolumeSpec<'a> {
+    pub volume_id: &'a str,
+    pub volume_no: i64,
+    pub chapter_start: i64,
+    pub chapter_end: i64,
+    pub book_id: &'a str,
+}
+
+/// The reminder that volume `volume_no` kept the template because its
+/// direction could not be planned.
+pub fn volume_reminder(
+    project_id: &str,
+    volume_no: i64,
+    command_id: &str,
+    reason: &str,
+) -> Result<Value, String> {
+    template_reminder(
+        command_id,
+        project_id,
+        (
+            "vd2-volume-reminder",
+            &format!("第 {volume_no} 卷方向"),
+            &format!("第 {volume_no} 卷方向没有生成，这一卷没有阶段目标"),
+        ),
+        reason,
+    )
+}
+
 /// VD-2: plans volume `volume_id` when it opens, from the book plan and what
 /// the volume before it did. The direction is the book plan with the
 /// volume's seed replaced; a direction that still fails, or a failed run,
@@ -1357,14 +1387,39 @@ pub fn plan_volume(
     volume_id: &str,
     (command_id, idempotency_key, now): (&str, &str, &str),
 ) -> Result<Planned, String> {
+    use crate::repositories::volume_lifecycle::VolumeLifecycleRepository;
+    let volume = VolumeLifecycleRepository::volume_metadata(connection, project_id, volume_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "VOLUME_NOT_FOUND".to_string())?;
+    plan_volume_for(
+        connection,
+        gateway,
+        project_id,
+        VolumeSpec {
+            volume_id,
+            volume_no: volume.volume_no,
+            chapter_start: volume.chapter_start,
+            chapter_end: volume.chapter_end,
+            book_id: &volume.book_id,
+        },
+        (command_id, idempotency_key, now),
+    )
+}
+
+/// VD-2: plans `volume` from the book plan and what the volume before it did,
+/// whether or not the volume's row exists yet.
+pub fn plan_volume_for(
+    connection: &Connection,
+    gateway: &dyn ProductionModelGateway,
+    project_id: &str,
+    volume: VolumeSpec<'_>,
+    (command_id, idempotency_key, now): (&str, &str, &str),
+) -> Result<Planned, String> {
     use crate::repositories::narrative::NarrativeRepository;
     use crate::repositories::volume_lifecycle::VolumeLifecycleRepository;
     if !gateway.plans_book_direction() {
         return Ok(Planned::default());
     }
-    let volume = VolumeLifecycleRepository::volume_metadata(connection, project_id, volume_id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "VOLUME_NOT_FOUND".to_string())?;
     let book_plan =
         NarrativeRepository::canonical_project_head_ref(connection, project_id, "BookPlan")
             .and_then(|reference| {
@@ -1395,7 +1450,7 @@ pub fn plan_volume(
     if let Some(previous_id) = VolumeLifecycleRepository::volume_id_by_number(
         connection,
         project_id,
-        &volume.book_id,
+        volume.book_id,
         previous_number,
     )
     .map_err(|error| error.to_string())?
@@ -1460,14 +1515,10 @@ pub fn plan_volume(
             reminder: None,
         },
         Err(reason) => Planned {
-            reminder: Some(template_reminder(
-                command_id,
+            reminder: Some(volume_reminder(
                 project_id,
-                (
-                    "vd2-volume-reminder",
-                    &format!("第 {} 卷方向", volume.volume_no),
-                    &format!("第 {} 卷方向没有生成，这一卷没有阶段目标", volume.volume_no),
-                ),
+                volume.volume_no,
+                command_id,
                 &reason,
             )?),
             ..Planned::default()

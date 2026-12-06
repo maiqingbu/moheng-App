@@ -2176,6 +2176,49 @@ fn chapter_history_before(
     })
 }
 
+/// WM-2d: the recorded events before `chapter_id`, in story order, bounded to
+/// the latest `limit` plus any older event `focus` names. `focus` is the
+/// volume direction and the previous chapter's craft text.
+pub fn event_timeline(
+    connection: &Connection,
+    project_id: &str,
+    chapter_id: &str,
+    limit: usize,
+    focus: &str,
+) -> Result<Vec<serde_json::Value>, OpsError> {
+    let mut statement = connection.prepare(
+        "SELECT c.chapter_no, e.event_ordinal, e.event_id, e.event_type, e.story_time, \
+           COALESCE((SELECT en.canonical_name FROM canon_entities en WHERE en.project_id=e.project_id \
+                     AND en.entity_id=e.subject_id LIMIT 1),'') AS subject, \
+           COALESCE(json_extract(e.payload_json,'$.event.outcomeQuote'), \
+                    (SELECT x.quote FROM canon_evidence x WHERE x.project_id=e.project_id \
+                     AND x.event_id=e.event_id AND x.quote IS NOT NULL AND length(x.quote)>0 \
+                     ORDER BY x.range_start, x.evidence_id LIMIT 1),'') AS outcome \
+         FROM canon_events e JOIN chapters c ON c.project_id=e.project_id AND c.chapter_id=e.chapter_id \
+         WHERE e.project_id=?1 \
+           AND c.chapter_no < (SELECT chapter_no FROM chapters WHERE project_id=?1 AND chapter_id=?2) \
+           AND COALESCE(json_extract(e.payload_json,'$.event.eventTypeSource'),'')<>'fallback_fact' \
+         ORDER BY c.chapter_no DESC, e.event_ordinal DESC, e.event_id DESC LIMIT 5000",
+    )?;
+    let events = statement
+        .query_map(libsql_rusqlite::params![project_id, chapter_id], |row| {
+            Ok(crate::work_memory::WorkEvent {
+                chapter: row.get(0)?,
+                ordinal: row.get(1)?,
+                event_id: row.get(2)?,
+                event_type: row.get(3)?,
+                story_time: row.get(4)?,
+                subject: row.get(5)?,
+                outcome: row.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|event| !event.outcome.trim().is_empty() && event.outcome.chars().count() <= 180)
+        .collect::<Vec<_>>();
+    Ok(crate::work_memory::timeline(&events, limit, focus))
+}
+
 /// QC-1: the chapter number each fact, relation or knowledge item among
 /// `ids` was recorded in, for trimming a context oldest first.
 pub fn source_chapter_numbers(

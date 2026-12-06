@@ -2596,6 +2596,136 @@ fn approved_story_promise(state: &KernelState, project_id: &str) -> Value {
     current_book_plan_payload(state, project_id).2["storyPromise"].clone()
 }
 
+/// §7.5 长篇换卷专项验收：第一卷跑到头后换卷，方向在换卷提交前生成，
+/// 全书规划、意图、路线与卷行在同一次提交里落库（不再多出两次提交）。
+#[test]
+fn vd2_a_finished_volume_hands_off_with_one_commit_and_a_planned_direction() {
+    let (state, _temp, _gateway) = state_with(true, false);
+    let (project_id, _) = create_approved_book_plan(&state);
+    let volumes =
+        query_volume_list_impl(&state, json!({"projectId":project_id,"pageSize":20})).unwrap();
+    let volume_id = volumes["items"][0]["id"].as_str().unwrap().to_string();
+    command(
+        &state,
+        &project_id,
+        "vd2-handoff:intent",
+        "planning_create_volume_intent",
+        json!({"volumeId":volume_id}),
+    );
+    command(
+        &state,
+        &project_id,
+        "vd2-handoff:route",
+        "planning_create_volume_plan",
+        json!({"volumeId":volume_id}),
+    );
+    let route = query_plan_route_impl(&state, json!({"projectId":project_id,"volumeId":volume_id}))
+        .expect("volume 1 route");
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    for task in route["tasks"].as_array().unwrap() {
+        let task_id = task["taskId"].as_str().unwrap();
+        connection
+            .execute(
+                "INSERT INTO state_deltas(state_id,project_id,state_type,value_json,chapter_id,payload_json,created_at,updated_at)
+                 VALUES (?1,?2,'volume.task.progress',?3,(SELECT chapter_id FROM chapters WHERE project_id=?2 ORDER BY chapter_no LIMIT 1),'{}',?4,?4)",
+                libsql_rusqlite::params![
+                    task_id,
+                    project_id,
+                    json!({"taskId":task_id,"status":"SATISFIED"}).to_string(),
+                    NOW
+                ],
+            )
+            .unwrap();
+    }
+    let (_, chapter_end): (String, i64) = connection
+        .query_row(
+            "SELECT book_id, chapter_end FROM volumes WHERE project_id=?1 AND volume_id=?2",
+            libsql_rusqlite::params![project_id, volume_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    // The handoff evidence hangs off a chapter of this volume. Keep it out of
+    // the three opening chapters: adding evidence there changes the signing
+    // binding and makes the receipt stale.
+    let chapter_id = format!("chapter:vd2-handoff:{}", chapter_end);
+    connection
+        .execute(
+            "INSERT INTO chapters(chapter_id,project_id,volume_id,chapter_no,title,importance_class,status,word_count,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?6,'NORMAL','PLANNED',0,?5,?5)",
+            libsql_rusqlite::params![
+                chapter_id,
+                project_id,
+                volume_id,
+                chapter_end,
+                NOW,
+                format!("第{chapter_end}章")
+            ],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO canon_evidence(evidence_id,project_id,final_chapter_id,source_artifact_id,source_version,evidence_type,created_at)
+             VALUES ('evidence:vd2-handoff:1',?1,?2,?3,1,'ROUTE_INPUT',?4)",
+            libsql_rusqlite::params![
+                project_id,
+                chapter_id,
+                format!("plan:volumeplan:{volume_id}"),
+                NOW
+            ],
+        )
+        .unwrap();
+    drop(connection);
+
+    command(
+        &state,
+        &project_id,
+        "vd2-handoff:close",
+        "volume_close",
+        json!({"volumeId":volume_id,"reason":"第一卷跑到头"}),
+    );
+    let before_book_version = current_book_plan_payload(&state, &project_id).1;
+    let before_revision = revision(&state, &project_id);
+    let next_volume_id = "vol:2d2d2d2d2d2d2d2d2d2d2d2d";
+    let handoff = command(
+        &state,
+        &project_id,
+        "vd2-handoff:to-two",
+        "volume_handoff",
+        json!({
+            "currentVolumeId":volume_id,"nextVolumeId":next_volume_id,"title":"第二卷",
+            "chapterStart":chapter_end + 1,"chapterEnd":chapter_end + 30,"targetWords":90_000
+        }),
+    );
+    assert_eq!(handoff["volumeDirection"], "PLANNED");
+    // §7.2: the direction's BookPlan, then the handoff. No second route
+    // compile and no third direction commit.
+    assert_eq!(revision(&state, &project_id), before_revision + 2);
+    let (_, after_book_version, book_plan) = current_book_plan_payload(&state, &project_id);
+    assert_eq!(after_book_version, before_book_version + 1);
+    let seed = book_plan["volumeIntentSeeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|seed| seed["seedId"] == "volume-2")
+        .expect("volume 2 seed");
+    assert_eq!(seed["description"], "林舟离开县城，去府城追查账本的来路");
+    assert!(!seed["stages"].as_array().unwrap().is_empty());
+    let route = query_plan_route_impl(
+        &state,
+        json!({"projectId":project_id,"volumeId":next_volume_id}),
+    )
+    .expect("volume 2 route");
+    let required = route["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| task["class"] == "REQUIRED")
+        .map(|task| task["objective"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(required.len(), 9, "{required:?}");
+    assert_eq!(required[..3], ["先找线人", "再查底册", "最后对质"]);
+}
+
 #[test]
 fn an_opening_audit_that_records_nothing_is_asked_again_so_signing_can_read_the_chapter() {
     // Real run round 19: chapter 2's audit reported no change and signing

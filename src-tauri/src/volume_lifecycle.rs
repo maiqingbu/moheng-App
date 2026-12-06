@@ -61,6 +61,16 @@ pub struct NextVolumeHandoffRequest {
     pub now: String,
 }
 
+/// The next volume's direction, planned before its handoff commits (§7.2):
+/// the new approved BookPlan with this volume's seed, the run that wrote it,
+/// or the reminder that the template stays.
+#[derive(Default)]
+pub struct NextVolumeDirection {
+    pub book_plan: Option<Value>,
+    pub model_run_id: Option<String>,
+    pub reminder: Option<Value>,
+}
+
 pub struct VolumeLifecycleOwner;
 
 #[derive(Debug, Clone)]
@@ -134,6 +144,8 @@ fn lifecycle_commit_bundle(
     domain: &str,
     request_digest: &str,
     artifacts: Vec<ArtifactEnvelope>,
+    obligation_delta: Option<Vec<Value>>,
+    decision_updates: Vec<Value>,
 ) -> Result<CommitBundle, String> {
     let artifact_refs = artifacts.iter().map(artifact_ref).collect::<Vec<_>>();
     let heads = artifacts
@@ -153,7 +165,7 @@ fn lifecycle_commit_bundle(
         artifact_refs: Some(artifact_refs),
         payload: Some(receipt_payload),
     };
-    Ok(CommitBundle {
+    let mut bundle = CommitBundle {
         commit_id: format!("commit:{command_id}"),
         project_id: project_id.into(),
         command_id: command_id.into(),
@@ -174,7 +186,18 @@ fn lifecycle_commit_bundle(
         reader_desire_delta: None,
         gate_certificates: None,
         receipt_draft: Some(receipt_draft),
-    })
+    };
+    if let Some(delta) = obligation_delta {
+        bundle.obligation_delta =
+            Some(serde_json::from_value(Value::Array(delta)).map_err(|error| error.to_string())?);
+    }
+    if !decision_updates.is_empty() {
+        bundle.decision_updates = Some(
+            serde_json::from_value(Value::Array(decision_updates))
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(bundle)
 }
 
 /// B09's semantic adapter for B12 planning targets.  This validates the
@@ -487,42 +510,84 @@ impl VolumeLifecycleOwner {
         connection: &Connection,
         request: NextVolumeHandoffRequest,
     ) -> Result<Value, String> {
-        if request.title.trim().is_empty() {
-            return Err("NEXT_VOLUME_TITLE_REQUIRED".into());
-        }
-        if request.chapter_start <= 0 || request.chapter_end < request.chapter_start {
-            return Err("NEXT_VOLUME_CHAPTER_RANGE_INVALID".into());
-        }
-        let request_digest = sha256_canonical(&json!({
-            "projectId": request.project_id,
-            "currentVolumeId": request.current_volume_id,
-            "nextVolumeId": request.next_volume_id,
-            "expectedRevision": request.expected_revision,
-            "commandId": request.command_id,
-            "idempotencyKey": request.idempotency_key,
-            "title": request.title,
-            "chapterStart": request.chapter_start,
-            "chapterEnd": request.chapter_end,
-            "targetWords": request.target_words,
-        }))
-        .map_err(|error| error.to_string())?;
-        const DOMAIN: &str = "B09_VOLUME_HANDOFF";
-        if let Some(receipt) = existing_lifecycle_receipt(
+        Self::handoff_next_volume_with_direction(
             connection,
-            &request.project_id,
-            &request.idempotency_key,
-            DOMAIN,
-            &request_digest,
-        )? {
-            return Ok(json!({
-                "replayed": true,
-                "eligibility": "ELIGIBLE",
-                "projectRevision": receipt.after_revision,
-                "receiptId": receipt.receipt_id,
-            }));
-        }
-        apply_next_volume_handoff(connection, &request, &request_digest)
+            request,
+            NextVolumeDirection::default(),
+        )
     }
+
+    /// VD-2 (§7.2): the handoff carries the direction planned before it, so the
+    /// new BookPlan, the next volume's intent/route and the volume row commit
+    /// together instead of in separate commits after the handoff.
+    pub fn handoff_next_volume_with_direction(
+        connection: &Connection,
+        request: NextVolumeHandoffRequest,
+        direction: NextVolumeDirection,
+    ) -> Result<Value, String> {
+        let request_digest = handoff_request_digest(&request)?;
+        if let Some(replayed) = handoff_replayed(connection, &request, &request_digest)? {
+            return Ok(replayed);
+        }
+        apply_next_volume_handoff(connection, &request, &request_digest, direction)
+    }
+
+    /// The handoff's replay, if it already committed. Lets the caller plan the
+    /// next volume's direction only for a handoff that will actually run.
+    pub fn handoff_replay(
+        connection: &Connection,
+        request: &NextVolumeHandoffRequest,
+    ) -> Result<Option<Value>, String> {
+        let request_digest = handoff_request_digest(request)?;
+        handoff_replayed(connection, request, &request_digest)
+    }
+}
+
+const HANDOFF_DOMAIN: &str = "B09_VOLUME_HANDOFF";
+
+fn handoff_request_digest(request: &NextVolumeHandoffRequest) -> Result<String, String> {
+    if request.title.trim().is_empty() {
+        return Err("NEXT_VOLUME_TITLE_REQUIRED".into());
+    }
+    if request.chapter_start <= 0 || request.chapter_end < request.chapter_start {
+        return Err("NEXT_VOLUME_CHAPTER_RANGE_INVALID".into());
+    }
+    sha256_canonical(&json!({
+        "projectId": request.project_id,
+        "currentVolumeId": request.current_volume_id,
+        "nextVolumeId": request.next_volume_id,
+        "expectedRevision": request.expected_revision,
+        "commandId": request.command_id,
+        "idempotencyKey": request.idempotency_key,
+        "title": request.title,
+        "chapterStart": request.chapter_start,
+        "chapterEnd": request.chapter_end,
+        "targetWords": request.target_words,
+    }))
+    .map_err(|error| error.to_string())
+}
+
+fn handoff_replayed(
+    connection: &Connection,
+    request: &NextVolumeHandoffRequest,
+    request_digest: &str,
+) -> Result<Option<Value>, String> {
+    let Some(receipt) = existing_lifecycle_receipt(
+        connection,
+        &request.project_id,
+        &request.idempotency_key,
+        HANDOFF_DOMAIN,
+        request_digest,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "replayed": true,
+        "eligibility": "ELIGIBLE",
+        "projectRevision": receipt.after_revision,
+        "receiptId": receipt.receipt_id,
+    })))
 }
 
 fn current_route(
@@ -1388,6 +1453,8 @@ fn apply_route_replan(
         DOMAIN,
         request_digest,
         artifacts,
+        None,
+        Vec::new(),
     )?;
     let input_refs = json!({
         "candidateSource": "B09::VolumeLifecycleOwner::compiled_input",
@@ -1570,6 +1637,8 @@ fn apply_volume_close(
         DOMAIN,
         request_digest,
         vec![exit_artifact.clone()],
+        None,
+        Vec::new(),
     )?;
     let receipt = CommitService::commit_with_post_apply(
         connection,
@@ -1651,8 +1720,8 @@ fn apply_next_volume_handoff(
     connection: &Connection,
     request: &NextVolumeHandoffRequest,
     request_digest: &str,
+    direction: NextVolumeDirection,
 ) -> Result<Value, String> {
-    const DOMAIN: &str = "B09_VOLUME_HANDOFF";
     let current = VolumeLifecycleRepository::volume_metadata(
         connection,
         &request.project_id,
@@ -1764,7 +1833,64 @@ fn apply_next_volume_handoff(
     });
     let compiled_input_digest =
         sha256_canonical(&compiled_input).map_err(|error| error.to_string())?;
-    let next_intent_payload = compile_next_volume_intent(&compiled_input, request)?;
+    let next_volume_no = current.volume_no + 1;
+    let mut decision_updates = direction.reminder.clone().into_iter().collect::<Vec<_>>();
+    // VD-2 (§7.2): the direction is written as a new BookPlan version before
+    // the handoff compiles, and the handoff reads that version's seed. Two
+    // commits (the plan, then the handoff), never two route compiles.
+    let handoff_revision = match direction.book_plan.as_ref() {
+        Some(book_plan) => commit_direction_book_plan(
+            connection,
+            request,
+            book_plan,
+            direction.model_run_id.as_deref(),
+        )?,
+        None => request.expected_revision,
+    };
+    let book_plan_ref = NarrativeRepository::canonical_project_head_ref(
+        connection,
+        &request.project_id,
+        "BookPlan",
+    )
+    .map_err(|error| error.to_string())?;
+    let staged_plan = match book_plan_ref.as_ref() {
+        Some(reference) => {
+            NarrativeRepository::artifact_payload_by_ref(connection, &request.project_id, reference)
+                .map_err(|error| error.to_string())?
+                .filter(|plan| {
+                    planning::volume_seeds(plan, next_volume_no).any(|seed| {
+                        seed["stages"]
+                            .as_array()
+                            .is_some_and(|stages| !stages.is_empty())
+                    })
+                })
+        }
+        None => None,
+    };
+    let mut authority_intent = None;
+    if let (Some(book_plan), Some(book_plan_ref)) = (staged_plan.as_ref(), book_plan_ref.as_ref()) {
+        match compile_next_volume_intent_from_direction(
+            connection,
+            request,
+            next_volume_no,
+            &current_exit_payload,
+            book_plan_ref,
+            book_plan,
+        ) {
+            Ok(intent) => authority_intent = Some(intent),
+            Err(error) => decision_updates.push(crate::book_direction::volume_reminder(
+                &request.project_id,
+                next_volume_no,
+                &request.command_id,
+                &error,
+            )?),
+        }
+    }
+    let mut from_authority = authority_intent.is_some();
+    let next_intent_payload = match authority_intent {
+        Some(intent) => intent,
+        None => compile_next_volume_intent(&compiled_input, request)?,
+    };
     let next_task_ids = next_intent_payload
         .get("mustAchieve")
         .and_then(Value::as_array)
@@ -1773,14 +1899,15 @@ fn apply_next_volume_handoff(
         .filter_map(|item| item.get("id").and_then(Value::as_str))
         .map(|id| format!("task:{id}"))
         .collect::<Vec<_>>();
-    let next_route_payload = compile_next_volume_route(
-        &compiled_input,
-        &next_intent_payload,
-        &next_task_ids,
-        request.chapter_start,
-        request.chapter_end,
-        request.target_words,
-    )?;
+    let next_intent_dependencies = {
+        let mut dependencies = vec![current_intent_ref.clone(), current_exit_ref.clone()];
+        if staged_plan.is_some() {
+            if let Some(reference) = book_plan_ref.clone() {
+                dependencies.push(reference);
+            }
+        }
+        dependencies
+    };
     let next_intent_id = format!("intent:{}", request.next_volume_id);
     let next_intent = make_artifact(
         &request.project_id,
@@ -1789,7 +1916,7 @@ fn apply_next_volume_handoff(
         volume_scope(&request.next_volume_id),
         1,
         next_intent_payload.clone(),
-        vec![current_intent_ref.clone(), current_exit_ref.clone()],
+        next_intent_dependencies,
         &request.command_id,
         "B09::VolumeLifecycleOwner",
         SemanticLifecycle::ApprovedPlan,
@@ -1797,12 +1924,66 @@ fn apply_next_volume_handoff(
         &request.now,
     )?;
     let next_intent_ref = artifact_ref(&next_intent);
+    let next_route_payload = if from_authority {
+        let book_plan = staged_plan.as_ref().expect("staged plan");
+        let book_plan_ref = book_plan_ref.as_ref().expect("planned book plan");
+        match compile_next_volume_route_from_direction(
+            connection,
+            request,
+            next_volume_no,
+            &next_intent_ref,
+            &next_intent_payload,
+            book_plan_ref,
+            book_plan,
+        ) {
+            Ok(route) => route,
+            Err(error) => {
+                decision_updates.push(crate::book_direction::volume_reminder(
+                    &request.project_id,
+                    next_volume_no,
+                    &request.command_id,
+                    &error,
+                )?);
+                from_authority = false;
+                compile_next_volume_route(
+                    &compiled_input,
+                    &next_intent_payload,
+                    &next_task_ids,
+                    request.chapter_start,
+                    request.chapter_end,
+                    request.target_words,
+                )?
+            }
+        }
+    } else {
+        compile_next_volume_route(
+            &compiled_input,
+            &next_intent_payload,
+            &next_task_ids,
+            request.chapter_start,
+            request.chapter_end,
+            request.target_words,
+        )?
+    };
     let mut next_route_payload = next_route_payload;
     next_route_payload["volumeIntentRef"] =
         serde_json::to_value(&next_intent_ref).map_err(|error| error.to_string())?;
     planning::validate_volume_route(&next_route_payload)?;
     planning::validate_volume_route_reference(&next_route_payload, &next_intent_ref)?;
     let next_plan_id = format!("plan:{}", request.next_volume_id);
+    let next_plan_dependencies = {
+        let mut dependencies = vec![
+            next_intent_ref.clone(),
+            current_route_ref.clone(),
+            current_exit_ref.clone(),
+        ];
+        if from_authority {
+            if let Some(reference) = book_plan_ref.clone() {
+                dependencies.push(reference);
+            }
+        }
+        dependencies
+    };
     let next_plan = make_artifact(
         &request.project_id,
         &next_plan_id,
@@ -1810,11 +1991,7 @@ fn apply_next_volume_handoff(
         volume_scope(&request.next_volume_id),
         1,
         next_route_payload.clone(),
-        vec![
-            next_intent_ref.clone(),
-            current_route_ref.clone(),
-            current_exit_ref.clone(),
-        ],
+        next_plan_dependencies,
         &request.command_id,
         "B09::VolumeLifecycleOwner",
         SemanticLifecycle::ApprovedPlan,
@@ -1847,11 +2024,13 @@ fn apply_next_volume_handoff(
         &request.project_id,
         &request.command_id,
         &request.idempotency_key,
-        request.expected_revision,
+        handoff_revision,
         &request.now,
-        DOMAIN,
+        HANDOFF_DOMAIN,
         request_digest,
         vec![next_intent.clone(), next_plan.clone()],
+        None,
+        decision_updates,
     )?;
     let receipt = CommitService::commit_with_post_apply(
         connection,
@@ -1930,8 +2109,190 @@ fn apply_next_volume_handoff(
         "projectRevision": receipt.after_revision,
         "receiptId": receipt.receipt_id,
         "compiledInputDigest": compiled_input_digest,
+        "directionStatus": if from_authority { "PLANNED" } else { "TEMPLATE" },
         "inputRefs": input_refs,
     }))
+}
+
+/// VD-2 (§7.2): writes the planned direction as a new approved BookPlan before
+/// the handoff compiles from it. The same checks as a planning command apply
+/// (current signing, the BookPlan contract), and the mysteries stay in step.
+fn commit_direction_book_plan(
+    connection: &Connection,
+    request: &NextVolumeHandoffRequest,
+    book_plan: &Value,
+    model_run_id: Option<&str>,
+) -> Result<i64, String> {
+    const DOMAIN: &str = "B07_VOLUME_DIRECTION";
+    crate::signing::require_current_signing_for_long_form_if_present(
+        connection,
+        &request.project_id,
+    )?;
+    planning::validate_book_plan_change(book_plan)?;
+    let current_ref = NarrativeRepository::canonical_project_head_ref(
+        connection,
+        &request.project_id,
+        "BookPlan",
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "GOAL_CONTRACT_BOOK_PLAN_APPROVED_REQUIRED".to_string())?;
+    let artifact_id = format!("plan:bookplan:{}", request.project_id);
+    let version =
+        NarrativeRepository::next_artifact_version(connection, &request.project_id, &artifact_id)
+            .map_err(|error| error.to_string())?;
+    // The direction write is its own command inside the handoff command.
+    let direction_command = format!("{}:volume-direction", request.command_id);
+    let mut artifact = make_artifact(
+        &request.project_id,
+        &artifact_id,
+        ArtifactType::BookPlan,
+        project_scope(),
+        version,
+        book_plan.clone(),
+        vec![current_ref],
+        &direction_command,
+        "B07::PlanningOwner",
+        SemanticLifecycle::ApprovedPlan,
+        AuthorityLevel::B,
+        &request.now,
+    )?;
+    artifact.provenance.model_run_id = model_run_id.map(ToOwned::to_owned);
+    let mysteries = planning::book_mystery_deltas_for(
+        connection,
+        &request.project_id,
+        book_plan,
+        &artifact.artifact_id,
+        version,
+    )?;
+    let digest = sha256_canonical(book_plan).map_err(|error| error.to_string())?;
+    let bundle = lifecycle_commit_bundle(
+        &request.project_id,
+        &direction_command,
+        &format!("{}:volume-direction", request.idempotency_key),
+        request.expected_revision,
+        &request.now,
+        DOMAIN,
+        &digest,
+        vec![artifact],
+        Some(mysteries),
+        Vec::new(),
+    )?;
+    Ok(CommitService::commit(connection, &bundle, &request.now)
+        .map_err(|error| error.to_string())?
+        .after_revision)
+}
+
+/// VD-2 (§7.2): the next volume's intent from the planned direction's seed,
+/// with the previous volume's unfinished tasks still carried over.
+fn compile_next_volume_intent_from_direction(
+    connection: &Connection,
+    request: &NextVolumeHandoffRequest,
+    next_volume_no: i64,
+    exit_payload: &Value,
+    book_plan_ref: &ArtifactRef,
+    book_plan: &Value,
+) -> Result<Value, String> {
+    let sources = NarrativeRepository::volume_planning_sources(
+        connection,
+        &request.project_id,
+        &request.next_volume_id,
+        100,
+    )
+    .map_err(|error| error.to_string())?;
+    let project_revision = NarrativeRepository::project_revision(connection, &request.project_id)
+        .map_err(|error| error.to_string())?;
+    let mut intent = planning::compile_volume_intent_from_authority(
+        &request.next_volume_id,
+        next_volume_no,
+        request.chapter_start,
+        request.chapter_end,
+        request.target_words,
+        book_plan_ref,
+        book_plan,
+        &sources,
+        project_revision,
+    )?;
+    if let Some(remaining) = exit_payload
+        .get("remainingTaskIds")
+        .and_then(Value::as_array)
+    {
+        for (index, task) in remaining.iter().enumerate() {
+            let Some(task_id) = task.as_str() else {
+                continue;
+            };
+            let goal_id = format!("goal:{}:exit:{index}", request.next_volume_id);
+            if let Some(goals) = intent.get_mut("mustAchieve").and_then(Value::as_array_mut) {
+                goals.push(json!({
+                    "id":goal_id,
+                    "description":format!("承接退出状态中的未完成任务 {task_id}"),
+                }));
+            }
+            if let Some(conditions) = intent
+                .get_mut("requiredExitConditions")
+                .and_then(Value::as_array_mut)
+            {
+                conditions.push(json!({
+                    "kind":"TASK_SATISFIED",
+                    "value":format!("task:{goal_id}"),
+                }));
+            }
+        }
+    }
+    planning::validate_volume_intent(&intent)?;
+    Ok(intent)
+}
+
+/// VD-2 (§7.2): the next volume's route from the planned seed's stages.
+fn compile_next_volume_route_from_direction(
+    connection: &Connection,
+    request: &NextVolumeHandoffRequest,
+    next_volume_no: i64,
+    intent_ref: &ArtifactRef,
+    intent: &Value,
+    book_plan_ref: &ArtifactRef,
+    book_plan: &Value,
+) -> Result<Value, String> {
+    let story_ref = NarrativeRepository::canonical_project_head_ref(
+        connection,
+        &request.project_id,
+        "StoryConstitution",
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "GOAL_CONTRACT_STORY_CONSTITUTION_REQUIRED".to_string())?;
+    let main_ref = NarrativeRepository::canonical_project_head_ref(
+        connection,
+        &request.project_id,
+        "MainContract",
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "GOAL_CONTRACT_MAIN_CONTRACT_REQUIRED".to_string())?;
+    let story =
+        NarrativeRepository::artifact_payload_by_ref(connection, &request.project_id, &story_ref)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "GOAL_CONTRACT_STORY_CONSTITUTION_REQUIRED".to_string())?;
+    let main =
+        NarrativeRepository::artifact_payload_by_ref(connection, &request.project_id, &main_ref)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "GOAL_CONTRACT_MAIN_CONTRACT_REQUIRED".to_string())?;
+    let project_revision = NarrativeRepository::project_revision(connection, &request.project_id)
+        .map_err(|error| error.to_string())?;
+    let goal_contract = planning::compile_goal_contract(
+        &story_ref,
+        &story,
+        &main_ref,
+        &main,
+        book_plan_ref,
+        book_plan,
+        intent_ref,
+        intent,
+    )?;
+    planning::compile_volume_plan_from_authority(
+        next_volume_no,
+        intent_ref,
+        intent,
+        &goal_contract,
+        project_revision,
+    )
 }
 
 fn compile_next_volume_intent(
@@ -2230,6 +2591,19 @@ fn make_artifact(
         created_at: now.to_string(),
         committed_at: None,
     })
+}
+
+fn project_scope() -> ArtifactScope {
+    ArtifactScope {
+        level: ArtifactScopeLevel::Project,
+        book_id: None,
+        volume_id: None,
+        arc_id: None,
+        chapter_id: None,
+        scene_id: None,
+        entity_id: None,
+        platform_id: None,
+    }
 }
 
 fn volume_scope(volume_id: &str) -> ArtifactScope {
