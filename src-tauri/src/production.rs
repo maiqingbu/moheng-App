@@ -2903,16 +2903,6 @@ fn run_chapter_production_inner(
     if requested_execution_mode != execution_mode {
         return Err("B08_EXECUTION_MODE_MISMATCH".into());
     }
-    // Owner decision 2026-12-10: a configured writer must not silently fall
-    // back to the legacy planner/renderer when the work has no confirmed
-    // StoryBible. That fallback let three chapters be written without the
-    // craft plan, the selected methods or the style card, and the prose showed
-    // it. Refuse before a job or context artifact exists.
-    if gateway.enforces_chapter_length()
-        && crate::craft_plan::confirmed_bible(connection, &project_id)?.is_none()
-    {
-        return Err("B08_STORY_BIBLE_REQUIRED: 请先在故事设定里确认故事圣经，再开始写正文".into());
-    }
     if execution_mode == "LONG_FORM" {
         if crate::signing::approved_book_plan_ref(connection, &project_id)?.is_some() {
             crate::signing::require_current_signing_for_long_form_if_present(
