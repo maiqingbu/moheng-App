@@ -1531,6 +1531,55 @@ pub(crate) fn confirmed_bible(
     confirmed_content(connection, project_id, "StoryBible", BIBLE_CONTENT)
 }
 
+/// Owner decision 2026-12-10: a configured writer plans and writes with CRAFT
+/// even before a story bible is confirmed. The facts the work already has
+/// (selected blueprint and story core) become a minimal bible; unknown parts
+/// stay empty and `derived` marks them, so planning never invents a rule, a
+/// cast list or an opening arc that the work has not established.
+pub(crate) fn derived_bible(
+    connection: &libsql_rusqlite::Connection,
+    project_id: &str,
+) -> Result<Value, String> {
+    let blueprint = crate::repositories::project_entry::canonical_head(
+        connection,
+        project_id,
+        "StoryBlueprint",
+    )
+    .map_err(|error| error.to_string())?
+    .map(|head| head.payload)
+    .unwrap_or(Value::Null);
+    Ok(derived_bible_from(
+        &blueprint,
+        &story_core(connection, project_id)?,
+    ))
+}
+
+fn derived_bible_from(blueprint: &Value, story_core: &Value) -> Value {
+    let pick = |primary: &str, fallback: &str| {
+        let value = text(&blueprint[primary]);
+        if value.is_empty() {
+            text(&story_core[fallback]).to_owned()
+        } else {
+            value.to_owned()
+        }
+    };
+    json!({
+        "derived": true,
+        "normalWorld": pick("coreConflict", "conflict"),
+        "mechanism": pick("mechanismBoundary", "mechanism"),
+        "protagonist": {
+            "name": "",
+            "desire": pick("protagonistDirection", "desire"),
+            "innerVoiceStyle": "",
+            "humorStyle": ""
+        },
+        "emotionalAnchor": {},
+        "antagonist": {},
+        "cast": [],
+        "openingArc": {}
+    })
+}
+
 /// WM-2a: the owner's corrections in force, as the planner and the writer
 /// are told them.
 fn owner_corrections(
@@ -1599,9 +1648,13 @@ impl WritingContext {
         project_id: &str,
         chapter_id: &str,
         chapter_number: Option<u32>,
+        allow_derived_bible: bool,
     ) -> Result<Self, String> {
-        let bible = confirmed_bible(connection, project_id)?
-            .ok_or_else(|| "B08_STORY_BIBLE_REQUIRED".to_string())?;
+        let bible = match confirmed_bible(connection, project_id)? {
+            Some(bible) => bible,
+            None if allow_derived_bible => derived_bible(connection, project_id)?,
+            None => return Err("B08_STORY_BIBLE_REQUIRED".to_string()),
+        };
         let style_card =
             confirmed_content(connection, project_id, "StyleCard", STYLE_CARD_CONTENT)?;
         Ok(Self {
@@ -1701,6 +1754,7 @@ impl ChapterPlanner {
         project_id: &str,
         chapter_id: &str,
         chapter_number: Option<u32>,
+        allow_derived_bible: bool,
     ) -> Result<Self, String> {
         let chapter = chapter_number.unwrap_or(1);
         let mut direction = crate::book_direction::for_chapter(
@@ -1709,12 +1763,16 @@ impl ChapterPlanner {
             chapter_id,
             i64::from(chapter),
         )?;
-        let Some(bible) = confirmed_bible(connection, project_id)? else {
-            return Ok(Self {
-                craft: None,
-                direction,
-                chapter,
-            });
+        let bible = match confirmed_bible(connection, project_id)? {
+            Some(bible) => bible,
+            None if allow_derived_bible => derived_bible(connection, project_id)?,
+            None => {
+                return Ok(Self {
+                    craft: None,
+                    direction,
+                    chapter,
+                });
+            }
         };
         let prior =
             crate::repositories::craft::prior_plan_crafts(connection, project_id, chapter_id)
@@ -2227,5 +2285,29 @@ mod tests {
         assert_eq!(people[0]["voice"], "短句，爱反问");
         assert_eq!(people[1]["gender"], "男");
         assert_eq!(people[1]["voice"], "慢，爱用旧词");
+    }
+
+    #[test]
+    fn owner_20261210_a_derived_bible_uses_the_blueprint_and_leaves_unknowns_empty() {
+        let blueprint = json!({
+            "coreConflict":"五国混战，礼崩乐坏",
+            "mechanismBoundary":"身份沉浸的代价是记忆变淡",
+            "protagonistDirection":"想爬到最高位"
+        });
+        let core = json!({"desire":"稳住日子","mechanism":"旧机制"});
+        let bible = derived_bible_from(&blueprint, &core);
+        assert_eq!(bible["derived"], true);
+        assert_eq!(bible["normalWorld"], "五国混战，礼崩乐坏");
+        assert_eq!(bible["mechanism"], "身份沉浸的代价是记忆变淡");
+        assert_eq!(bible["protagonist"]["desire"], "想爬到最高位");
+        assert_eq!(bible["protagonist"]["name"], "");
+        assert!(bible["cast"].as_array().unwrap().is_empty());
+        assert!(bible["openingArc"].as_object().unwrap().is_empty());
+
+        // Without a selected blueprint the story core still supplies what it has.
+        let bible = derived_bible_from(&Value::Null, &core);
+        assert_eq!(bible["normalWorld"], "");
+        assert_eq!(bible["mechanism"], "旧机制");
+        assert_eq!(bible["protagonist"]["desire"], "稳住日子");
     }
 }

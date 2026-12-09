@@ -138,12 +138,12 @@ fn wm2a_the_planner_and_the_writer_are_given_the_corrections() {
         {"subject":"老董","content":"老董从不喊林满的名字"}
     ]);
     let mut plan_input = json!({});
-    ChapterPlanner::for_chapter(&connection, &project_id, &chapter_id, Some(1))
+    ChapterPlanner::for_chapter(&connection, &project_id, &chapter_id, Some(1), true)
         .unwrap()
         .extend_input(&mut plan_input);
     assert_eq!(plan_input["ownerCorrections"], expected);
     let writer =
-        WritingContext::for_chapter(&connection, &project_id, &chapter_id, Some(1)).unwrap();
+        WritingContext::for_chapter(&connection, &project_id, &chapter_id, Some(1), true).unwrap();
     let mut render_input =
         json!({"chapterPlan":{"craft":{"scenes":[{"people":[person("老董")]}]}}});
     writer.extend_render_input(&mut render_input, &[]);

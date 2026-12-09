@@ -7984,6 +7984,7 @@ fn compile_current_chapter_plan(
         project_id,
         chapter_id,
         history.number(),
+        state.production_gateway.enforces_chapter_length(),
     )?;
     let profile = state
         .production_gateway

@@ -3225,6 +3225,7 @@ fn run_chapter_production_inner(
                 &project_id,
                 &chapter_id,
                 chapter_number,
+                gateway.enforces_chapter_length(),
             )?;
             let planning_run_id = StableIdentityFactory::from_command(
                 StableIdKind::ModelRun,
@@ -3691,6 +3692,7 @@ fn run_chapter_production_inner(
                 &project_id,
                 &chapter_id,
                 chapter_number,
+                gateway.enforces_chapter_length(),
             )
         })
         .transpose()?;
