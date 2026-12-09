@@ -12,6 +12,9 @@ const libraryStore = useProjectLibraryStore()
 async function syncRouteProject() {
   const projectId = typeof route.params.id === 'string' ? route.params.id : ''
   if (route.meta.scope === 'project' && projectId) {
+    // Switching tabs inside the same work must not reopen it: reopening bumps
+    // the load generation and would orphan an in-flight command's state.
+    if (projectStore.currentProjectId === projectId && projectStore.overview) return
     await projectStore.openProject(projectId)
   } else if (route.meta.scope === 'library') {
     projectStore.clearProject()

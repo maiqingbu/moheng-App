@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import MetricCard from '../components/MetricCard.vue'
@@ -491,14 +491,24 @@ async function finalizeBookPlan() {
   }
 }
 
+// FX-15: pause/cancel only take effect at the next step boundary, so a model
+// call already in flight can take minutes to return. Say so instead of leaving
+// the user clicking a button that appears to do nothing.
+const controlRequested = ref<'PAUSE' | 'CANCEL' | null>(null)
+watch(productionIsActive, active => {
+  if (!active) controlRequested.value = null
+})
+
 async function controlProduction(type: 'production_pause' | 'production_resume' | 'production_cancel') {
   lastCommand.value = type
+  controlRequested.value = type === 'production_pause' ? 'PAUSE' : 'CANCEL'
   try {
     await store.runCommand(lastCommand.value, {
       type,
       payload: production.value?.tasks[0]?.id ? { jobId: production.value.tasks[0].id } : {},
     })
   } catch {
+    controlRequested.value = null
     // The store has already placed the typed failure in CommandFeedback.
   }
 }
@@ -580,8 +590,9 @@ function costText(value: number | null | undefined) {
     </section>
     <RuntimeBanner :state="authoritativeRunState" :reason="project.blockReason" :step="activeStep">
       <button v-if="canStartProduction && productionStartState.confirmation !== 'pending'" class="btn primary large" :aria-busy="productionStartInFlight" @click="startProduction">{{ productionStartInFlight || productionIsActive ? '查看第' : (canRetryProduction ? (productionStatus === 'PAUSED' ? '继续生成' : '重新生成') : '开始') }}{{ productionStartInFlight || productionIsActive ? ` ${production.nextChapter?.number} 章进度` : `第 ${production.nextChapter?.number} 章` }}</button>
-      <button v-if="productionIsActive" class="btn" @click="controlProduction('production_pause')">暂停</button>
-      <button v-if="productionIsActive" class="btn" @click="controlProduction('production_cancel')">取消本章生成</button>
+      <button v-if="productionIsActive" class="btn" :disabled="controlRequested === 'PAUSE'" @click="controlProduction('production_pause')">{{ controlRequested === 'PAUSE' ? '暂停中…' : '暂停' }}</button>
+      <button v-if="productionIsActive" class="btn" :disabled="controlRequested === 'CANCEL'" @click="controlProduction('production_cancel')">{{ controlRequested === 'CANCEL' ? '正在取消…' : '取消本章生成' }}</button>
+      <p v-if="controlRequested" class="muted" data-production-control-pending>已收到{{ controlRequested === 'CANCEL' ? '取消' : '暂停' }}请求，会在当前模型调用返回后的下一个步骤边界生效（最长约 5 分钟）。</p>
       <RouterLink v-if="store.pendingDecisionCount > 0" class="btn" :class="{ primary: !canStartProduction }" :to="`/projects/${project.id}/decisions`">去处理 {{ store.pendingDecisionCount }} 项决定</RouterLink>
     </RuntimeBanner>
     <div v-if="longFormStartBlocker && !productionIsActive" class="banner warning" role="status">{{ longFormStartBlocker }}</div>

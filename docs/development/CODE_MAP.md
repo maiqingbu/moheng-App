@@ -270,6 +270,7 @@ round68（同结果原句重演）与 round69（同一擦除操作换说法）�
 - T50 十章验收（2026-12-09）：4 次真模迭代后，第 4 次 10 章全部提交、签约 FANQIE PASS、回执绑定 10/10；唯一失败是第 6 章“没有新增细节”被 `memories > 0` 误判。核对该章 `work_memory_sources.receipt_hash` 与回执 `payload_hash` 一致后，验收改为“投影已与回执同步即可读”，零模型调用复核 `overallStatus=PASS`（`failedChapters=[]`）。同批：`repeated_event` 降为提醒 `QC1_REPEATED_EVENT`；章契约新增 `priorExit`（上一章结尾状态 + 转场规则）修复签约 R2-3/E3-3；补长闭环在一轮无增长时改整章扩写并接受插入格式，修复第 8 章 1667<1800。
 - 批次 51（2026-12-09，十章数据面审计）：逐表核对十章节目的 90 张表（59 有数、31 空），修写入路径而非改历史数据。①`canon_facts` 按谓词规范对象键并在写入时关闭同主体旧 current/相同对象重复事实（`commit/deltas.rs`、`production.rs`）；②`work_memory` 重建剥离审计注解与未确认引文，并把记忆主体登记进 `canon_entities`（`repositories/work_memory.rs`，含污染自愈重投影）；③`job_steps` 回写阶段 RUNNING/COMPLETED、`model_runs.step_id` 由当前阶段派生（`repositories/runtime.rs`）；④B03 `VolumePlan` 提交事务内更新 `volume_plan_index`（`commands.rs`）；⑤`MYSTERY` 义务同步 `mystery_states`；⑥无法在章生产内执行的重规划动作记 `DEFERRED_CLOSED` + owner；⑦事件选择可带 `subject`/`storyTime`，映射实体并只接受可解析世界时间（schema + 提示词 + `commit/mod.rs`）。验证：634 lib、45 craft（1 ignored）、clippy 干净；十章复核因本机钥匙串不可用未能在沙箱内重跑，DB 证据（10/10 COMMITTED、回执/门证书齐全）未受写入路径改动影响。
 - 批次 52（2026-12-09）：阅读器正文段落修复——`repositories/ops.rs::single_chapter` 原先把整章 `body` 包成单元素数组，前端只渲染一个 `<p>`，HTML 折叠换行导致全文平铺；现按换行拆为段落数组（`chapter_paragraphs`），导出 TXT 仍保留原始 `\n\n`。同批：清空本机全部测试项目；`feature/work-memory-complete` 提交并与 `main` 合并；发布版重新编译；本文件新增 §12–§15 全仓文件级模块地图、前端地图、测试/脚本地图、影响范围与维护指南。
+- 批次 53（2026-12-10）：修复长任务把界面锁死。现象：开篇第 2 章完成后页面仍显示“正在处理…”，无进度、无停止按钮，第 3 章从未发起。日志与 DB 证据：ch1（17:15–17:19）、ch2（17:23–17:25）均 COMMITTED，此后无命令、无 job、无模型调用；线程采样显示后端空闲。根因：同项目切页仍调用 `openProject`，`loadSequence` 递增使在途 `production_start` 的 binding 失效，回包被 `if (!isCurrentBinding()) return` 丢弃，命令状态永久停留在 `processing` 并锁住写操作。修复：`App.vue` 同项目已有概览时不再重开；`projectStore.executeCommand` 在 binding 失效时仍按回包结算该命令状态；`ProductionCenter` 的暂停/取消显示“已请求，当前模型调用返回后生效”。前端 314 项 store 测试与 typecheck 通过。
 
 ## 10. 作品长期记忆（WM-1 / WM-2，2026-12-08 审查）
 
@@ -473,6 +474,8 @@ round68（同结果原句重演）与 round69（同一擦除操作换说法）�
 
 - 读：`projectId + scope + cursor + pageSize` 只读投影；Pinia 不是权威，事件只触发重查。
 - 写：`CommandRequest{type,commandId,projectId,expectedRevision,idempotencyKey,requestedAt,payload}`；`accepted ≠ committed`；写锁、revision、`commandId/projectId` 绑定、未知结果只重查不重提。
+- 同项目内切页不得重新 `openProject`（批次 53）：否则 `loadSequence` 递增会让在途命令的 binding 失效，命令状态永久停在 `processing`，全局写锁无法释放。`executeCommand` 在 binding 失效时也必须结算该命令状态。
+- 暂停/取消只在下一次步骤边界生效（FX-15），模型调用不会被中断；UI 必须显示“已请求、当前调用返回后生效”。
 - 仅 `Completion.vue`、`RealLlmGate.vue` 直接拿 port；其余页面只经 store。
 
 ### 13.3 页面职责

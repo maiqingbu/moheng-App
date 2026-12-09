@@ -851,7 +851,22 @@ export const useProjectStore = defineStore('project-projection', () => {
       setStateIfCurrent({ status: 'failed', message: error.message, commandId })
       throw error
     }
-    if (!isCurrentBinding()) return receipt
+    // A route/tab change can invalidate this binding while a long command is
+    // still running. Settle the command's own state anyway, otherwise it stays
+    // "processing" forever and the write lock can never be released.
+    if (!isCurrentBinding()) {
+      const stale = commandStates.value[key]
+      if (stale?.commandId === commandId && isInFlight(stale.status) && !stale.confirmation) {
+        commandStates.value[key] = {
+          status: receipt.finalStatus,
+          message: receiptSummary(receipt).detail,
+          commandId,
+          receiptId: receipt.receiptId,
+          confirmation: 'confirmed',
+        }
+      }
+      return receipt
+    }
 
     commandStates.value[key] = { status: receipt.finalStatus, message: receiptSummary(receipt).detail, commandId: receipt.commandId }
     if (receipt.finalStatus === 'committed') {
