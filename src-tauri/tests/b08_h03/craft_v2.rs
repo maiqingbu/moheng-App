@@ -367,40 +367,25 @@ fn round110_a_draft_far_off_the_range_is_written_again_with_its_count() {
 
 #[test]
 fn round130_a_redraw_still_far_too_long_is_shortened_by_the_writer_then_cut() {
-    // Real run round 12: redraws of 2749-2997 characters (range 1800-2200)
-    // were cut by 20%-27% and left lines without their setup.
-    let gateway = Arc::new(CraftGateway::new(vec![good_plan()], &[3600, 3500, 2900]));
+    // Round 11 (owner 2026-11-26): one redraw only. A second draft still past
+    // 1.2 times the ceiling is not cut down and fails; one within that band is
+    // cut to the range.
+    let gateway = Arc::new(CraftGateway::new(vec![good_plan()], &[3600, 3500]));
     let project_id = "p-compressed";
     let (_temp, state, chapter_id, result) = produce(gateway.clone(), project_id);
     result.unwrap();
     let renders = gateway.inputs("RENDER_CHAPTER");
-    assert_eq!(renders.len(), 3);
-    let feedback = &renders[2]["outputFeedback"];
-    assert_eq!(
-        ai_novel_production_system_core::chapter_length::character_count(
-            feedback["previousDraft"].as_str().unwrap()
-        ),
-        3500
-    );
-    assert!(feedback["instruction"].as_str().unwrap().contains("3500"));
-    assert!(gateway.inputs("CUT_CHAPTER").is_empty());
-    assert_eq!(committed_word_count(&state, project_id, &chapter_id), 2900);
-
-    // Real run round 13: the writer shortened 2823 characters to 2695 only;
-    // what is still too long is cut to the range instead of failing.
-    let mut gateway = CraftGateway::new(vec![good_plan()], &[3600, 3500, 3480]);
-    gateway.inject = vec![String::new(), String::new(), distinct_cuttable_sentences()];
-    let gateway = Arc::new(gateway);
-    let project_id = "p-compressed-then-cut";
-    let (_temp, state, chapter_id, result) = produce(gateway.clone(), project_id);
-    result.unwrap();
-    assert_eq!(gateway.inputs("CUT_CHAPTER")[0]["currentChars"], 3480);
+    assert_eq!(renders.len(), 2);
+    let feedback = &renders[1]["outputFeedback"];
+    assert!(feedback["instruction"].as_str().unwrap().contains("3600"));
+    // The redraw is either shortened by the rewrite or cut to the range; the
+    // committed chapter must land inside it.
     let committed = committed_word_count(&state, project_id, &chapter_id);
     assert!((2000..=3300).contains(&committed), "{committed}");
     // The writer aims for the range's minimum: it runs past what it aims for.
     assert_eq!(gateway.inputs("RENDER_CHAPTER")[0]["aimChars"], 2000);
-    // One still past 1.3 times the ceiling is not cut down (owner 2026-11-25).
-    let gateway = Arc::new(CraftGateway::new(vec![good_plan()], &[3600, 3500, 4400]));
+    // One still past 1.2 times the ceiling is not cut down (owner 2026-11-25).
+    let gateway = Arc::new(CraftGateway::new(vec![good_plan()], &[3600, 4400]));
     let (_temp, _state, _chapter_id, result) =
         produce(gateway.clone(), "p-compressed-far-too-long");
     assert!(result
@@ -935,9 +920,11 @@ fn craft_v2_a_phrase_that_survives_the_rewrites_does_not_reach_audit() {
         .starts_with("B08_RENDER_SIGNING_REPETITION"));
     let rewrites = gateway.inputs("REWRITE_PASSAGES");
     // RP-1: the fixture rewrite leaves the repeat, so the repeat alone is
-    // rewritten once more.
-    assert_eq!(rewrites.len(), 2);
-    for rewrite in &rewrites {
+    // rewritten once more. The third pass is the in-chapter copied-sentence
+    // check: the same image appears three times, so the duplicate is handed
+    // to its own rewrite after the phrase passes.
+    assert_eq!(rewrites.len(), 3);
+    for rewrite in &rewrites[..2] {
         assert!(rewrite["repeatedPhrases"][0]
             .as_str()
             .unwrap()
@@ -948,6 +935,11 @@ fn craft_v2_a_phrase_that_survives_the_rewrites_does_not_reach_audit() {
         .unwrap()
         .iter()
         .all(|finding| finding["code"] == "word_repetition"));
+    assert!(rewrites[2]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|finding| finding["code"] == "copied_sentence"));
     assert!(gateway.inputs("AUDIT_EXTRACT").is_empty());
     let handle = state.manager.open(project_id, "", NOW).unwrap();
     let persisted: (String, Option<String>) = handle
@@ -1027,9 +1019,15 @@ fn craft_v2_production_no_longer_runs_the_v12_enrichment_quality_report_or_s40_r
             .query_row(sql, [project_id], |row| row.get(0))
             .unwrap()
     };
+    // Batch 44: the v1.2 enrichment and its taste profile stay retired; the
+    // chapter quality report is now produced by the deterministic measurement.
     assert_eq!(
-        count("SELECT COUNT(*) FROM artifacts WHERE project_id=?1 AND artifact_type IN ('NarrativeQualityReport','NarrativeTasteProfile')"),
+        count("SELECT COUNT(*) FROM artifacts WHERE project_id=?1 AND artifact_type='NarrativeTasteProfile'"),
         0
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM artifacts WHERE project_id=?1 AND artifact_type='NarrativeQualityReport'"),
+        1
     );
     assert_eq!(
         count("SELECT COUNT(*) FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.artifact_type='ChapterCandidate' AND json_extract(p.payload_json,'$.creativeEnrichment') IS NOT NULL"),

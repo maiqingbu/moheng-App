@@ -448,7 +448,11 @@ fn without_sentences(body: &str, spans: &[(usize, usize)], removed: &[bool]) -> 
 /// Sum of the plan's per-scene `estimatedCharacters`; None when any scene
 /// lacks a positive estimate or there are no scenes.
 pub fn plan_estimate(plan: &Value) -> Option<i64> {
-    let scenes = plan.get("sceneExecution")?.as_array()?;
+    let scenes = plan
+        .get("sceneExecution")
+        .and_then(Value::as_array)
+        .filter(|scenes| !scenes.is_empty())
+        .or_else(|| plan.pointer("/craft/scenes").and_then(Value::as_array))?;
     if scenes.is_empty() {
         return None;
     }
@@ -491,6 +495,27 @@ mod tests {
         // Ceiling is 3,300; 3,960 is exactly 1.2 times it.
         assert!(!range.is_too_long_to_cut(3_960));
         assert!(range.is_too_long_to_cut(3_961));
+    }
+
+    #[test]
+    fn batch41_a_craft_plan_sizes_its_scenes_for_the_range() {
+        let plan = json!({"craft":{"scenes":[
+            {"estimatedCharacters":900},
+            {"estimatedCharacters":950}
+        ]}});
+        assert_eq!(plan_estimate(&plan), Some(1_850));
+        let range = ChapterLengthRange {
+            min: 1_800,
+            max: 2_200,
+        };
+        assert!(validate_plan_length(&plan, range).is_ok());
+        let short = json!({"craft":{"scenes":[{"estimatedCharacters":600}]}});
+        assert!(validate_plan_length(&short, range).is_err());
+        // Without estimates a craft plan is not sized, so it is rejected.
+        assert_eq!(
+            plan_estimate(&json!({"craft":{"scenes":[{"place":"丹房"}]}})),
+            None
+        );
     }
 
     #[test]

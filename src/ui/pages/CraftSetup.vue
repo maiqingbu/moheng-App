@@ -171,7 +171,7 @@ async function confirmCard() {
           <div class="field"><span class="field-label">前三章走向</span>
             <div v-for="arc in bibleDraft.openingArc" :key="arc.chapter" class="setting-grid">
               <label class="field"><span class="field-label">第 {{ arc.chapter }} 章走向</span><input v-model="arc.direction" class="input" /></label>
-              <label class="field"><span class="field-label">主角赢的一局</span><input v-model="arc.protagonistWin" class="input" /></label>
+              <label class="field"><span class="field-label">主角的具体变化</span><input v-model="arc.protagonistWin" class="input" /></label>
             </div>
           </div>
           <div v-if="problems.length" class="banner warning"><div><div class="banner-title">还需要修改</div><div class="banner-copy">{{ problems.join('；') }}</div></div></div>

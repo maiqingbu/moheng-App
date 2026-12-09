@@ -1883,6 +1883,9 @@ pub struct ChapterHistory {
     /// QC-1 (2026-10-30): the details these chapters kept writing, for the
     /// writer to mention sparingly.
     pub overused_details: Vec<String>,
+    /// Batch 35: the newest committed chapter's plan, when it has one. Its
+    /// craft fields are the structured state the next chapter continues.
+    pub latest_plan: Option<serde_json::Value>,
 }
 
 pub(crate) struct ContinuityChapter {
@@ -2073,6 +2076,7 @@ pub fn chapter_history(
             actual_events: Vec::new(),
             catchphrases: Vec::new(),
             overused_details: Vec::new(),
+            latest_plan: None,
         });
     };
     chapter_history_before(connection, project_id, number, None, limit)
@@ -2097,7 +2101,7 @@ fn chapter_history_before(
     let mut statement = connection.prepare(
         "SELECT c.chapter_no, substr(json_extract(f.payload_json,'$.body'), -200), json_extract(p.payload_json,'$.chapterGoal'), json_extract(f.payload_json,'$.body'), json_extract(p.payload_json,'$.chapterRole'), (SELECT json_group_array(json_extract(scene.value,'$.sceneType')) FROM json_each(p.payload_json,'$.sceneExecution') scene), \
          (SELECT json_array(json_extract(r.payload_json,'$.craftSkills.continuity.catchphrases'), json_extract(r.payload_json,'$.craftSkills.proseReview.overusedDetails')) FROM artifacts ra JOIN artifact_payloads r ON r.artifact_id=ra.artifact_id AND r.version=ra.version WHERE ra.project_id=c.project_id AND ra.artifact_type='ProductionReceipt' AND json_extract(r.payload_json,'$.finalChapterRef.artifactId')=c.final_artifact_id LIMIT 1) \
-         , c.chapter_id, c.final_artifact_id, c.final_version \
+         , c.chapter_id, c.final_artifact_id, c.final_version, p.payload_json \
          FROM chapters c JOIN artifact_payloads f ON f.artifact_id=c.final_artifact_id AND f.version=c.final_version \
          LEFT JOIN artifact_payloads p ON p.artifact_id=json_extract(f.payload_json,'$.chapterPlanRef.artifactId') AND p.version=json_extract(f.payload_json,'$.chapterPlanRef.version') \
          WHERE c.project_id=?1 AND c.chapter_no<?2 AND c.status='COMMITTED' AND (?4 IS NULL OR c.volume_id=?4) ORDER BY c.chapter_no DESC LIMIT ?3",
@@ -2123,6 +2127,7 @@ fn chapter_history_before(
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, i64>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2131,6 +2136,7 @@ fn chapter_history_before(
     let mut recent = Vec::new();
     let mut bodies = Vec::new();
     let mut actual_events = Vec::new();
+    let mut latest_plan = None;
     let mut events = connection.prepare(
         "SELECT e.event_type, COALESCE(json_extract(e.payload_json,'$.event.outcomeQuote'),x.quote) FROM canon_events e JOIN canon_evidence x \
          ON x.project_id=e.project_id AND x.event_id=e.event_id AND x.final_chapter_id=e.chapter_id \
@@ -2141,7 +2147,11 @@ fn chapter_history_before(
          AND NOT (e.event_type='SITUATION_CHANGE' AND COALESCE(json_type(e.payload_json,'$.event.description'),'')='text') \
          ORDER BY x.range_start, e.event_id LIMIT 4",
     )?;
-    for (summary, body, [named, overused], chapter, final_id, version) in rows {
+    for (summary, body, [named, overused], chapter, final_id, version, plan_payload) in rows {
+        if latest_plan.is_none() {
+            latest_plan = plan_payload
+                .and_then(|payload| serde_json::from_str::<serde_json::Value>(&payload).ok());
+        }
         for event in events.query_map(
             libsql_rusqlite::params![project_id, chapter, final_id, version],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
@@ -2173,6 +2183,7 @@ fn chapter_history_before(
         actual_events,
         catchphrases,
         overused_details,
+        latest_plan,
     })
 }
 
@@ -2316,8 +2327,20 @@ pub fn single_chapter(
         "version": version.map(|value| format!("v{value}")).unwrap_or_default(),
         "wordCount": word_count,
         "updatedAt": updated_at,
-        "content": final_text.map(|text| vec![text]).unwrap_or_default(),
+        "content": final_text.as_deref().map(chapter_paragraphs).unwrap_or_default(),
     })))
+}
+
+/// Renders a committed body as the reader's paragraphs. The body separates
+/// paragraphs with newlines; HTML collapses them, so a single string would
+/// show the whole chapter as one flat block.
+fn chapter_paragraphs(body: &str) -> Vec<String> {
+    body.replace("\r\n", "\n")
+        .split('\n')
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 pub fn canon_current_page(
@@ -2517,5 +2540,22 @@ impl BackupService {
             foreign_key_violations,
             deep_integrity_passed: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod paragraph_tests {
+    use super::chapter_paragraphs;
+
+    #[test]
+    fn a_body_is_rendered_as_one_paragraph_per_line() {
+        let body = "第一段。\r\n\r\n第二段。\n第三段。\n\n";
+        assert_eq!(chapter_paragraphs(body), vec!["第一段。", "第二段。", "第三段。"]);
+    }
+
+    #[test]
+    fn a_single_line_body_stays_one_paragraph() {
+        assert_eq!(chapter_paragraphs("只有一段。"), vec!["只有一段。"]);
+        assert!(chapter_paragraphs("\n\n  \n").is_empty());
     }
 }

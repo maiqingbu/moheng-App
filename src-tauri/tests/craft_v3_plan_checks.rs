@@ -39,7 +39,11 @@ fn plan() -> Value {
         "situationChange":{"before":"只管码头记账的小账房","after":"被彭三的人盯上的账房"},
         "scenes":[scene("江边码头"),scene("姑妈的面馆")],
         "newLosses":["前一天的记忆"],
-        "endHook":"面馆门板上贴了一张盖着红印的借据"
+        "endHook":"面馆门板上贴了一张盖着红印的借据",
+        "spine":{"goal":"林满要查清彭三调包的两箱货","change":"林满当众扣下调包货单，彭三的人开始盯他","cost":"姑妈的面馆被贴上借据"},
+        "openLoops":[{"id":"L1-1","question":"少的两箱货去了哪里","openedChapter":1,"dueChapter":8}],
+        "closedLoopIds":[],
+        "conflictSignature":{"place":"江边码头","people":["林满","老董"],"action":"为少了两箱货争起来"}
     }});
     // QC-1.2: a first chapter carries its imminent threat.
     plan["craft"]["scenes"][0]["conflict"] =
@@ -63,6 +67,20 @@ fn an_added_clause_cannot_hide_a_repeated_action_from_a_recent_goal() {
     current["chapterGoal"] = json!("陆照在哑叔铁钳敲击节奏的掩护下，将截流玉珏裹进紫穗草籽囊塞入丹炉风门夹层，并确认玉珏背面无纹、棱角齐整——代价不是消耗寿元，而是确认真相后左耳垂灰线彻底凝固如旧疤。");
     let problems = plan_problems(&current, 8, &bible, &ledger);
     assert!(has(&problems, "重复第 5 章的动作"), "{problems:?}");
+}
+
+#[test]
+fn a_written_event_the_plan_did_not_say_still_counts_as_done() {
+    let bible = bible();
+    let mut earlier = plan()["craft"].clone();
+    earlier["scenes"][0]["events"] = json!(["林满在码头核对了三遍货单"]);
+    // The prose did something the plan never listed; the next plan repeats it.
+    earlier["writtenEvents"] = json!(["林满把货箱翻过来，从夹层里摸出半张调包单"]);
+    let ledger = creation_ledger(&[(1, earlier)], &bible);
+    let mut next = plan();
+    next["craft"]["scenes"][0]["events"] = json!(["林满把货箱翻过来，从夹层里摸出半张调包单"]);
+    let problems = plan_problems(&next, 2, &bible, &ledger);
+    assert!(has(&problems, "重做了第 1 章"), "{problems:?}");
 }
 
 #[test]
@@ -100,6 +118,8 @@ fn devices_must_be_new_or_a_real_escalation_of_an_earlier_one() {
     escalated["craft"]["scenes"] = json!([scene("当铺后院"), scene("江边码头")]);
     escalated["craft"]["situationChange"]["after"] = json!("拿到了彭三借据的漏洞");
     escalated["craft"]["endHook"] = json!("当铺掌柜把一只旧表推到他面前");
+    escalated["craft"]["conflictSignature"] =
+        json!({"place":"当铺后院","people":["林满","掌柜"],"action":"拿旧表试探掌柜收不收赃"});
     let ok = plan_problems(&escalated, 2, &bible(), &ledger);
     assert!(ok.is_empty(), "{ok:?}");
 
@@ -281,7 +301,7 @@ fn an_unwritten_planned_ending_is_not_passed_to_the_next_planner_as_story_state(
     craft["situationChange"]["after"] = json!("东墙豁口深处的松枝震颤三次");
     craft["endHook"] = json!("柳执事带着密信从门内走出");
     let ledger = creation_ledger(&[(4, craft)], &bible());
-    let view = prompt_ledger(&ledger);
+    let view = prompt_ledger(&ledger, 4);
     assert_eq!(
         view["endings"][0],
         json!({"chapter":4,"plannedGoal":"确认纽扣的来源"})
@@ -302,7 +322,7 @@ fn the_planner_sees_a_bounded_ledger_while_checks_use_the_whole_history() {
         })
         .collect::<Vec<_>>();
     let ledger = creation_ledger(&prior, &bible());
-    let view = prompt_ledger(&ledger);
+    let view = prompt_ledger(&ledger, 15);
     assert_eq!(
         view["devices"],
         json!([{"chapter":15,"name":"听旧物","howUsed":"第15次的用法"}])
@@ -310,6 +330,12 @@ fn the_planner_sees_a_bounded_ledger_while_checks_use_the_whole_history() {
     assert_eq!(view["endings"].as_array().unwrap().len(), 10);
     assert_eq!(view["endings"][0]["chapter"], 6);
     assert_eq!(view["losses"].as_array().unwrap().len(), 10);
+    assert_eq!(view["spine"]["chapter"], 15);
+    assert_eq!(view["openLoops"]["loops"][0]["id"], "L1-1");
+    assert_eq!(
+        view["lastConflictSignature"]["signature"]["place"],
+        "江边码头"
+    );
     let mut early = plan();
     early["craft"]["device"] =
         json!({"name":"听旧物","status":"ESCALATED","howUsed":"第2次的用法"});
@@ -483,10 +509,10 @@ fn ld6_a_beat_the_plan_keeps_must_still_be_concrete() {
 }
 
 #[test]
-fn ld6_the_first_three_chapters_keep_the_win_their_opening_arc_names() {
+fn ld6_the_first_three_chapters_keep_the_change_their_opening_arc_names() {
     let plan = without_beats(plan(), &[]);
     let problems = plan_problems(&plan, 2, &bible(), &creation_ledger(&[], &bible()));
-    assert!(has(&problems, "主角赢的一局"), "{problems:?}");
+    assert!(has(&problems, "主角的具体变化"), "{problems:?}");
 }
 
 #[test]
@@ -516,10 +542,57 @@ fn ld6_a_beat_sent_empty_was_not_chosen() {
 }
 
 #[test]
-fn ld6_the_win_the_opening_arc_names_is_reported_missing_not_vague() {
+fn ld6_the_change_the_opening_arc_names_is_reported_missing_not_vague() {
     let plan = without_beats(plan(), &[]);
     let problems = plan_problems(&plan, 2, &bible(), &creation_ledger(&[], &bible()));
-    assert!(has(&problems, "主角赢的一局没写"), "{problems:?}");
+    assert!(has(&problems, "主角的具体变化没写"), "{problems:?}");
+}
+
+/// Batch 34: the planner names `protagonistChange`; the r2 contract still
+/// stores it as `protagonistWin`, so old plans and readers keep working.
+#[test]
+fn batch34_a_plan_change_is_stored_in_the_contract_win_field() {
+    let mut raw = plan();
+    let change = raw["craft"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protagonistWin")
+        .unwrap();
+    raw["craft"]["protagonistChange"] = change;
+    let normalized = ai_novel_production_system_core::planning::normalize_chapter_plan_model_output(
+        raw,
+        &[],
+        &json!({}),
+    );
+    assert!(
+        normalized["craft"].get("protagonistChange").is_none(),
+        "{normalized}"
+    );
+    assert_eq!(
+        normalized["craft"]["protagonistWin"],
+        json!("林满当着众人把调包的货单揪了出来")
+    );
+    let problems = plan_problems(&normalized, 1, &bible(), &creation_ledger(&[], &bible()));
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn batch34_a_blank_change_does_not_replace_the_win() {
+    let mut raw = plan();
+    raw["craft"]["protagonistChange"] = json!(" ");
+    let normalized = ai_novel_production_system_core::planning::normalize_chapter_plan_model_output(
+        raw,
+        &[],
+        &json!({}),
+    );
+    assert!(
+        normalized["craft"].get("protagonistChange").is_none(),
+        "{normalized}"
+    );
+    assert_eq!(
+        normalized["craft"]["protagonistWin"],
+        json!("林满当着众人把调包的货单揪了出来")
+    );
 }
 
 /// VD-1c: the planner sees when the antagonist and the cast were last on
@@ -748,4 +821,101 @@ fn promise_feedback_lists_the_unfulfilled_appointment() {
     let feedback = plan_feedback(&format!("B08_PLAN_PROMISE:{detail}")).unwrap();
     assert_eq!(feedback["rejectedFor"], "B08_PLAN_PROMISE");
     assert_eq!(feedback["problems"][0], detail);
+}
+
+/// Batch 31: a plan outside suspense must pass the same deterministic
+/// checks, so the system is not a single-genre tool.
+fn renamed_bible(pairs: &[(&str, &str)]) -> Value {
+    fn replace(value: Value, pairs: &[(&str, &str)]) -> Value {
+        match value {
+            Value::String(text) => {
+                let mut text = text;
+                for (from, to) in pairs {
+                    text = text.replace(from, to);
+                }
+                Value::String(text)
+            }
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(|item| replace(item, pairs)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(key, item)| (key, replace(item, pairs)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    replace(bible(), pairs)
+}
+
+fn person_in(name: &str, wants: &str, hides: &str, why_here: &str) -> Value {
+    json!({"name":name,"wants":wants,"hides":hides,"whyHere":why_here})
+}
+
+#[test]
+fn batch31_a_relationship_chapter_passes_without_mystery_material() {
+    let bible = renamed_bible(&[
+        ("林满", "许知遥"),
+        ("彭三", "程述"),
+        ("阿秋", "沈梨"),
+        ("老董", "周叔"),
+    ]);
+    let plan = json!({"payloadSchema":"chapter-plan.r2","chapterGoal":"许知遥在关店前把旧照片还给周叔","craft":{
+        "bigTurn":"周叔承认这张照片他一直替她收着",
+        "smallDiscovery":"照片背面有一行她母亲的字",
+        "situationChange":{"before":"把过去锁在抽屉里的人","after":"愿意把照片带回家的人"},
+        "scenes":[
+            {"place":"巷口便利店","people":[
+                person_in("许知遥","把照片还给周叔","她其实不想拿回照片","今晚替周叔看店"),
+                person_in("周叔","把照片留在店里","他答应过她母亲保管","每天这个时辰来关店")
+            ],"conflict":"周叔不肯收照片，她也不肯带走","events":["两人在柜台前把照片推来推去"],"readerQuestion":"照片背面写了什么"},
+            {"place":"城南合租屋","people":[
+                person_in("许知遥","想清楚要不要留下","她已经决定搬走","回来收拾行李"),
+                person_in("程述","问清她为什么躲着他","他也在准备离开","等她回来谈合租合同")
+            ],"conflict":"程述问她为什么回来得这么晚","events":["她把照片压进抽屉又拿出来"],"readerQuestion":"程述会不会问照片的来历"}
+        ],
+        "warmth":"周叔给她留了一杯温豆浆",
+        "emotionalBeat":"她看见照片边角被周叔用胶带补过",
+        "endHook":"照片背面浮出一行不属于她母亲的字",
+        "spine":{"goal":"许知遥要把母亲留下的照片带回家","change":"她决定面对照片背面的字","cost":"她把程述一个人留在合租屋"},
+        "openLoops":[{"id":"L8-1","question":"照片背面写了什么","openedChapter":8,"dueChapter":10}],
+        "closedLoopIds":[],
+        "conflictSignature":{"place":"巷口便利店","people":["许知遥","周叔"],"action":"为一张旧照片推来推去"}
+    }});
+    let problems = plan_problems(&plan, 8, &bible, &creation_ledger(&[], &bible));
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn batch31_a_cultivation_chapter_passes_without_a_mystery_case() {
+    let bible = renamed_bible(&[
+        ("林满", "顾长宁"),
+        ("彭三", "裴无咎"),
+        ("阿秋", "小满"),
+        ("老董", "铁叔"),
+    ]);
+    let plan = json!({"payloadSchema":"chapter-plan.r2","chapterGoal":"顾长宁在铁叔的剑庐里试出剑骨的裂纹","craft":{
+        "bigTurn":"剑骨一响，裴无咎留下的旧封印浮了出来",
+        "smallDiscovery":"裂纹的方向和师父当年留下的剑痕一致",
+        "device":{"name":"听剑","status":"NEW","howUsed":"握住剑柄听铁里的回声"},
+        "situationChange":{"before":"只会照谱练剑的外门弟子","after":"第一次听见剑骨里封印的人"},
+        "scenes":[
+            {"place":"铁叔的剑庐","people":[
+                person_in("顾长宁","试出剑骨裂纹","他怕被人发现自己在听剑","半夜溜进剑庐"),
+                person_in("铁叔","守住剑庐的规矩","他知道剑骨里有东西","守夜")
+            ],"conflict":"铁叔不许他在剑庐里拔剑","events":["顾长宁握住剑柄，听见铁里的回声"],"readerQuestion":"剑骨里封着谁"},
+            {"place":"后山石阶","people":[
+                person_in("顾长宁","确认火光从哪里来","他没告诉任何人剑鸣","追着声音上山"),
+                person_in("小满","问清他半夜上山的原因","她看见了他手上的铁锈","在石阶上等他")
+            ],"conflict":"小满问他为什么半夜上山","events":["两人在石阶上看见剑庐方向的火光"],"readerQuestion":"火光是谁放的"}
+        ],
+        "endHook":"剑柄上多了一道新鲜的指印",
+        "spine":{"goal":"顾长宁要查清剑骨里的封印","change":"他第一次听见剑骨里的封印","cost":"他欠下铁叔一个人情"},
+        "openLoops":[{"id":"L8-1","question":"剑骨里封着谁","openedChapter":8,"dueChapter":10}],
+        "closedLoopIds":[],
+        "conflictSignature":{"place":"铁叔的剑庐","people":["顾长宁","铁叔"],"action":"为能不能在剑庐拔剑争执"}
+    }});
+    let problems = plan_problems(&plan, 8, &bible, &creation_ledger(&[], &bible));
+    assert!(problems.is_empty(), "{problems:?}");
 }

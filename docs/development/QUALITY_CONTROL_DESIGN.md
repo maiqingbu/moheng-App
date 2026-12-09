@@ -178,9 +178,14 @@
 
 签约评估的豁免理由仍是“用技能包自带的规范”。
 
-## 6. 跨章事件重复（暂缓）
+## 6. 跨章事件重复（2026-12-08 更新）
 
-负责人 2026-10-26 决定暂缓。要拦的是“同一件事因为记忆断裂发生两次”，例如第 1 章已下旨北伐，第 2 章又下旨。判断这类重复需要时间线和真实状态，单靠文本比较做不到。等 QC-1 跑完再看剩下多少。
+2026-10-26 决定暂缓。要拦的是“同一件事因为记忆断裂发生两次”，例如第 1 章已下旨北伐，第 2 章又下旨。判断这类重复需要时间线和真实状态，单靠文本比较做不到。
+
+现行状态：
+- 已提供 `eventTimeline`（最近 40 条已记录事件 + 卷方向/上一章正文点名）进入规划与写作输入（WM-2d，2026-12-05）。
+- 章纲阶段增加保守提醒（WM-G8，2026-12-08）：计划事件与已记录事件至少 4 组 telling pairs 重合、且计划新增不足 3 组时，作为规划提醒交回；不阻断。
+- 复核确证仍须修正：判定“重演”时只校验引文可定位，不比较前后结果，导致写出新后果也被扣章（批次 47 仙侠第 8 章）。修正方向见 `CODE_MAP.md` G8 与架构 §39.4。
 
 ## 7. 待核实
 
@@ -204,3 +209,56 @@
 第 19 轮第 2 章的审计返回了 `COMPLETE_NO_CHANGE`，一条事实都没有。签约评估要读取开篇三章已记下的事实（`BOOK_PLAN_SIGNING_EVIDENCE_UNREACHABLE`），因此 22 个评估项全部无法核实，签约没有通过。
 
 现在开篇章节（`OPENING_BOOTSTRAP`）的审计如果没有任何 `canonCandidates`，就按 `B08_AUDIT_OPENING_CANON_REQUIRED` 带着说明重审一次，要求把正文里写到的事件，以及人物的处境、所在、持有物和关系变化都提取出来。重审仍然为空时，按原来的暂缓规则提交。测试：`tests/b2_red_behavior.rs` 的 `an_opening_audit_that_records_nothing_is_asked_again_so_signing_can_read_the_chapter`。
+
+## 9. 章质量报告（批次 44，2026-12-08）
+
+此前 `qualityReportRef` 在审计输入、终稿和回执里都是硬编码 `null`，闸门只验证证书完整性，所以“这一章质量如何”没有任何可计算口径。现在每一章在正文定稿后、审计之前，由 `chapter_quality` 计算一份 `chapter-quality-r1` 报告，并作为 `NarrativeQualityReport` 产物随同一提交包入库。
+
+五个维度全部来自管线已经算出的信号，不绑定任何作品、题材或人物：
+
+| 维度 | 权重 | 数据来源 | 计分 |
+| --- | --- | --- | --- |
+| `plan_fulfilled` | 35 | `chapter_craft::planned_scene_findings`：场景事件、计划结局、脊椎改变是否在正文落地 | 每项未落地 −34 |
+| `continuity` | 25 | `hard_fact_findings`（可证伪硬伤）+ 已确认连续性问题 | 硬伤 −50、连续性问题 −30 |
+| `repetition` | 15 | 改写后仍在正文的重复类问题（跨章复用、口头禅、复现事件、模板结尾等） | 每项 −20 |
+| `style` | 15 | `chapter_craft::rhythm_notes` 对风格卡目标的未达成项 | 每项 −25 |
+| `pacing` | 10 | 本章字数与 `chapterLengthRange` 的偏离 | 按区间宽度的百分比扣分 |
+
+判定：`BLOCK`（有硬伤或已确认连续性问题）、`REVIEW`（总分 < 75，或任一维度 < 70）、`PASS`。硬伤章在更早的检查里就已经挂起待审，不会走到提交；`REVIEW` 照常入库，但回执记录 `qualityStatus` 与 `qualityScore`，供验收与前端展示。
+
+接入点：`production.rs` 在候选定稿后构造报告与 `NarrativeQualityReport` 产物，`qualityReportRef` 同时写入审计输入、终稿与回执，报告产物进入同一 `CommitBundle`，因此提交后的章节不可能再出现空质量引用。
+
+报告负载与前端 `NarrativeQualityProjection` 对齐：`dimensions` 按维度名索引，附 `severity`（`risk`/`attention`/`info`）；`findings` 带 `findingId`、`dimension`、`severity`、`repairable`；另有 `softOnly:false`、`evaluatorKind:"DETERMINISTIC_RULES"`、`softAssessment.qualityScore`、`repairableDimensions`。生产中心显示“质量判定 + 总分”，维度名覆盖 `plan_fulfilled / continuity / repetition / style / pacing`。
+
+提示词（批次 45）：`PLAN_CHAPTER_CRAFT` 与 `RENDER_CHAPTER_CRAFT` 已分层为 `[PRIORITY]`、`[CONTRACT]`、`[CHAPTER TASK]` 及各领域小节，优先级为 ownerCorrections > 本章任务 > 输出契约与检查 > craftGuidance 方法 > 风格偏好。
+
+规则来源（批次 46）：上表的权重、每项扣分、`passScore` 与 `dimensionFloor` 已迁入版本化规则合同 `contracts/rules/chapter-quality-r1.json`；`chapter_quality` 编译期 `include_str!` 读取，代码只按维度名取用，不再保留第二份数值。改权重或阈值必须同时改合同与版本号。
+
+## 10. 章纲契约与语义核对（批次 46，2026-12-08）
+
+按 `PRODUCTION_RULES.md` §2/§3，新增 `chapter_contract`：从计划与当前阶段小步派生同一份五项交接，不新建账本。
+
+- `task`：阶段 `taskId`、`objective`、`outcomeRules.conditions`（可逐项验收的要求）与本章 `chapterGoal`；
+- `prior`：`situationChange.before`；
+- `mustChange`：`spine.change` 与 `situationChange.after`；
+- `optional`：计划选中的 `bigTurn / smallDiscovery / protagonistWin / warmth / emotionalBeat / device / newLosses`；
+- `mustPay`：`closedLoopIds`；
+- `closure`：`endHook` 与场景事件。
+
+派生结果写入渲染输入 `chapterContract` 与审计输入同名段。计划侧只校验契约本身可成立：`mustChange` 非空、`spine.change` 不得与 `spine.goal` 相同（`chapter_contract::completeness_problems` 接入 `plan_problems`）。
+
+审计侧（同一笔已付费的 `AUDIT_EXTRACT` 调用）新增可选输出 `contractVerdicts`：模型只对 `mustChange` 逐项给出 `{change, shown, quote}`；程序按 telling-pairs 把 verdict 匹配回契约项，引文必须在本章正文中定位（允许空白差异）。未核对的项记 `CONTRACT_CHANGE_UNJUDGED`，判为未发生的记 `CONTRACT_CHANGE_NOT_SHOWN`，引文找不到的记 `CONTRACT_QUOTE_UNVERIFIED`，全部进入本章提醒 `field: chapterContract`，不直接拦章（§6：自动核对不能替代人工复核）。核对结论写入审计 `normalization.chapterContract`，并复制到回执 `chapterContract`，供验收与生产中心读取。
+
+测试：`chapter_contract` 七个单测覆盖五项派生、空改变、目标重复、PASS/REVIEW/UNVERIFIED 与引文定位；`chapter_quality` 增加规则合同加载断言。`cargo test --lib` 606 通过。
+
+测试：`chapter_quality` 五个单测覆盖 PASS/BLOCK/REVIEW 与各维度；`b08_h03` 断言每章恰好一份质量报告且判定合法；craft v2 回归只保留“v1.2 enrichment 与 taste profile 仍停用”。
+
+### 5f. 跨章复制与复核容错（2026-12-08，批次 47）
+
+十个真实章节的人工复核发现第 4 章有 1193 字与第 2 章逐字相同，第 6、8 章各有百余字复用，第 9、10 章有章内拼接重复。代码归因与处理：
+
+- **跨章长片段**：`chapter_craft::copied_prior_span` 以 80 字窗口在最近 3 章正文里查找，命中后扩展到最长连续重合；`copied_span_findings` 把整段作为 HIGH 发现送进既有改写，改不掉时由 `B08_PRIOR_COPY_SPAN` 阻止入库。整章复制仍由 `B08_RENDER_PRIOR_CHAPTER_COPY` 处理。
+- **复核容错**：`CHECK_CONTINUITY` / `CONFIRM_NARRATIVE_CONTINUITY` 的回包解析失败时，`salvage_continuity_payload` 按合同字段重建，逐项校验；坏项去掉 `hardEvidence` 后保留，额外字段裁掉；一个有效项都没有才继续报错。原拒绝原因以 `B08_CONTINUITY_PAYLOAD_SALVAGED` 记在复核错误里，不丢弃有效发现。这是 §4“只保留已核验的部分”和 §5“形状错误优先修正字段”的落地。
+- **章内重复**：`repeated_sentence_span`（≥20 字、第三次出现）与 100 字连续窗口对所有章节生效，统一报 `B08_RENDER_DUPLICATE_SPAN`；此前只在开篇三章硬拦。
+- 复核的重复维度仍只统计上游 finding code，本次没有改动评分口径；跨章重合的确定性度量留下一步。
+

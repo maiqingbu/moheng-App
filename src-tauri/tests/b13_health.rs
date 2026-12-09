@@ -1620,10 +1620,13 @@ fn b13_projection_is_rebuilt_on_demand_after_cache_rows_are_removed() {
     )
     .unwrap();
     connection.execute("INSERT INTO books(book_id,project_id,book_no,title,status,created_at,updated_at) VALUES ('book:b13:cache',?1,1,'缓存测试','ACTIVE',?2,?2)", libsql_rusqlite::params![project_id, NOW]).unwrap();
-    connection.execute("INSERT INTO book_health_projection(project_id,book_id,score,level,open_obligations,progress_to_ending,checked_at,payload_json) VALUES (?1,'book:b13:cache',0,'risk',99,0,?2,'{\"stale\":true}')", libsql_rusqlite::params![project_id, NOW]).unwrap();
+    // T50: book_health_projection was never wired and is dropped; the real
+    // rebuildable health cache is health_projection_state. Mark it dirty and
+    // remove it, then the on-demand query must rebuild the same output.
+    connection.execute("UPDATE health_projection_state SET status='REBUILD_REQUIRED', source_revision=-1, updated_at=?2 WHERE project_id=?1", libsql_rusqlite::params![project_id, NOW]).unwrap();
     connection
         .execute(
-            "DELETE FROM book_health_projection WHERE project_id=?1",
+            "DELETE FROM health_projection_state WHERE project_id=?1",
             [&project_id],
         )
         .unwrap();

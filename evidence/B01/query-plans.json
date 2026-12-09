@@ -1,7 +1,7 @@
 {
   "batch": "B01",
   "failing": 0,
-  "passing": 17,
+  "passing": 16,
   "queries": [
     {
       "indexUsed": "idx_artifacts_project_paging",
@@ -160,18 +160,6 @@
       "table": "reader_desires"
     },
     {
-      "indexUsed": "idx_reader_desire_events_desire",
-      "name": "reader_desire_events_desire",
-      "note": "served by idx_reader_desire_events_desire",
-      "pass": true,
-      "queryPlan": [
-        "SEARCH reader_desire_events USING INDEX idx_reader_desire_events_desire (desire_id=? AND chapter_id=?)"
-      ],
-      "sql": "SELECT * FROM reader_desire_events WHERE desire_id='probe' AND chapter_id='probe'",
-      "status": "EXACT",
-      "table": "reader_desire_events"
-    },
-    {
       "indexUsed": "idx_chapters_volume_no",
       "name": "chapters_volume_no",
       "note": "served by idx_chapters_volume_no",
@@ -209,5 +197,5 @@
     }
   ],
   "spec": "V2.1 §21.3 core-query index coverage",
-  "totalQueries": 17
+  "totalQueries": 16
 }

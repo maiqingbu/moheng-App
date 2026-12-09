@@ -411,9 +411,28 @@ fn confirm_craft_setup(state: &KernelState, prefix: &str, project_id: &str) {
     );
 }
 
-/// The harness premise: the urban mystery by default, or a cultivation
-/// story with `MOHENG_REAL_PREMISE=xianxia` (owner, 2026-11-01).
+/// The harness premise: the urban mystery by default, a cultivation story
+/// with `MOHENG_REAL_PREMISE=xianxia` (owner, 2026-11-01), or a realistic
+/// romance with `MOHENG_REAL_PREMISE=romance` (batch 33: a non-supernatural
+/// story to check the opening prompts are not tied to mystery beats).
 fn premise() -> (serde_json::Value, serde_json::Value) {
+    if std::env::var("MOHENG_REAL_PREMISE").as_deref() == Ok("romance") {
+        return (
+            json!({
+                "idea":"老城区一家独立书店的年轻店主，与多年未见的初恋重逢；对方带着一份旧城改造评估报告，而书店正是名单上的最后一户。前三章必须完成重逢、暴露立场冲突、做出第一次有代价的选择。",
+                "tags":["现代言情","都市","重逢","现实向"],
+                "forbidden":"不使用车祸失忆，不用绝症梗，不靠第三者误会推进，不提前揭开当年分手的真正原因"
+            }),
+            json!({
+                "protagonist":"旧书店店主程雨",
+                "desire":"保住父亲留下的书店，也弄清当年分手真正的原因",
+                "mechanism":"她靠给街坊代写书信和整理旧物维持书店，每接一封代写的信都要先听完对方不愿对家人说出口的话，再替对方决定哪些写进去、哪些留下",
+                "conflict":"旧城改造的评估负责人正是她当年的恋人顾行舟，书店在拆迁名单最后一户，两人必须在公事与旧情之间做选择",
+                "readerPromise":"每一章都推进一次关系与处境的交换：靠近一步就要付出一分现实代价，读者看着两个人在拆迁倒计时里重新认识彼此",
+                "forbiddenReveals":["前三章不揭开当年分手的真正原因","不提前揭示拆迁评估背后的利益方"]
+            }),
+        );
+    }
     if std::env::var("MOHENG_REAL_PREMISE").as_deref() == Ok("xianxia") {
         return (
             json!({
@@ -446,6 +465,26 @@ fn premise() -> (serde_json::Value, serde_json::Value) {
             "forbiddenReveals":["前三章不得揭晓最终幕后者","不得证明姐姐已经死亡"]
         }),
     )
+}
+
+/// The three opening chapter goals for the harness premise; the mystery ones
+/// stay the default.
+fn premise_opening_goals() -> [&'static str; 3] {
+    if std::env::var("MOHENG_REAL_PREMISE").as_deref() == Ok("romance") {
+        return [
+            "让程雨与顾行舟在书店重逢，并当面看到书店被列入拆迁评估名单。",
+            "让两人因评估标准正面冲突，程雨做出第一个有代价的让步或坚持。",
+            "让程雨在评估报告里发现一处异常，与顾行舟有一次真实的靠近，同时保留当年分手的悬念。",
+        ];
+    }
+    if std::env::var("MOHENG_REAL_PREMISE").as_deref() == Ok("xianxia") {
+        return [
+            "让陆照第一次点燃废丹救下丹房，并亲眼确认自己少活了一年。",
+            "让陆照在继续点丹与另寻出路之间作出主动选择，并发现灵脉租约的条款被人改过。",
+            "让陆照追查租约的第一条线索，拿到能证明租约不公的证据，同时保留幕后者的悬念。",
+        ];
+    }
+    OPENING_GOALS
 }
 
 /// A new project from the harness idea, taken through directions, setup
@@ -639,15 +678,18 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
         );
         (project_id, chapter_ids)
     } else {
-        create_real_project(&state, &prefix, &title)
+        let created = create_real_project(&state, &prefix, &title);
+        if std::env::var("MOHENG_REAL_CRAFT_SETUP").as_deref() == Ok("1") {
+            // Batch 33: confirm the bible and style card so the chapters plan
+            // as CRAFT r2, which is the path the opening prompts belong to.
+            confirm_craft_setup(&state, &prefix, &created.0);
+        }
+        created
     };
 
+    let goals = premise_opening_goals();
     for (index, chapter_id) in chapter_ids.iter().enumerate() {
-        let chapter_goal = [
-            "完成首次记忆修复委托，并让沈砚亲眼确认修复会抹去自己的现实痕迹。",
-            "让沈砚在停止调查与继续追查之间作出主动选择，并找到篡改并非事故的证据。",
-            "让沈砚追踪第一条幕后线索，兑现前三章的局部谜题回报，同时保留姐姐去向悬念。",
-        ][index];
+        let chapter_goal = goals[index];
         let committed = state
             .manager
             .open(&project_id, "", NOW)
@@ -851,8 +893,9 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
     let completed_runs: i64 = connection
         .query_row(
             // Plan, render and audit may each use their own configured model
-            // (owner decisions 2026-10-17/18), so count by capability.
-            "SELECT COUNT(*) FROM model_runs WHERE project_id=?1 AND provider='openai-compatible' AND capability IN ('PLAN_STRATEGY','RENDER_CHAPTER','AUDIT_EXTRACT') AND status='COMPLETED'",
+            // (owner decisions 2026-10-17/18), so count by capability. CRAFT
+            // r2 plans and renders under its own capabilities.
+            "SELECT COUNT(*) FROM model_runs WHERE project_id=?1 AND provider='openai-compatible' AND capability IN ('PLAN_STRATEGY','RENDER_CHAPTER','PLAN_CHAPTER_CRAFT','RENDER_CHAPTER_CRAFT','AUDIT_EXTRACT') AND status='COMPLETED'",
             [&project_id],
             |row| row.get(0),
         )
@@ -1312,28 +1355,8 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
             .all(|(_, count)| (1800..=2420).contains(count)),
         "{word_counts:?}"
     );
-    let verified_bindings: i64 = connection.query_row(
-        "SELECT COUNT(DISTINCT c.chapter_id)
-         FROM chapters c
-         JOIN artifact_payloads f ON f.artifact_id=c.final_artifact_id AND f.version=c.final_version
-         JOIN canonical_heads h ON h.project_id=c.project_id AND h.artifact_type='ProductionReceipt'
-         JOIN artifact_payloads r ON r.artifact_id=h.artifact_id AND r.version=h.version AND r.payload_hash=h.payload_hash
-         JOIN artifact_payloads a ON a.artifact_id=json_extract(r.payload_json,'$.auditRef.artifactId')
-             AND a.version=json_extract(r.payload_json,'$.auditRef.version')
-             AND a.payload_hash=json_extract(r.payload_json,'$.auditRef.payloadHash')
-         JOIN artifact_payloads p ON p.artifact_id=json_extract(r.payload_json,'$.chapterPlanRef.artifactId')
-             AND p.version=json_extract(r.payload_json,'$.chapterPlanRef.version')
-             AND p.payload_hash=json_extract(r.payload_json,'$.chapterPlanRef.payloadHash')
-         WHERE c.project_id=?1 AND c.status='COMMITTED' AND c.chapter_no BETWEEN 1 AND 10
-             AND json_extract(r.payload_json,'$.chapterId')=c.chapter_id
-             AND json_extract(r.payload_json,'$.finalChapterRef.artifactId')=f.artifact_id
-             AND json_extract(r.payload_json,'$.finalChapterRef.version')=f.version
-             AND json_extract(r.payload_json,'$.finalChapterRef.payloadHash')=f.payload_hash
-             AND json_extract(f.payload_json,'$.auditRef')=json_extract(r.payload_json,'$.auditRef')
-             AND json_extract(f.payload_json,'$.chapterPlanRef')=json_extract(r.payload_json,'$.chapterPlanRef')",
-        [&project_id], |row| row.get(0),
-    ).unwrap();
-    let acceptance = ten_chapter_acceptance(verified_bindings);
+    let bound = bound_chapters(&connection, &project_id);
+    let acceptance = ten_chapter_acceptance(&connection, &project_id, &bound);
     if let Ok(out) = std::env::var("MOHENG_CRAFT_LAB_OUT") {
         let out = std::path::Path::new(&out);
         write_ten_chapter_evidence(&connection, &project_id, out);
@@ -1346,27 +1369,251 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
     println!(
         "REAL_TEN_CHAPTER_RESULT projectId={project_id} wordCounts={word_counts:?} modelRuns={runs} acceptance={acceptance}"
     );
-    assert_eq!(verified_bindings, 10, "{acceptance}");
+    assert_eq!(bound.len(), 10, "{acceptance}");
+    assert_eq!(acceptance["overallStatus"], "PASS", "{acceptance}");
 }
 
-fn ten_chapter_acceptance(verified_bindings: i64) -> serde_json::Value {
-    json!({
-        "flowStatus":"PASS",
-        "evidenceBindingStatus": if verified_bindings == 10 { "PASS" } else { "FAIL" },
-        "verifiedReceiptBindings":verified_bindings,
-        "evidenceStatus": if verified_bindings == 10 { "REVIEW_REQUIRED" } else { "FAIL" },
-        "proseQualityStatus":"REVIEW_REQUIRED",
-        "overallStatus": if verified_bindings == 10 { "REVIEW_REQUIRED" } else { "FAIL" },
-    })
+/// The chapters whose final chapter, receipt, audit and plan all resolve to
+/// the same contents: the fourth passing condition, measured per chapter.
+fn bound_chapters(connection: &libsql_rusqlite::Connection, project_id: &str) -> Vec<i64> {
+    connection
+        .prepare(
+            "SELECT c.chapter_no
+             FROM chapters c
+             JOIN artifact_payloads f ON f.artifact_id=c.final_artifact_id AND f.version=c.final_version
+             JOIN canonical_heads h ON h.project_id=c.project_id AND h.artifact_type='ProductionReceipt'
+             JOIN artifact_payloads r ON r.artifact_id=h.artifact_id AND r.version=h.version AND r.payload_hash=h.payload_hash
+             JOIN artifact_payloads a ON a.artifact_id=json_extract(r.payload_json,'$.auditRef.artifactId')
+                 AND a.version=json_extract(r.payload_json,'$.auditRef.version')
+                 AND a.payload_hash=json_extract(r.payload_json,'$.auditRef.payloadHash')
+             JOIN artifact_payloads p ON p.artifact_id=json_extract(r.payload_json,'$.chapterPlanRef.artifactId')
+                 AND p.version=json_extract(r.payload_json,'$.chapterPlanRef.version')
+                 AND p.payload_hash=json_extract(r.payload_json,'$.chapterPlanRef.payloadHash')
+             WHERE c.project_id=?1 AND c.status='COMMITTED' AND c.chapter_no BETWEEN 1 AND 10
+                 AND json_extract(r.payload_json,'$.chapterId')=c.chapter_id
+                 AND json_extract(r.payload_json,'$.finalChapterRef.artifactId')=f.artifact_id
+                 AND json_extract(r.payload_json,'$.finalChapterRef.version')=f.version
+                 AND json_extract(r.payload_json,'$.finalChapterRef.payloadHash')=f.payload_hash
+                 AND json_extract(f.payload_json,'$.auditRef')=json_extract(r.payload_json,'$.auditRef')
+                 AND json_extract(f.payload_json,'$.chapterPlanRef')=json_extract(r.payload_json,'$.chapterPlanRef')
+             ORDER BY c.chapter_no",
+        )
+        .unwrap()
+        .query_map([project_id], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+/// Batch 50: re-run the ten-chapter acceptance against an existing project,
+/// without new model calls. Set `MOHENG_ACCEPTANCE_PROJECT` to a project id.
+#[test]
+#[ignore = "re-checks an existing ten-chapter project; set MOHENG_ACCEPTANCE_PROJECT"]
+fn existing_project_ten_chapter_acceptance() {
+    let project_id = std::env::var("MOHENG_ACCEPTANCE_PROJECT").expect("MOHENG_ACCEPTANCE_PROJECT");
+    let (_paths, state) = real_state();
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    let bound = bound_chapters(&connection, &project_id);
+    let acceptance = ten_chapter_acceptance(&connection, &project_id, &bound);
+    println!("{}", serde_json::to_string(&acceptance).unwrap());
+    assert_eq!(acceptance["overallStatus"], "PASS");
+}
+
+/// The owner's four passing conditions over the ten acceptance chapters
+/// (2026-12-08): signing pass with the platform confirmation, no hard fact or
+/// confirmed continuity blocker, length inside the chapter's range, and the
+/// chapter, receipt, audit, plan, facts and memory all read back and agree.
+fn ten_chapter_acceptance(
+    connection: &libsql_rusqlite::Connection,
+    project_id: &str,
+    bound: &[i64],
+) -> serde_json::Value {
+    use ai_novel_production_system_core::chapter_length::{
+        work_platform, ChapterLengthRange, DEFAULT_CHAPTER_LENGTH_RANGE,
+    };
+    use ai_novel_production_system_core::chapter_quality::{
+        chapter_passes, work_acceptance, ChapterPassInputs,
+    };
+    let signing = ai_novel_production_system_core::repositories::production::ProductionRepository::center_projection(
+        connection, project_id,
+    )
+    .map(|projection| projection["signing"].clone())
+    .unwrap_or(serde_json::Value::Null);
+    let signing_confirmed =
+        signing["status"] == "PASS" && signing["confirmation"]["confirmed"] == true;
+    // WM-1: the memory is derived from the receipts and production refreshes
+    // it at commit. This acceptance work was committed before that refresh
+    // existed, so the harness rebuilds the projection once, the same way the
+    // product does after a commit, before reading the memory back.
+    let (memory_projection_status, memory_projection_error) =
+        match ai_novel_production_system_core::repositories::work_memory::refresh(
+            connection, project_id,
+        ) {
+            Ok(()) => ("UPDATED", serde_json::Value::Null),
+            Err(error) => ("DEFERRED_REBUILDABLE", json!(error)),
+        };
+    let work_settings =
+        ai_novel_production_system_core::repositories::provider::ProviderSettingsRepository::read_project(
+            connection, project_id,
+        )
+        .unwrap_or_else(|_| json!({}));
+    let platform = work_platform(connection, project_id, &work_settings)
+        .ok()
+        .flatten();
+    let range = ChapterLengthRange::resolve(
+        None,
+        None,
+        work_settings.get("chapterLengthRange"),
+        platform.as_deref(),
+    )
+    .unwrap_or(DEFAULT_CHAPTER_LENGTH_RANGE);
+    let mut statement = connection
+        .prepare(
+            "SELECT c.chapter_no,c.status,c.word_count,
+                    json_extract(q.payload_json,'$.hardFacts'),
+                    json_extract(q.payload_json,'$.continuityBlockers'),
+                    json_extract(q.payload_json,'$.dimensions.continuity.score'),
+                    json_extract(f.payload_json,'$.body'),
+                    (SELECT COUNT(*) FROM canon_facts cf WHERE cf.project_id=c.project_id AND cf.source_chapter_id=c.chapter_id),
+                    (SELECT COUNT(*) FROM work_memory wm WHERE wm.project_id=c.project_id AND wm.chapter_id=c.chapter_id),
+                    (SELECT COUNT(*) FROM work_memory_sources ws WHERE ws.project_id=c.project_id AND ws.chapter_id=c.chapter_id)
+             FROM chapters c
+             JOIN artifact_payloads f ON f.artifact_id=c.final_artifact_id AND f.version=c.final_version
+             JOIN canonical_heads h ON h.project_id=c.project_id AND h.artifact_type='ProductionReceipt'
+             JOIN artifact_payloads r ON r.artifact_id=h.artifact_id AND r.version=h.version AND r.payload_hash=h.payload_hash
+                 AND json_extract(r.payload_json,'$.chapterId')=c.chapter_id
+             LEFT JOIN artifact_payloads q ON q.artifact_id=json_extract(r.payload_json,'$.qualityReportRef.artifactId')
+                 AND q.version=json_extract(r.payload_json,'$.qualityReportRef.version')
+                 AND q.payload_hash=json_extract(r.payload_json,'$.qualityReportRef.payloadHash')
+             WHERE c.project_id=?1 AND c.chapter_no BETWEEN 1 AND 10
+             ORDER BY c.chapter_no",
+        )
+        .unwrap();
+    let chapters = statement
+        .query_map([project_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let passes = chapters
+        .into_iter()
+        .map(
+            |(
+                chapter_no,
+                status,
+                characters,
+                hard_facts,
+                blockers,
+                continuity_score,
+                body,
+                facts,
+                memories,
+                memory_synced,
+            )| {
+                // Reports written before this check carry no counts; the body
+                // and the continuity dimension still measure them.
+                let hard_facts = hard_facts.unwrap_or_else(|| {
+                    ai_novel_production_system_core::chapter_craft::hard_fact_findings(&body).len()
+                        as i64
+                });
+                let blockers = blockers.unwrap_or_else(|| {
+                    if continuity_score.is_some_and(|score| score < 100) && hard_facts == 0 {
+                        1
+                    } else {
+                        0
+                    }
+                });
+                chapter_passes(&ChapterPassInputs {
+                    chapter_no: chapter_no as u32,
+                    committed: status == "COMMITTED",
+                    hard_facts: hard_facts as usize,
+                    continuity_blockers: blockers as usize,
+                    characters,
+                    range,
+                    artifacts_bound: bound.contains(&chapter_no),
+                    facts_readable: facts > 0,
+                    // Batch 50: a chapter can legitimately fix no lasting
+                    // detail. What must hold is that its memory was rebuilt from
+                    // the receipt (the source row matches its hash), even when
+                    // the projection is empty.
+                    memory_readable: memories > 0 || memory_synced > 0,
+                })
+            },
+        )
+        .collect::<Vec<_>>();
+    let mut acceptance = work_acceptance(signing_confirmed, 10, &passes);
+    acceptance["verifiedReceiptBindings"] = json!(bound.len());
+    acceptance["memoryProjectionStatus"] = json!(memory_projection_status);
+    acceptance["memoryProjectionError"] = memory_projection_error;
+    acceptance
+        .as_object_mut()
+        .unwrap()
+        .insert("flowStatus".into(), json!("PASS"));
+    acceptance["proseQualityStatus"] = json!("REVIEW_REQUIRED");
+    acceptance
 }
 
 #[test]
-fn ten_committed_chapters_do_not_certify_story_evidence_or_prose_quality() {
+fn acceptance_follows_the_owner_four_conditions() {
+    use ai_novel_production_system_core::chapter_length::ChapterLengthRange;
+    use ai_novel_production_system_core::chapter_quality::{
+        chapter_passes, work_acceptance, ChapterPassInputs,
+    };
+    let clean = |chapter_no: u32| {
+        chapter_passes(&ChapterPassInputs {
+            chapter_no,
+            committed: true,
+            hard_facts: 0,
+            continuity_blockers: 0,
+            characters: 2100,
+            range: ChapterLengthRange {
+                min: 1800,
+                max: 2200,
+            },
+            artifacts_bound: true,
+            facts_readable: true,
+            memory_readable: true,
+        })
+    };
+    let clean_ten = (1..=10).map(clean).collect::<Vec<_>>();
     assert_eq!(
-        ten_chapter_acceptance(10)["overallStatus"],
-        "REVIEW_REQUIRED"
+        work_acceptance(true, 10, &clean_ten)["overallStatus"],
+        "PASS"
     );
-    assert_eq!(ten_chapter_acceptance(9)["evidenceStatus"], "FAIL");
+    assert_eq!(
+        work_acceptance(true, 10, &clean_ten[..9])["overallStatus"],
+        "FAIL"
+    );
+    let mut out_of_range = clean_ten;
+    out_of_range[4] = chapter_passes(&ChapterPassInputs {
+        chapter_no: 5,
+        committed: true,
+        hard_facts: 0,
+        continuity_blockers: 0,
+        characters: 3000,
+        range: ChapterLengthRange {
+            min: 1800,
+            max: 2200,
+        },
+        artifacts_bound: true,
+        facts_readable: true,
+        memory_readable: true,
+    });
+    let failed = work_acceptance(true, 10, &out_of_range);
+    assert_eq!(failed["overallStatus"], "FAIL");
+    assert_eq!(failed["failedChapters"], json!([5]));
 }
 
 /// For evaluation: each chapter's prose, and per chapter the plan revision,
@@ -2428,7 +2675,7 @@ fn configured_provider_craft_lab_writes_with_ledgers_and_edits() {
             body.chars().count(),
             findings.len()
         );
-        report.push_str(&format!("\n## 第 {chapter} 章\n- 大转折：{}\n- 小发现：{}\n- 主角赢下的一局：{}\n- 异常手法：{}（{}）\n- 温度或幽默：{}\n- 情感时刻：{}\n- 新失去：{}\n- 结尾局面：{}\n- 写后检查：{} 条问题，采纳修改 {} 处\n",
+        report.push_str(&format!("\n## 第 {chapter} 章\n- 大转折：{}\n- 小发现：{}\n- 主角的具体变化：{}\n- 异常手法：{}（{}）\n- 温度或幽默：{}\n- 情感时刻：{}\n- 新失去：{}\n- 结尾局面：{}\n- 写后检查：{} 条问题，采纳修改 {} 处\n",
             plan["bigTurn"].as_str().unwrap_or(""), plan["smallDiscovery"].as_str().unwrap_or(""), plan["win"].as_str().unwrap_or(""),
             plan["deviceUsed"]["device"].as_str().unwrap_or(""), plan["deviceUsed"]["newOrEscalated"].as_str().unwrap_or(""),
             plan["warmthOrHumor"].as_str().unwrap_or(""), plan["emotionalBeat"].as_str().unwrap_or(""),
@@ -2708,7 +2955,7 @@ fn configured_provider_craft_lab_writes_round_five() {
             body.chars().count(),
             findings.len()
         );
-        report.push_str(&format!("\n## 第 {chapter} 章\n- 日常戏：{}\n- 大转折：{}\n- 小发现：{}\n- 主角赢下的一局：{}\n- 异常手法：{}（{}）\n- 温度或幽默：{}\n- 情感时刻：{}\n- 新失去：{}\n- 结尾局面：{}\n- 写后检查：{} 条，采纳修改 {} 处\n",
+        report.push_str(&format!("\n## 第 {chapter} 章\n- 日常戏：{}\n- 大转折：{}\n- 小发现：{}\n- 主角的具体变化：{}\n- 异常手法：{}（{}）\n- 温度或幽默：{}\n- 情感时刻：{}\n- 新失去：{}\n- 结尾局面：{}\n- 写后检查：{} 条，采纳修改 {} 处\n",
             plan["normalWorldScene"].as_str().unwrap_or(""), plan["bigTurn"].as_str().unwrap_or(""), plan["smallDiscovery"].as_str().unwrap_or(""), plan["win"].as_str().unwrap_or(""),
             plan["deviceUsed"]["device"].as_str().unwrap_or(""), plan["deviceUsed"]["newOrEscalated"].as_str().unwrap_or(""),
             plan["warmthOrHumor"].as_str().unwrap_or(""), plan["emotionalBeat"].as_str().unwrap_or(""),
@@ -2973,7 +3220,7 @@ fn configured_provider_craft_lab_writes_round_six() {
             findings.len(),
             facts.len()
         );
-        report.push_str(&format!("\n## 第 {chapter} 章\n- 处境变化：{} → {}\n- 大转折：{}\n- 主角赢下的一局：{}\n- 场景：{}\n- 配角作用：{}\n- 温度或幽默：{}\n- 写后检查：{} 条，采纳修改 {} 处\n",
+        report.push_str(&format!("\n## 第 {chapter} 章\n- 处境变化：{} → {}\n- 大转折：{}\n- 主角的具体变化：{}\n- 场景：{}\n- 配角作用：{}\n- 温度或幽默：{}\n- 写后检查：{} 条，采纳修改 {} 处\n",
             plan["situationChange"]["before"].as_str().unwrap_or(""), plan["situationChange"]["after"].as_str().unwrap_or(""),
             plan["bigTurn"].as_str().unwrap_or(""), plan["win"].as_str().unwrap_or(""),
             plan["scenes"].as_array().map(|s| s.iter().filter_map(|x| x["place"].as_str()).collect::<Vec<_>>().join(" → ")).unwrap_or_default(),

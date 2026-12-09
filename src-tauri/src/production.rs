@@ -29,6 +29,57 @@ use crate::repositories::runtime::{
     ModelTransportDiagnostic, OsKeychainSecretStore, RuntimeError, SecretStore, TransportFailure,
     TransportResponse, TransportUsage,
 };
+
+/// Batch 38: what the receipt may count as confirmed. The confirmation step
+/// can dismiss narrative candidates, but `rules` kept them; a dismissed
+/// quote is not a finding the chapter still has to answer.
+fn confirmed_rule_codes(rules: &[Value], dismissed: &[Value]) -> Vec<Value> {
+    let dismissed_quotes = dismissed
+        .iter()
+        .filter_map(|item| item["candidate"]["currentPassage"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    rules
+        .iter()
+        .filter(|rule| {
+            !rule["quote"]
+                .as_str()
+                .is_some_and(|quote| dismissed_quotes.contains(quote))
+        })
+        .filter_map(|rule| rule["code"].as_str().map(|code| json!(code)))
+        .collect()
+}
+
+/// Batch 38: a finding whose quoted passage is gone from the final body was
+/// acted on by the rewrite; one still present was not applied.
+fn applied_rule_codes(findings: &[&Value], body: &str) -> Vec<Value> {
+    findings
+        .iter()
+        .filter(|finding| {
+            finding["quote"]
+                .as_str()
+                .is_some_and(|quote| !body.contains(quote))
+        })
+        .filter_map(|finding| finding["code"].as_str().map(|code| json!(code)))
+        .collect()
+}
+
+/// Batch 36: the story's people and scene places. A phrase window that
+/// overlaps one of them is a fact, not reused prose.
+fn story_phrases(writing: Option<&crate::craft_plan::WritingContext>, plan: &Value) -> Vec<String> {
+    let mut phrases = writing
+        .map(|writing| writing.chapter_people(plan).1)
+        .unwrap_or_default();
+    for scene in plan["craft"]["scenes"].as_array().into_iter().flatten() {
+        if let Some(place) = scene["place"]
+            .as_str()
+            .map(str::trim)
+            .filter(|place| !place.is_empty())
+        {
+            phrases.push(place.to_owned());
+        }
+    }
+    phrases
+}
 use crate::stable_id::{StableIdKind, StableIdentityFactory};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1032,7 +1083,7 @@ pub fn execute_production_model(
     }
     if let Some(parsed) = outcome.parsed.take() {
         outcome.parsed = Some(
-            match parse_provider_model_payload_for_capability(parsed, capability).and_then(
+            match parse_provider_model_payload_for_capability(parsed.clone(), capability).and_then(
                 |payload| {
                     // LD-1: a fresh reply must be on its step's output spec.
                     if outcome.replayed {
@@ -1044,11 +1095,21 @@ pub fn execute_production_model(
             ) {
                 Ok(payload) => payload,
                 Err(error) => {
-                    DurableModelRunner::mark_model_payload_parse_failure(
-                        connection, &spec, &error, now,
-                    )
-                    .map_err(|runtime_error| runtime_error.to_string())?;
-                    return Err(error);
+                    // Batch 47: a continuity reply that only fails on one
+                    // advisory item is rebuilt from the parts that verify;
+                    // the rejection stays recorded on the reply.
+                    if let Some(mut salvaged) =
+                        crate::chapter_craft::salvage_continuity_payload(capability, &parsed)
+                    {
+                        salvaged["_salvaged"] = json!(error);
+                        salvaged
+                    } else {
+                        DurableModelRunner::mark_model_payload_parse_failure(
+                            connection, &spec, &error, now,
+                        )
+                        .map_err(|runtime_error| runtime_error.to_string())?;
+                        return Err(error);
+                    }
                 }
             },
         );
@@ -1232,6 +1293,11 @@ impl ReservedRuns {
 /// (see `chapter_craft::plan_feedback`) is planned again with the reason, up
 /// to `PLAN_FEEDBACK_ROUNDS` times (owner decision 2026-10-25); the rejected
 /// runs stay recorded. Returns the accepted plan and the run that produced it.
+/// Prepares the rejected plan a replan starts from; book and volume
+/// directions remove the steps that replay the opening.
+pub type PreviousPlanPrep<'a> = dyn Fn(&Value, &Value, &Value) -> Value + 'a;
+
+#[allow(clippy::too_many_arguments)]
 pub fn plan_chapter_with_feedback(
     connection: &libsql_rusqlite::Connection,
     gateway: &dyn ProductionModelGateway,
@@ -1240,6 +1306,7 @@ pub fn plan_chapter_with_feedback(
     input: Value,
     now: &str,
     accept: &dyn Fn(Value, bool) -> Result<(Value, Vec<String>), String>,
+    previous_direction: Option<&PreviousPlanPrep<'_>>,
 ) -> Result<(Value, String, Vec<String>), String> {
     let plan = |spec: &ModelRunSpec, input: Value| {
         execute_production_model_with_profile(
@@ -1275,14 +1342,11 @@ pub fn plan_chapter_with_feedback(
             round => format!(":plan-feedback-{round}"),
         };
         let replan = follow_up_spec(spec, &suffix, round)?;
-        if matches!(
-            spec.capability.as_str(),
-            crate::book_direction::PLAN_BOOK_DIRECTION
-                | crate::book_direction::PLAN_VOLUME_DIRECTION
-        ) {
-            let mut previous = last.clone();
-            crate::book_direction::tidy(&mut previous, &input);
-            crate::book_direction::drop_replayed_steps(&mut previous, &feedback);
+        if let Some(prepare) = previous_direction {
+            // Batch 32: the callback also gets this round's feedback, so a
+            // step confirmed as an opening replay is taken out, not only the
+            // problems a static re-check can find.
+            let previous = prepare(&last, &input, &feedback);
             feedback["previousDirection"] = previous;
         }
         if craft_chapter {
@@ -1366,6 +1430,9 @@ pub(crate) fn note_if_lenient(
         Err(error)
             if lenient
                 && error != "B08_PLAN_GOAL_REPEATED"
+                // Batch 43: a broken spine, an unpaid due hook or a repeated
+                // conflict is never waved through by the lenient last pass.
+                && !error.starts_with(crate::craft_plan::PLAN_STRUCTURE_ERROR)
                 && crate::chapter_craft::plan_feedback(&error).is_some() =>
         {
             problems.push(error);
@@ -1422,7 +1489,7 @@ fn execute_production_model_with_profile_once(
     }
     if let Some(parsed) = outcome.parsed.take() {
         outcome.parsed = Some(
-            match parse_provider_model_payload_for_capability(parsed, capability).and_then(
+            match parse_provider_model_payload_for_capability(parsed.clone(), capability).and_then(
                 |payload| {
                     // LD-1: a fresh reply must be on its step's output spec.
                     if outcome.replayed {
@@ -1434,11 +1501,21 @@ fn execute_production_model_with_profile_once(
             ) {
                 Ok(payload) => payload,
                 Err(error) => {
-                    DurableModelRunner::mark_model_payload_parse_failure(
-                        connection, &spec, &error, now,
-                    )
-                    .map_err(|runtime_error| runtime_error.to_string())?;
-                    return Err(error);
+                    // Batch 47: a continuity reply that only fails on one
+                    // advisory item is rebuilt from the parts that verify;
+                    // the rejection stays recorded on the reply.
+                    if let Some(mut salvaged) =
+                        crate::chapter_craft::salvage_continuity_payload(capability, &parsed)
+                    {
+                        salvaged["_salvaged"] = json!(error);
+                        salvaged
+                    } else {
+                        DurableModelRunner::mark_model_payload_parse_failure(
+                            connection, &spec, &error, now,
+                        )
+                        .map_err(|runtime_error| runtime_error.to_string())?;
+                        return Err(error);
+                    }
                 }
             },
         );
@@ -1474,6 +1551,17 @@ fn chapter_scope(chapter_id: &str) -> Value {
     json!({"level":"CHAPTER","chapterId":chapter_id})
 }
 
+/// G8: who owns a reconciliation action chapter production cannot execute.
+fn reconciliation_action_owner(action: &str) -> &'static str {
+    match action {
+        "REPLAN_VOLUME_ROUTE" => "B09::VolumeLifecycleOwner",
+        "RECOMPILE_ROLLING_WINDOW" | "RECOMPILE_CHAPTER_PLAN" => "B07::PlanningOwner",
+        "REBUILD_PROJECTION" => "B04::RuntimeProjection",
+        "REBUILD_FTS" => "B04::SearchService",
+        _ => "B08::ChapterProductionRuntime",
+    }
+}
+
 fn execute_reconciliation_action(
     handle: &ProjectHandle,
     project_id: &str,
@@ -1484,8 +1572,15 @@ fn execute_reconciliation_action(
     now: &str,
 ) -> Result<Value, String> {
     if action != "NO_ACTION" {
-        let payload =
-            json!({"sourceChapterId":source_chapter_id,"status":"DEFERRED","reason":action});
+        // G8: an action that cannot run inside chapter production is closed,
+        // not left dangling: the durable event names the owner who must run it.
+        let payload = json!({
+            "sourceChapterId":source_chapter_id,
+            "status":"DEFERRED_CLOSED",
+            "reason":action,
+            "owner":reconciliation_action_owner(action),
+            "closedAt":now
+        });
         DurableJobService::record_reconciliation_action(
             handle, project_id, command_id, action, &payload, now,
         )
@@ -3181,6 +3276,23 @@ fn run_chapter_production_inner(
             if planner.capability() == crate::craft_plan::PLAN_CHAPTER_CRAFT {
                 chapter_history.extend_continuation_input(&mut planning_input);
             }
+            // Batch 38: the planner also gets the facts the committed
+            // chapters already fixed, not only the clock and hidden objects.
+            let thread_values =
+                serde_json::to_value(&compiler_input.continuity_threads).unwrap_or(Value::Null);
+            let mut planning_ledger = crate::advisory_diagnostics::state_ledger_with_events(
+                &chapter_history.bodies,
+                chapter_history.latest_plan.as_ref(),
+                &chapter_history.actual_events,
+            );
+            planning_ledger["threads"] = crate::advisory_diagnostics::thread_summaries(
+                thread_values
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            )
+            .into();
+            planning_input["stateLedger"] = planning_ledger;
             let triggered_threads = compiler_input
                 .continuity_threads
                 .iter()
@@ -3204,6 +3316,13 @@ fn run_chapter_production_inner(
                     &mut problems,
                     planner.check_craft(&plan, horizon_capacity),
                 )?;
+                // Batch 41: a craft plan sizes its scenes for the range, so
+                // the writer has a per-scene target instead of a single range.
+                if planner.capability() == crate::craft_plan::PLAN_CHAPTER_CRAFT
+                    && gateway.enforces_chapter_length()
+                {
+                    crate::chapter_length::validate_plan_length(&plan, length_range)?;
+                }
                 problems.extend(planner.reminders(&plan));
                 if lenient {
                     problems.extend(crate::planning::fit_lenient_plan_shape(
@@ -3257,6 +3376,7 @@ fn run_chapter_production_inner(
                 planning_input.clone(),
                 &now,
                 &accept,
+                None,
             )?;
             let planning_command_id = format!("{bootstrap_command_id}:planning-owner");
             // The plan's reminder is committed with the plan, so a retry that
@@ -3405,30 +3525,44 @@ fn run_chapter_production_inner(
             authority_context = holder["authorityContext"].clone();
         }
     }
-    // Owner decision (2026-10-24): the v1.2 enrichment, its quality report
-    // and S40 candidate repair are retired from chapter production; the v2
-    // craft skills and the rule checks guide the writing instead.
+    // Owner decision (2026-10-24): the v1.2 enrichment, its model-written
+    // quality report and S40 candidate repair are retired from chapter
+    // production. Batch 44 adds a deterministic report instead, computed from
+    // the checks below; it is the chapter quality status PRD §9 asks for, not
+    // the retired enrichment.
 
     update_stage(manager, connection, &project_id, &job_id, "RENDER", &now)?;
     // LD-7 (real run 2026-11-01, round 11): a writer given each scene's
-    // estimate wrote about two thirds of it, so the writers aim for the
-    // chapter's range. Plans no longer estimate (round 10); older ones may.
+    // estimate wrote about two thirds of it, so the writer aims for the
+    // chapter's range. Batch 41: the craft plan now sizes its scenes, and the
+    // writer gets each scene's share of aimChars as sceneBudgets.
     let mut writer_plan = plan_payload.clone();
-    for scene in writer_plan
-        .pointer_mut("/craft/scenes")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object_mut)
-    {
-        scene.remove("estimatedCharacters");
-    }
     // Shown the coming chapters' goals, a writer writes them early.
     if let Some(plan) = writer_plan.as_object_mut() {
         plan.remove("horizonPreview");
     }
     let mut render_input = json!({"chapterId":chapter_id,"chapterPlanRef":plan_ref,"chapterPlan":writer_plan,"contextManifestRef":context_ref,"contextManifest":context_payload,"authorityContext":authority_context.clone(),"chapterLengthRange":length_range.to_json(),
         "aimChars":length_range.aim()});
+    let scene_estimates = writer_plan["craft"]["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|scene| scene["estimatedCharacters"].as_i64().unwrap_or_default())
+        .collect::<Vec<_>>();
+    if !scene_estimates.is_empty() {
+        let aim = length_range.aim();
+        let total: i64 = scene_estimates.iter().sum();
+        let count = scene_estimates.len() as i64;
+        let budgets = if total > 0 {
+            scene_estimates
+                .iter()
+                .map(|estimate| (estimate * aim / total).max(300))
+                .collect::<Vec<_>>()
+        } else {
+            vec![aim / count; scene_estimates.len()]
+        };
+        render_input["sceneBudgets"] = json!(budgets);
+    }
     // Round 13 (owner decision 2026-11-27): repetitions the planner left on
     // its last round reach the writer as what not to act out again.
     let must_not_replay =
@@ -3440,13 +3574,55 @@ fn run_chapter_production_inner(
     if !must_not_replay.is_empty() {
         render_input["mustNotReplay"] = json!(must_not_replay);
     }
-    if let Some(stage) = &stage_step {
-        render_input["stageStep"] = stage.input();
+    let stage_input = stage_step.as_ref().map(PlannedStageStep::input);
+    if let Some(stage_input) = &stage_input {
+        render_input["stageStep"] = stage_input.clone();
     }
+    // Batch 46 (PRODUCTION_RULES §2/§3): the writer gets the same five-item
+    // contract the plan was checked against, derived from the plan and the
+    // stage step rather than kept as a second ledger.
+    // Batch 50 (owner decision 2026-12-09): the previous chapter's exit state
+    // goes into the contract, so the writer must continue its time, place and
+    // unfinished action instead of jumping over them.
+    let prior_exit = chapter_history.recent.first().map(|recent| {
+        let body = chapter_history
+            .bodies
+            .first()
+            .map(String::as_str)
+            .unwrap_or("");
+        let chars = body.chars().count();
+        let last_passage = body
+            .chars()
+            .skip(chars.saturating_sub(600))
+            .collect::<String>();
+        json!({
+            "chapterNo":recent["chapterNo"],
+            "ending":recent["ending"],
+            "lastPassage":last_passage,
+            "rule":"本章开头必须显式承接上一章结尾的时间、地点、在场人物与未完成动作。若时间或场景发生跳转，必须在本章前两段内交代经过（过了多久、怎么到达、上一动作如何收尾）；上一章结尾正在进行的动作、持有的物件或身体状态不得凭空消失或凭空完成。"
+        })
+    });
+    let chapter_contract = crate::chapter_contract::with_prior_exit(
+        crate::chapter_contract::derive(&plan_payload, stage_input.as_ref()),
+        prior_exit.as_ref(),
+    );
+    render_input["chapterContract"] = chapter_contract.clone();
     let mut avoid_phrases = crate::chapter_craft::repeated_phrases(&chapter_history.bodies);
     avoid_phrases.extend(crate::chapter_craft::recent_short_lines(
         &chapter_history.bodies,
     ));
+    // Batch 28: the whole sentences and repeated short lines of the recent
+    // chapters reach the first draft, not only the review that rewrites it.
+    for phrase in crate::chapter_craft::recent_sentences(&chapter_history.bodies)
+        .into_iter()
+        .chain(crate::chapter_craft::repeated_short_lines(
+            &chapter_history.bodies,
+        ))
+    {
+        if !avoid_phrases.contains(&phrase) {
+            avoid_phrases.push(phrase);
+        }
+    }
     if !avoid_phrases.is_empty() {
         render_input["avoidPhrases"] = json!(avoid_phrases);
     }
@@ -3464,6 +3640,23 @@ fn run_chapter_production_inner(
     if !chapter_history.overused_details.is_empty() {
         render_input["avoidDetails"] = json!(chapter_history.overused_details);
     }
+    // Batch 38: the writer gets the facts the committed chapters already
+    // fixed — counts, dates, body parts, held objects and revealed
+    // information — not only the clock and hidden objects.
+    let mut state_ledger = crate::advisory_diagnostics::state_ledger_with_events(
+        &chapter_history.bodies,
+        chapter_history.latest_plan.as_ref(),
+        &chapter_history.actual_events,
+    );
+    state_ledger["threads"] = crate::advisory_diagnostics::thread_summaries(
+        authority_context
+            .get("continuityThreads")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    )
+    .into();
+    render_input["stateLedger"] = state_ledger.clone();
     let mut craft_signals = crate::chapter_craft::plan_signals(&plan_payload, chapter_number);
     render_input["craftGuidance"] = crate::chapter_craft::guidance("render", &craft_signals)?;
     // The skills each step received, for the receipt. Chapter planning
@@ -3513,6 +3706,10 @@ fn run_chapter_production_inner(
     // QC-1.4/1.5: what the rewrite left for the chapter's reminder.
     let mut continuity_held = Vec::new();
     let mut confirmed_continuity_blockers = Vec::new();
+    // Batch 50 (owner decision 2026-12-09): a confirmed repeated event or
+    // dialogue is kept as a reminder, not a hard stop. The rewrite still sees
+    // it, but a surviving repeat no longer blocks the chapter.
+    let mut repeated_event_reminders: Vec<Value> = Vec::new();
     let render_capability = if craft_writing.is_some() {
         "RENDER_CHAPTER_CRAFT"
     } else {
@@ -3894,6 +4091,9 @@ fn run_chapter_production_inner(
             // 100-300 characters to chapters 300-600 short, so one still
             // too short gets a second round.
             let mut adjustment_feedback = craft_skills["lengthAdjustmentFeedback"].clone();
+            // Batch 50: a round that adds nothing used to stop the loop. Now it
+            // switches to a whole-chapter expansion for the remaining round.
+            let mut stalled = false;
             for round in 0..2 {
                 let length = character_count(&body);
                 if length >= length_range.min {
@@ -3911,7 +4111,8 @@ fn run_chapter_production_inner(
                     "chapterLengthRange":length_range.to_json()
                 });
                 let anchors = chapter_expansion_anchors(&body);
-                let patch_only = duplicate_in_chapter(&body).is_none() && !anchors.is_empty();
+                let patch_only =
+                    !stalled && duplicate_in_chapter(&body).is_none() && !anchors.is_empty();
                 if patch_only {
                     adjustment["patchOnly"] = json!(true);
                     adjustment["bodySentences"] =
@@ -3958,14 +4159,24 @@ fn run_chapter_production_inner(
                             "code":"B08_ADJUST_CHAPTER_LENGTH_OUTPUT_INVALID",
                             "instruction":"只返回补写内容。afterSentence 只能选 insertionAnchors 中的编号，每个位置只补一次。补写后总字数不能超过上限。"
                         });
+                        stalled = true;
                         continue;
                     };
                     patched
+                } else if let Some(text) = payload["body"].as_str() {
+                    crate::chapter_craft::normalize_typography(text.trim())
+                } else if let Some(patched) =
+                    insert_chapter_passages(&body, &payload["insertions"], &anchors)
+                        .filter(|text| character_count(text) <= length_range.ceiling())
+                {
+                    // A stalled round asks for a whole-chapter expansion, but a
+                    // model may still answer in the insertion format.
+                    patched
                 } else {
-                    payload["body"]
-                        .as_str()
-                        .map(|text| crate::chapter_craft::normalize_typography(text.trim()))
-                        .ok_or("B08_ADJUST_CHAPTER_LENGTH_OUTPUT_INVALID")?
+                    // A malformed stalled attempt leaves the last valid body in
+                    // place, so the final length error still reports its size.
+                    stalled = true;
+                    continue;
                 };
                 let mut retained_feedback = Value::Null;
                 if let Some(span) = duplicate_in_chapter(&expanded) {
@@ -3987,6 +4198,7 @@ fn run_chapter_production_inner(
                             craft_skills["lengthAdjustmentFeedback"] = adjustment_feedback.clone();
                             save_prose("RENDER", &body, &prose_run_ids, &craft_skills)?;
                         }
+                        stalled = true;
                         continue;
                     }
                 }
@@ -4011,6 +4223,7 @@ fn run_chapter_production_inner(
                         });
                         craft_skills["lengthAdjustmentFeedback"] = adjustment_feedback.clone();
                         save_prose("RENDER", &body, &prose_run_ids, &craft_skills)?;
+                        stalled = true;
                         continue;
                     }
                 }
@@ -4020,7 +4233,19 @@ fn run_chapter_production_inner(
                     retained_feedback
                 };
                 if character_count(&expanded) <= length {
-                    break;
+                    // Batch 50: no growth. Retry as a whole-chapter expansion
+                    // instead of giving up below the minimum.
+                    stalled = true;
+                    adjustment_feedback = json!({
+                        "code":"B08_RENDER_LENGTH_OUT_OF_RANGE",
+                        "currentChars":character_count(&expanded),
+                        "instruction":format!(
+                            "正文仍只有 {} 字，低于下限 {}。下一轮必须整章扩写：为每个场景补充新的行动、反应和后果，不得靠重复、总结或空话凑字；扩写后不得少于 {} 字。",
+                            character_count(&expanded), length_range.min, length_range.min
+                        )
+                    });
+                    craft_skills["lengthAdjustmentFeedback"] = adjustment_feedback.clone();
+                    continue;
                 }
                 if adjustment_feedback.is_null() {
                     if let Some(skills) = craft_skills.as_object_mut() {
@@ -4115,6 +4340,10 @@ fn run_chapter_production_inner(
     let review_due = gateway.reviews_chapter_prose() && !review_resumed;
     let review_has_room =
         !rechecking_saved_prose || (review_due && has_review_room(reserved.submission, 3)?);
+    // Batch 44: what the chapter still has wrong after its rewrites, carried
+    // out of the review block so the quality report can score it.
+    let mut final_finding_codes: Vec<String> = Vec::new();
+    let mut final_rhythm_misses: usize = 0;
     if review_due && review_has_room {
         let mut checked_bodies = BTreeMap::new();
         let mut craft_step = |suffix: &str,
@@ -4368,6 +4597,11 @@ fn run_chapter_production_inner(
                     return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 }
             };
+            // Batch 47: the reply was rebuilt from its valid items; keep the
+            // rejected shape on record without discarding those items.
+            if let Some(note) = checked["_salvaged"].as_str() {
+                errors.push(format!("B08_CONTINUITY_PAYLOAD_SALVAGED:{note}"));
+            }
             let contradictions = crate::chapter_craft::credible_contradictions(
                 checked["contradictions"]
                     .as_array()
@@ -4486,6 +4720,10 @@ fn run_chapter_production_inner(
             &dedup_bodies,
             &body,
         ));
+        leading_findings.extend(crate::chapter_craft::copied_span_findings(
+            &dedup_bodies,
+            &body,
+        ));
         // Batch 5: a gesture the chapter stages almost as a recent chapter
         // staged it ("把杯子端起来，转了小半圈" with a new tail) is rewritten
         // unless the plan or the bible already names it as a motif.
@@ -4515,15 +4753,114 @@ fn run_chapter_production_inner(
             &plan_payload,
             &body,
         ));
+        // Batch 38: a count or date a committed chapter already fixed,
+        // restated with another value, is sent to the rewrite; it never
+        // blocks the chapter.
+        leading_findings.extend(crate::chapter_craft::established_count_findings(
+            &chapter_history.bodies,
+            &body,
+        ));
+        leading_findings.extend(crate::chapter_craft::established_date_findings(
+            &chapter_history.bodies,
+            &body,
+        ));
+        // Batch 39: a permanent feature, a relative time and the book's
+        // address are cross-chapter facts too; prose that moves them is sent
+        // to the rewrite, never blocked.
+        if let Some(bible) = craft_writing.as_ref().map(|writing| &writing.bible) {
+            leading_findings.extend(crate::chapter_craft::character_prop_findings(
+                &chapter_history.bodies,
+                &body,
+                bible,
+            ));
+            // Batch 40: a paragraph stays in one viewpoint, an address names
+            // someone, and a lifespan balance has a source.
+            leading_findings.extend(crate::chapter_craft::pov_pronoun_findings(bible, &body));
+            leading_findings.extend(crate::chapter_craft::dangling_address_findings(
+                bible,
+                &chapter_history.bodies,
+                &body,
+            ));
+            leading_findings.extend(crate::chapter_craft::lifespan_balance_findings(
+                bible,
+                &chapter_history.bodies,
+                &body,
+            ));
+        }
+        leading_findings.extend(crate::chapter_craft::relative_time_findings(
+            &chapter_history.bodies,
+            &body,
+        ));
+        leading_findings.extend(crate::chapter_craft::honorific_variant_findings(
+            &chapter_history.bodies,
+            &body,
+        ));
+        leading_findings.extend(crate::chapter_craft::ordinal_drift_findings(
+            &chapter_history.bodies,
+            &body,
+        ));
+        // Batch 40: an object already given as the last one, a clause the
+        // recent chapters already wrote, and a whole experiment run twice are
+        // prose repetitions the sentence check misses.
+        leading_findings.extend(crate::chapter_craft::last_item_findings(
+            &chapter_history.bodies,
+            &body,
+        ));
+        leading_findings.extend(crate::chapter_craft::clause_reuse_findings(
+            &chapter_history.bodies,
+            &body,
+        ));
+        if let Some(previous) = chapter_history.bodies.first() {
+            leading_findings.extend(crate::chapter_craft::repeated_experiment_findings(
+                previous, &body,
+            ));
+        }
+        // Batch 41: the prose must reach the plan's scenes, its ending
+        // situation and the permanent change it promised.
+        leading_findings.extend(crate::chapter_craft::planned_scene_findings(
+            &plan_payload,
+            &body,
+        ));
+        // Batch 42: numbers and ages that contradict themselves.
+        leading_findings.extend(crate::chapter_craft::hard_fact_findings(&body));
+        // Batch 50: JSON braces, markdown fences and escape sequences are
+        // output corruption; the rewrite gets a chance to remove them here.
+        leading_findings.extend(crate::chapter_craft::body_integrity_findings(&body));
+        if let Some(writing) = craft_writing.as_ref() {
+            leading_findings.extend(crate::chapter_craft::dialogue_reassignment_findings(
+                &writing.bible,
+                &chapter_history.bodies,
+                &body,
+            ));
+        }
+        if let Some(ending) = chapter_history
+            .recent
+            .first()
+            .and_then(|chapter| chapter["ending"].as_str())
+        {
+            leading_findings.extend(crate::chapter_craft::first_paragraph_findings(
+                ending, &body,
+            ));
+        }
         leading_findings.extend(crate::chapter_craft::ending_repetition_findings(
+            &dedup_bodies,
+            &body,
+        ));
+        // Batch 37: different images but the same "……像……" closing shape
+        // for chapter after chapter.
+        leading_findings.extend(crate::chapter_craft::template_ending_findings(
             &dedup_bodies,
             &body,
         ));
         // Owner decision 2026-12-02: prop locations and reused phrases are
         // fixed by this chapter's rewrite, not only recorded by the audit.
+        // Batch 30: the names come from this story's bible; the check must
+        // not carry another sample's cast.
+        let story_phrases = story_phrases(craft_writing.as_ref(), &plan_payload);
         leading_findings.extend(crate::advisory_diagnostics::rewrite_findings(
             &dedup_bodies,
             &body,
+            &story_phrases,
         ));
         // QC-1 (owner decision 2026-10-30): an object or detail written past
         // its allowance is worded differently from there on.
@@ -4604,7 +4941,21 @@ fn run_chapter_production_inner(
             |text: &str| crate::chapter_craft::repeated_character_count(&dedup_bodies, text);
         let fits = |text: &str| length_range.accepts(character_count(text));
         let mut rewrite_error = None;
-        let wants_rewrite = !to_fix.is_empty() || !repeated.is_empty();
+        // Batch 37: the rhythm notes used to be recorded only after the
+        // rewrite, so the targets never reached the step that could fix
+        // paragraph length, short paragraphs or excess similes.
+        let rewrite_rhythm = |text: &str| {
+            craft_writing
+                .as_ref()
+                .and_then(|writing| writing.style_card.as_ref())
+                .map(|card| crate::chapter_craft::rhythm_notes(text, card))
+                .unwrap_or_default()
+        };
+        // Batch 38: a chapter that misses a rhythm target is worth one
+        // rewrite even when no finding fired.
+        let rhythm_at_review = rewrite_rhythm(&body);
+        let wants_rewrite =
+            !to_fix.is_empty() || !repeated.is_empty() || !rhythm_at_review.is_empty();
         // Review 2026-11-27: a rewrite left out for want of model runs is
         // recorded, not mistaken for a chapter with nothing to fix.
         let has_rewrite_room = wants_rewrite && room_for_rewrite()?;
@@ -4624,11 +4975,15 @@ fn run_chapter_production_inner(
             let rewrite_profile = gateway.resolve_step_profile("REWRITE_PASSAGES")?;
             // The rewrite only improves the chapter: when it fails, the
             // chapter goes on as written and the failure is recorded.
+            let mut rewrite_input = json!({"chapterId":chapter_id,"body":body,"findings":to_fix,"repeatedPhrases":repeated,"chapterLengthRange":length_range.to_json(),"craftGuidance":rewrite_guidance});
+            if !rhythm_at_review.is_empty() {
+                rewrite_input["rhythmNotes"] = json!(rhythm_at_review);
+            }
             let rewrite = craft_step(
                 "rewrite",
                 "REWRITE_PASSAGES",
                 &rewrite_profile,
-                json!({"chapterId":chapter_id,"body":body,"findings":to_fix,"repeatedPhrases":repeated,"chapterLengthRange":length_range.to_json(),"craftGuidance":rewrite_guidance}),
+                rewrite_input,
                 None,
             )?
             .unwrap_or_else(|error| {
@@ -4656,11 +5011,16 @@ fn run_chapter_production_inner(
             // edit refused, say) are rewritten once more, alone.
             let left = crate::chapter_craft::overused_phrases(&dedup_bodies, &body);
             if !left.is_empty() && room_for_polish(2)? {
+                let mut retry_input = json!({"chapterId":chapter_id,"body":body,"findings":crate::chapter_craft::repetition_findings(&left, &body),"repeatedPhrases":left,"chapterLengthRange":length_range.to_json(),"craftGuidance":rewrite_guidance});
+                let rhythm = rewrite_rhythm(&body);
+                if !rhythm.is_empty() {
+                    retry_input["rhythmNotes"] = json!(rhythm);
+                }
                 let retry = craft_step(
                     "rewrite-repeats",
                     "REWRITE_PASSAGES",
                     &rewrite_profile,
-                    json!({"chapterId":chapter_id,"body":body,"findings":crate::chapter_craft::repetition_findings(&left, &body),"repeatedPhrases":left,"chapterLengthRange":length_range.to_json(),"craftGuidance":rewrite_guidance}),
+                    retry_input,
                     None,
                 )?
                 .unwrap_or_else(|error| {
@@ -4685,7 +5045,12 @@ fn run_chapter_production_inner(
             // chapter when its edit was refused or came back unchanged. Check
             // again and give that sentence one more pass before the continuity
             // recheck, so the chapter does not enter the book with the copy.
-            let copied_left = crate::chapter_craft::copied_sentence_findings(&dedup_bodies, &body);
+            let mut copied_left =
+                crate::chapter_craft::copied_sentence_findings(&dedup_bodies, &body);
+            copied_left.extend(crate::chapter_craft::copied_span_findings(
+                &dedup_bodies,
+                &body,
+            ));
             if !copied_left.is_empty() && room_for_polish(2)? {
                 let retry = craft_step(
                     "rewrite-copied",
@@ -5029,7 +5394,27 @@ fn run_chapter_production_inner(
                                     .push("QC1_CONFIRMATION_EVIDENCE_DEFERRED_FOR_BUDGET".into());
                             }
                         }
-                        confirmed_continuity_blockers = confirmation.blockers;
+                        // Batch 43: a repeated ambient sound or light is not
+                        // a material replay; keep it out of the blockers.
+                        // Batch 50: a confirmed repeated event/dialogue is a
+                        // reminder, not a hard stop (owner decision).
+                        repeated_event_reminders.clear();
+                        confirmed_continuity_blockers = confirmation
+                            .blockers
+                            .iter()
+                            .filter_map(|blocker| {
+                                if crate::chapter_craft::sensory_detail_only(
+                                    blocker["quote"].as_str().unwrap_or_default(),
+                                ) {
+                                    return None;
+                                }
+                                if blocker["code"].as_str() == Some("repeated_event") {
+                                    repeated_event_reminders.push(blocker.clone());
+                                    return None;
+                                }
+                                Some(blocker.clone())
+                            })
+                            .collect();
                         if confirmed_continuity_blockers.is_empty()
                             && !confirmation.dismissals.is_empty()
                         {
@@ -5071,6 +5456,13 @@ fn run_chapter_production_inner(
         unresolved.extend(narrative_left.into_iter().map(
             |item| json!({"field":"continuity","item":item,"reason":"QC1_NARRATIVE_CONTINUITY"}),
         ));
+        // Batch 50: confirmed repeated events/dialogue stay visible as
+        // reminders instead of blocking the chapter.
+        unresolved.extend(
+            repeated_event_reminders.drain(..).map(
+                |item| json!({"field":"continuity","item":item,"reason":"QC1_REPEATED_EVENT"}),
+            ),
+        );
         // QC-1.2: chapter 1's threat belongs near its start.
         if chapter_number == Some(1)
             && !crate::chapter_craft::opening_threat_on_page(&plan_payload, &body)
@@ -5102,7 +5494,9 @@ fn run_chapter_production_inner(
                 "findings":findings.len(),
                 "codes":findings.iter().map(|finding| finding["code"].clone()).collect::<Vec<_>>(),
                 "repeatedPhrases":repeated.len(),
-                "ruleCodes":rules.iter().map(|rule| rule["code"].clone()).collect::<Vec<_>>(),
+                "ruleCodesRaw":rules.iter().map(|rule| rule["code"].clone()).collect::<Vec<_>>(),
+                "ruleCodes":confirmed_rule_codes(&rules, &dismissed),
+                "appliedRuleCodes":applied_rule_codes(&to_fix, &body),
                 "editsApplied":if discarded.is_null() { applied } else { 0 },
                 "discarded":discarded,
                 "rewriteError":rewrite_error,
@@ -5111,6 +5505,23 @@ fn run_chapter_production_inner(
                 "overusedDetails":running_details,
                 "reviewError":review.get("reviewError")
             });
+            // Batch 44: the findings the rewrite could not clear (their
+            // quoted passage is still in the body) and the style targets it
+            // still misses are what the quality report scores.
+            final_finding_codes = rules
+                .iter()
+                .filter(|rule| {
+                    rule["quote"]
+                        .as_str()
+                        .is_none_or(|quote| quote.is_empty() || body.contains(quote))
+                })
+                .filter_map(|rule| rule["code"].as_str().map(ToOwned::to_owned))
+                .collect();
+            final_rhythm_misses = craft_writing
+                .as_ref()
+                .and_then(|writing| writing.style_card.as_ref())
+                .map(|card| crate::chapter_craft::rhythm_notes(&body, card).len())
+                .unwrap_or_default();
             if let Some(writing) = &craft_writing {
                 craft_skills["proseReview"]["rhythmNotes"] = json!(writing
                     .style_card
@@ -5130,26 +5541,19 @@ fn run_chapter_production_inner(
     }
     // Read-only diagnostics: recorded for the next run's analysis. The prop
     // and phrase findings also feed the rewrite; none of them blocks a
-    // chapter.
+    // chapter. Batch 30: names are read from this story's bible.
+    let diagnostic_phrases = story_phrases(craft_writing.as_ref(), &plan_payload);
     craft_skills["advisoryDiagnostics"] = crate::advisory_diagnostics::evaluate(
         chapter_number,
         &plan_payload,
         &body,
         &chapter_history.bodies,
+        &diagnostic_phrases,
     );
     // Evidence for the next run: the same derived state the planner was
     // given, recorded with the audit. Threads come from the authority
     // context the planner received, so this stays evidence from the
     // narrative layer rather than a second authority.
-    let mut state_ledger = crate::advisory_diagnostics::state_ledger(&chapter_history.bodies);
-    state_ledger["threads"] = crate::advisory_diagnostics::thread_summaries(
-        authority_context
-            .get("continuityThreads")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default(),
-    )
-    .into();
     craft_skills["stateLedger"] = state_ledger;
     let body_digest = sha256_canonical(&json!(body)).map_err(|e| e.to_string())?;
     validate_candidate_evidence_range(&body, 0, body.chars().count())?;
@@ -5193,11 +5597,74 @@ fn run_chapter_production_inner(
             .map_err(|error| error.to_string())?;
         return Err(NARRATIVE_REVIEW_REQUIRED.into());
     }
-    if execution_mode == "OPENING_BOOTSTRAP"
-        && gateway.enforces_chapter_length()
-        && duplicate_in_chapter(&body).is_some()
-    {
-        return Err("B08_RENDER_DUPLICATE_SPAN".into());
+    // Batch 43: a HIGH hard fact the rewrite could not fix (a grid whose cell
+    // count contradicts its own rows and columns, an old thing given fresh
+    // damage) must not enter the book. Hold the candidate for a human read
+    // instead of committing prose that is provably wrong.
+    let hard_facts = crate::chapter_craft::hard_fact_findings(&body);
+    if !hard_facts.is_empty() {
+        candidate.payload["hardFactReview"] = json!({"jobId":job_id,"findings":hard_facts});
+        candidate.payload_hash =
+            sha256_canonical(&candidate.payload).map_err(|error| error.to_string())?;
+        ProductionRepository::hold_continuity_candidate(connection, &candidate, &job_id, &now)
+            .map_err(|error| error.to_string())?;
+        return Err(NARRATIVE_REVIEW_REQUIRED.into());
+    }
+    // Batch 50 (ten-chapter review 2026-12-09): a body that still carries JSON
+    // braces, a markdown fence or an escape sequence after the rewrite is
+    // corrupted output, not prose. It must not enter the book.
+    let integrity = crate::chapter_craft::body_integrity_findings(&body);
+    if !integrity.is_empty() {
+        candidate.payload["bodyIntegrity"] = json!({"jobId":job_id,"findings":integrity});
+        candidate.payload_hash =
+            sha256_canonical(&candidate.payload).map_err(|error| error.to_string())?;
+        ProductionRepository::hold_continuity_candidate(connection, &candidate, &job_id, &now)
+            .map_err(|error| error.to_string())?;
+        return Err("B08_BODY_INTEGRITY".into());
+    }
+    // Batch 50: a count, date or lifespan a committed chapter already fixed,
+    // still restated with another value after the rewrite, is a provable
+    // cross-chapter conflict. Hold it instead of committing a contradiction.
+    let mut established_conflicts =
+        crate::chapter_craft::established_count_findings(&chapter_history.bodies, &body);
+    established_conflicts.extend(crate::chapter_craft::established_date_findings(
+        &chapter_history.bodies,
+        &body,
+    ));
+    if let Some(writing) = craft_writing.as_ref() {
+        established_conflicts.extend(crate::chapter_craft::lifespan_balance_findings(
+            &writing.bible,
+            &chapter_history.bodies,
+            &body,
+        ));
+    }
+    if !established_conflicts.is_empty() {
+        candidate.payload["establishedFactReview"] =
+            json!({"jobId":job_id,"findings":established_conflicts});
+        candidate.payload_hash =
+            sha256_canonical(&candidate.payload).map_err(|error| error.to_string())?;
+        ProductionRepository::hold_continuity_candidate(connection, &candidate, &job_id, &now)
+            .map_err(|error| error.to_string())?;
+        return Err("B08_ESTABLISHED_FACT_CONFLICT".into());
+    }
+    // Batch 47 (ten-chapter review 2026-12-08): a passage copied word for
+    // word from a committed chapter, or a sentence the chapter itself wrote
+    // twice, must not enter the book. The opening-only duplicate gate let
+    // chapter 4 keep 1193 characters of chapter 2, and later chapters keep
+    // stitched repeats that no 100-character window saw.
+    if gateway.enforces_chapter_length() {
+        if let Some(span) = duplicate_in_chapter(&body)
+            .map(str::to_owned)
+            .or_else(|| crate::chapter_craft::repeated_sentence_span(&body))
+        {
+            let short = span.chars().take(60).collect::<String>();
+            return Err(format!("B08_RENDER_DUPLICATE_SPAN:{short}"));
+        }
+        if let Some(span) = crate::chapter_craft::copied_prior_span(&chapter_history.bodies, &body)
+        {
+            let short = span.chars().take(60).collect::<String>();
+            return Err(format!("B08_PRIOR_COPY_SPAN:{short}"));
+        }
     }
     if copies_prior_chapter(&body) {
         return Err(PRIOR_CHAPTER_COPY_ERROR.into());
@@ -5216,9 +5683,45 @@ fn run_chapter_production_inner(
             finding["problem"].as_str().unwrap_or_default()
         ));
     }
+    // Batch 44: measure the chapter instead of assuming it. The report reads
+    // what the plan still has unfulfilled in the final body, the provable
+    // contradictions, the continuity blockers this chapter kept, the findings
+    // the rewrite could not clear, the style targets it misses and its length.
+    // Nothing here names a work, a genre or a character.
+    let unfulfilled = crate::chapter_craft::planned_scene_findings(&plan_payload, &body);
+    let characters = crate::chapter_length::character_count(&body);
+    let quality = crate::chapter_quality::evaluate(&crate::chapter_quality::QualityInputs {
+        chapter_id: &chapter_id,
+        body: &body,
+        body_digest: &body_digest,
+        characters,
+        range_min: length_range.min,
+        range_max: length_range.max,
+        unfulfilled: &unfulfilled,
+        hard_facts: &hard_facts,
+        continuity_blockers: confirmed_continuity_blockers.len(),
+        remaining_codes: &final_finding_codes,
+        rhythm_misses: final_rhythm_misses,
+    });
+    let quality_id = StableIdentityFactory::from_command(
+        StableIdKind::Artifact,
+        &format!("{command_id}:quality"),
+    )?;
+    let quality_artifact = artifact(
+        &project_id,
+        quality_id,
+        ArtifactType::NarrativeQualityReport,
+        &chapter_id,
+        quality.payload(&chapter_id, &body_digest, characters),
+        &command_id,
+        &job_id,
+        None,
+        &now,
+        vec![plan_ref.clone(), candidate_ref.clone()],
+    )?;
     update_stage(manager, connection, &project_id, &job_id, "AUDIT", &now)?;
     save_prose("AUDIT", &body, &prose_run_ids, &craft_skills)?;
-    let mut audit_input = json!({"chapterId":chapter_id,"chapterPlanRef":plan_ref,"chapterPlan":audit_plan_view(&plan_payload),"contextManifestRef":context_ref,"authorityContext":authority_context.clone(),"auditPolicyContract":audit_contract.clone(),"candidateRef":candidate_ref.clone(),"body":body,"qualityReportRef":Value::Null});
+    let mut audit_input = json!({"chapterId":chapter_id,"chapterPlanRef":plan_ref,"chapterPlan":audit_plan_view(&plan_payload),"chapterContract":chapter_contract.clone(),"contextManifestRef":context_ref,"authorityContext":authority_context.clone(),"auditPolicyContract":audit_contract.clone(),"candidateRef":candidate_ref.clone(),"body":body,"qualityReportRef":json!(reference(&quality_artifact))});
     if let Some(stage) = &stage_step {
         audit_input["stageStep"] = stage.input();
     }
@@ -5332,6 +5835,33 @@ fn run_chapter_production_inner(
         audit_payload["normalization"]["assignedIds"] = assigned;
         cap_new_threads(&mut audit_payload, &known_threads);
         cap_new_facts(&mut audit_payload, &chapter_people);
+        // Batch 46 (PRODUCTION_RULES §3): the audit judges the chapter's own
+        // "must change" items; each verdict is matched to the contract item
+        // it names and its quote must be locatable in this body. What it
+        // cannot support is held for the chapter's reminder, not passed.
+        let contract_review = crate::chapter_contract::review_verdicts(
+            &chapter_contract,
+            audit_payload["contractVerdicts"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            &body,
+        );
+        hold_back(
+            &mut audit_payload,
+            contract_review["findings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|finding| {
+                    json!({
+                        "field":"chapterContract",
+                        "item":finding,
+                        "reason":"B08_CONTRACT_CHANGE_UNVERIFIED"
+                    })
+                }),
+        );
+        audit_payload["normalization"]["chapterContract"] = contract_review;
         if gateway.selects_main_event() {
             discard_unsupported_audit_event_labels(&mut audit_payload, &body);
         }
@@ -5683,15 +6213,34 @@ fn run_chapter_production_inner(
                         )
                     };
                     if let Some(result) = verify(second_look) {
-                        if result.status() == "SATISFIED" {
-                            let source = result.historical_origin(connection, &project_id)?;
+                        // A strict pass drops the citations whose wording is
+                        // unclear even when another citation proves part of
+                        // the step. Look again with the relaxed wording over
+                        // the same citations and keep the one that completes
+                        // more objectives, instead of stopping at the first
+                        // partial proof.
+                        let chosen = if second_look {
+                            result
+                        } else {
+                            match verify(true) {
+                                Some(relaxed)
+                                    if relaxed.progress.remaining_objectives.len()
+                                        < result.progress.remaining_objectives.len() =>
+                                {
+                                    relaxed
+                                }
+                                _ => result,
+                            }
+                        };
+                        if chosen.status() == "SATISFIED" {
+                            let source = chosen.historical_origin(connection, &project_id)?;
                             let origin =
                                 source.map_or(chapter_id.as_str(), |source| &source.chapter_id);
                             match validate_task_completion_claim(
                                 connection,
                                 &project_id,
                                 origin,
-                                &result.claim(),
+                                &chosen.claim(),
                                 &extraction,
                             ) {
                                 Ok(()) => {}
@@ -5709,7 +6258,7 @@ fn run_chapter_production_inner(
                                 Err(error) => return Err(error),
                             }
                         }
-                        verified_step = Some(result);
+                        verified_step = Some(chosen);
                         break;
                     }
                     second_look = !second_look && verify(true).is_some();
@@ -5852,6 +6401,7 @@ fn run_chapter_production_inner(
                     audit_payload["normalization"]["mainEventSelection"] = json!({
                         "modelRunId":run_id,"eventId":event_id,
                         "eventType":event.event_type,"outcomeQuote":event.outcome_quote,
+                        "subject":event.subject,"storyTime":event.story_time,
                         "evidence":event.evidence.to_json()
                     });
                     if let Some(fact_id) = &main_event_fact {
@@ -6376,17 +6926,20 @@ fn run_chapter_production_inner(
             record["eventType"] = json!(event.event_type);
             record["modelRunId"] = json!(model_run_id);
             record["outcomeQuote"] = json!(event.outcome_quote);
+            record["subject"] = json!(event.subject);
+            record["storyTime"] = json!(event.story_time);
         } else {
             evidence_records.push(json!({
                 "evidenceId":format!("evidence:{final_id}:main-event"),
                 "eventId":event_id,"eventType":event.event_type,"modelRunId":model_run_id,
-                "outcomeQuote":event.outcome_quote,"quote":event.evidence.quote,
+                "outcomeQuote":event.outcome_quote,"subject":event.subject,"storyTime":event.story_time,
+                "quote":event.evidence.quote,
                 "rangeStart":event.evidence.start,"rangeEnd":event.evidence.end,
                 "evidenceType":"ACTUAL_NARRATIVE"
             }));
         }
     }
-    let final_payload = json!({"payloadSchema":"final-chapter.r1","chapterId":chapter_id,"body":candidate.payload["body"],"bodyDigest":candidate.payload["bodyDigest"],"candidateRef":candidate_ref.clone(),"chapterPlanRef":plan_ref.clone(),"contextManifestRef":context_ref.clone(),"auditRef":reference(&audit),"qualityReportRef":Value::Null,"tasteProfileRef":Value::Null,"wordCount":candidate.payload["body"].as_str().map_or(0, crate::chapter_length::character_count),"stateDigest":state_digest,"validatedEvidence":evidence_records,"validatedObligationEvidence":obligation_evidence_records,"newResponsibilityEvidence":new_responsibility_evidence});
+    let final_payload = json!({"payloadSchema":"final-chapter.r1","chapterId":chapter_id,"body":candidate.payload["body"],"bodyDigest":candidate.payload["bodyDigest"],"candidateRef":candidate_ref.clone(),"chapterPlanRef":plan_ref.clone(),"contextManifestRef":context_ref.clone(),"auditRef":reference(&audit),"qualityReportRef":json!(reference(&quality_artifact)),"tasteProfileRef":Value::Null,"wordCount":candidate.payload["body"].as_str().map_or(0, crate::chapter_length::character_count),"stateDigest":state_digest,"validatedEvidence":evidence_records,"validatedObligationEvidence":obligation_evidence_records,"newResponsibilityEvidence":new_responsibility_evidence});
     let mut proof_sources = BTreeMap::new();
     if let Some(result) = &verified_step {
         for source in result
@@ -6652,13 +7205,20 @@ fn run_chapter_production_inner(
     let mut model_run_refs = vec![render_run_id.clone(), audit_run_id.clone()];
     model_run_refs.extend(outcome_run_ids);
     model_run_refs.extend(prose_run_ids.iter().cloned());
-    let mut receipt_payload = json!({"payloadSchema":"production-receipt.r1","executionMode":execution_mode,"projectId":project_id,"chapterId":chapter_id,"jobId":job_id,"contextManifestRef":context_ref,"chapterPlanRef":plan_ref.clone(),"gatePolicyRef":policy_ref.clone(),"canonSemanticPolicyVersion":gate_policy_payload.pointer("/canonSemantics/policyVersion").and_then(Value::as_str),"threadPromotionRuleVersion":crate::narrative::THREAD_PROMOTION_RULE_VERSION,"candidateRef":candidate_ref.clone(),"finalChapterRef":reference(&final_artifact),"auditRef":reference(&audit),"qualityReportRef":Value::Null,"tasteProfileRef":Value::Null,"creativeEnrichment":Value::Null,"modelRunRefs":model_run_refs,"reconciliation":reconciliation,"reality":reality,"threadPromotionDecisions":thread_promotion_decisions,"craftSkills":craft_skills});
+    let mut receipt_payload = json!({"payloadSchema":"production-receipt.r1","executionMode":execution_mode,"projectId":project_id,"chapterId":chapter_id,"jobId":job_id,"contextManifestRef":context_ref,"chapterPlanRef":plan_ref.clone(),"gatePolicyRef":policy_ref.clone(),"canonSemanticPolicyVersion":gate_policy_payload.pointer("/canonSemantics/policyVersion").and_then(Value::as_str),"threadPromotionRuleVersion":crate::narrative::THREAD_PROMOTION_RULE_VERSION,"candidateRef":candidate_ref.clone(),"finalChapterRef":reference(&final_artifact),"auditRef":reference(&audit),"qualityReportRef":json!(reference(&quality_artifact)),"qualityStatus":quality.verdict,"qualityScore":quality.overall,"tasteProfileRef":Value::Null,"creativeEnrichment":Value::Null,"modelRunRefs":model_run_refs,"reconciliation":reconciliation,"reality":reality,"threadPromotionDecisions":thread_promotion_decisions,"craftSkills":craft_skills});
     if craft_writing.is_some() {
         receipt_payload["continuityDetails"] = json!(crate::craft_plan::continuity_details(
             &audit.payload["audit"],
             &body
         ));
     }
+    // Batch 46: the contract verdicts are part of the receipt, so acceptance
+    // and the production centre read the same conclusion the audit recorded.
+    receipt_payload["chapterContract"] = audit
+        .payload
+        .pointer("/audit/normalization/chapterContract")
+        .cloned()
+        .unwrap_or(Value::Null);
     let receipt_artifact = artifact(
         &project_id,
         receipt_artifact_id,
@@ -6743,6 +7303,9 @@ fn run_chapter_production_inner(
             "chapterId":occurrence_chapter,"valueJson":task,"payloadJson":payload})
     }).collect::<Vec<_>>();
     bundle_artifacts.push(candidate);
+    // Batch 44: the quality report enters the same commit as the chapter it
+    // measured, so no chapter can be committed with a null quality ref.
+    bundle_artifacts.push(quality_artifact);
     bundle_artifacts.extend([audit, final_artifact, exit_artifact, receipt_artifact]);
     bundle_artifacts.extend(change_request_artifacts);
     let dependency_source_hash = if gateway.fault_injection() == Some("dependency_source_hash") {
@@ -6809,6 +7372,15 @@ fn run_chapter_production_inner(
     // recoverable and does not reverse or mislabel the committed chapter. The
     // commit wrote a persistent DIRTY marker; the B09 owner atomically persists
     // its projection and refreshes Health before returning success.
+    // WM-1: the memory is derived from the receipts; the chapter just
+    // committed must be readable from it at once, not only after the next
+    // chapter's planning. Like the B09 projection, a rebuild failure does not
+    // reverse or mislabel the committed chapter.
+    let (memory_projection_status, memory_projection_error) =
+        match crate::repositories::work_memory::refresh(connection, &project_id) {
+            Ok(()) => ("UPDATED", None),
+            Err(error) => ("DEFERRED_REBUILDABLE", Some(error)),
+        };
     let b09_rebuild = crate::volume_lifecycle::VolumeLifecycleOwner::rebuild_planning_state(
         connection,
         &project_id,
@@ -6865,7 +7437,7 @@ fn run_chapter_production_inner(
     }
     update_stage(manager, connection, &project_id, &job_id, "COMPLETED", &now)?;
     Ok(
-        json!({"commandId":command_id,"projectId":project_id,"finalStatus":"committed","message":if planning_projection_status=="UPDATED" {"B08 章节已完成原子提交"} else {"B08 章节已提交，B09 投影待维护重试"},"stage":"COMPLETED","executionMode":execution_mode,"jobId":job_id,"candidateRef":candidate_ref,"finalChapterRef":final_ref,"planningProjectionStatus":planning_projection_status,"healthProjectionStatus":if health_projection_ready {"READY"} else {"DIRTY_OR_UNAVAILABLE"},"planningProjectionError":planning_projection_error,"reconciliationExecution":reconciliation_execution,"receipt":receipt}),
+        json!({"commandId":command_id,"projectId":project_id,"finalStatus":"committed","message":if planning_projection_status=="UPDATED" {"B08 章节已完成原子提交"} else {"B08 章节已提交，B09 投影待维护重试"},"stage":"COMPLETED","executionMode":execution_mode,"jobId":job_id,"candidateRef":candidate_ref,"finalChapterRef":final_ref,"planningProjectionStatus":planning_projection_status,"healthProjectionStatus":if health_projection_ready {"READY"} else {"DIRTY_OR_UNAVAILABLE"},"planningProjectionError":planning_projection_error,"memoryProjectionStatus":memory_projection_status,"memoryProjectionError":memory_projection_error,"reconciliationExecution":reconciliation_execution,"receipt":receipt}),
     )
 }
 
@@ -7054,6 +7626,10 @@ struct SelectedNarrativeEvent {
     event_type: String,
     evidence: EvidenceSpan,
     outcome_quote: String,
+    /// G1: who or what the outcome changes, and when in story time, when the
+    /// selection states them.
+    subject: Option<String>,
+    story_time: Option<String>,
 }
 
 const MAIN_EVENT_TYPES: &[&str] = &[
@@ -7168,6 +7744,20 @@ fn select_main_event_evidence(
     selection: &Value,
 ) -> Result<Option<SelectedNarrativeEvent>, String> {
     const INVALID: &str = "EVENT_SELECTION_INVALID";
+    let subject = selection
+        .get("subject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.chars().count() <= 80)
+        .map(ToOwned::to_owned);
+    // Only a stated world time is recorded; prose time ("当晚") is not a
+    // canonical story time.
+    let story_time = selection
+        .get("storyTime")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| crate::canon_semantics::parse_world_time(value).is_ok())
+        .map(ToOwned::to_owned);
     let numbered;
     let mut numbered_range = None;
     let selection = if let Some(first) = selection.get("firstSentence") {
@@ -7335,6 +7925,8 @@ fn select_main_event_evidence(
             rebound: false,
         },
         outcome_quote,
+        subject,
+        story_time,
     }))
 }
 
@@ -8361,6 +8953,74 @@ fn opaque_object_ids(value: &mut Value) {
     }
 }
 
+/// G2: one canonical key per predicate, so the same state written with
+/// different keys is one fact for the semantic gate and the current value.
+fn canonical_canon_object(predicate: &str, object: &mut Value) {
+    let text = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            object
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+        })
+    };
+    match predicate {
+        "alive" => {
+            let flag = object
+                .get("value")
+                .or_else(|| object.get("alive"))
+                .and_then(Value::as_bool);
+            match flag {
+                Some(flag) => *object = json!({"value": flag}),
+                // "alive" with no stated value is the state itself; only false
+                // is a distinct state in the policy.
+                None if object.as_object().is_some_and(serde_json::Map::is_empty) => {
+                    *object = json!({"value": true})
+                }
+                None => {}
+            }
+        }
+        "location" => {
+            if let Some(value) = text(&["location", "placeName", "value", "locationId"]) {
+                *object = json!({"location": value});
+            }
+        }
+        "status" => {
+            if let Some(value) = text(&["value", "status"]) {
+                *object = json!({"value": value});
+            }
+        }
+        "identity" => {
+            if let Some(value) = text(&["value", "identity", "title", "name"]) {
+                *object = json!({"value": value});
+            }
+        }
+        "faction" => {
+            if let Some(value) = text(&["value", "faction"]) {
+                *object = json!({"value": value});
+            }
+        }
+        "realm" => {
+            if let Some(value) = text(&["value", "realm"]) {
+                *object = json!({"value": value});
+            }
+        }
+        "owns_item" => {
+            if let Some(item) = text(&["itemId", "item", "value", "objectId"]) {
+                if let Some(map) = object.as_object_mut() {
+                    for key in ["item", "value", "objectId", "ownedBy"] {
+                        map.remove(key);
+                    }
+                    map.insert("itemId".into(), json!(item));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl AuditExtraction {
     fn normalize_opaque_ids(&mut self) {
         for item in &mut self.canon_candidates {
@@ -8372,6 +9032,7 @@ impl AuditExtraction {
                 *relation = opaque_id(relation);
             }
             opaque_object_ids(&mut item.object_json);
+            canonical_canon_object(&item.predicate, &mut item.object_json);
         }
         for item in &mut self.knowledge_candidates {
             item.knower_id = opaque_id(&item.knower_id);
@@ -10875,6 +11536,23 @@ mod tests {
     }
 
     #[test]
+    fn g1_the_main_event_keeps_its_subject_and_only_a_real_world_time() {
+        let body = "沈砚把铜锁撬开，锁芯里掉出一卷旧契。";
+        let event = json!({"firstSentence":0,"outcomeSentence":0,"eventType":"DISCOVERY",
+            "subject":"沈砚","storyTime":"2026-03-02T08:00:00Z"});
+        let selected = select_main_event_evidence(body, &event).unwrap().unwrap();
+        assert_eq!(selected.subject.as_deref(), Some("沈砚"));
+        assert_eq!(selected.story_time.as_deref(), Some("2026-03-02T08:00:00Z"));
+
+        let prose_time = json!({"firstSentence":0,"outcomeSentence":0,"eventType":"DISCOVERY",
+            "subject":"沈砚","storyTime":"当晚"});
+        let selected = select_main_event_evidence(body, &prose_time)
+            .unwrap()
+            .unwrap();
+        assert!(selected.story_time.is_none());
+    }
+
+    #[test]
     fn a_goal_review_requires_its_own_exact_current_chapter_evidence() {
         let body = "他远远望见了门房。林舟亲手把信交给了门口的守卫。";
         let goal = "林舟把信交给守卫";
@@ -11944,6 +12622,51 @@ mod tests {
     }
 
     #[test]
+    fn a_second_look_counts_the_objectives_the_strict_pass_left_unclear() {
+        // Batch 27: a strict pass kept the citation that plainly showed one
+        // objective and dropped the one whose wording was unclear, so the
+        // partial result stopped the chapter instead of reading it again.
+        let stage = PlannedStageStep {
+            task_id: "task:required:goal:vol:1:step:1:1:1".into(),
+            objective: "找到线人并且确认两页同源".into(),
+            progress: None,
+            recent_unverified_attempts: Vec::new(),
+        };
+        let body = "林舟找到了线人周娘子。周娘子翻开两页旧账，上面的字都写得很工整。";
+        let selection = json!({"evidenceParts":[
+            {"firstSentence":0,"outcomeSentence":0,"condition":1,
+             "actionQuote":"找到了线人","outcomeQuote":"林舟找到了线人周娘子。"},
+            {"firstSentence":1,"outcomeSentence":1,"condition":2,
+             "actionQuote":"翻开两页旧账","outcomeQuote":"周娘子翻开两页旧账，上面的字都写得很工整。"}
+        ]});
+        let strict = evaluate_stage_step(
+            &stage,
+            body,
+            &[],
+            &[],
+            &selection,
+            "chapter:test",
+            "run:strict",
+            false,
+        )
+        .unwrap();
+        assert_eq!(strict.status(), "ACTIVE");
+        assert_eq!(strict.progress.remaining_objectives, ["确认两页同源"]);
+        let relaxed = evaluate_stage_step(
+            &stage,
+            body,
+            &[],
+            &[],
+            &selection,
+            "chapter:test",
+            "run:relaxed",
+            true,
+        )
+        .unwrap();
+        assert_eq!(relaxed.status(), "SATISFIED");
+    }
+
+    #[test]
     fn an_unrecorded_result_in_an_earlier_chapter_cannot_advance_the_current_chapter() {
         let stage = PlannedStageStep {
             task_id: "task:required:goal:vol:1:step:1:1:1".into(),
@@ -12532,8 +13255,7 @@ mod tests {
         assert_eq!(fact.subject_id, "TEAC-A-3340S");
         assert_eq!(fact.entity_id.as_deref(), Some("TEAC-A-3340S"));
         assert_eq!(fact.canonical_name.as_deref(), Some("TEAC A-3340S"));
-        assert_eq!(fact.object_json["locationId"], "B-7-密室");
-        assert_eq!(fact.object_json["placeName"], "地下一层");
+        assert_eq!(fact.object_json["location"], "地下一层");
     }
 
     #[test]
@@ -13441,6 +14163,40 @@ mod tests {
     }
 
     #[test]
+    fn g2_each_predicate_gets_one_canonical_object_key() {
+        let canonical = |predicate: &str, object: Value| {
+            let mut object = object;
+            canonical_canon_object(predicate, &mut object);
+            object
+        };
+        assert_eq!(canonical("alive", json!({})), json!({"value":true}));
+        assert_eq!(
+            canonical("alive", json!({"alive":false})),
+            json!({"value":false})
+        );
+        assert_eq!(
+            canonical("location", json!({"value":"禁闭室"})),
+            json!({"location":"禁闭室"})
+        );
+        assert_eq!(
+            canonical("status", json!({"status":"在逃"})),
+            json!({"value":"在逃"})
+        );
+        assert_eq!(
+            canonical("identity", json!({"title":"档案局副局长"})),
+            json!({"value":"档案局副局长"})
+        );
+        assert_eq!(
+            canonical("owns_item", json!({"ownedBy":"沈砚","value":"U盘"})),
+            json!({"itemId":"U盘"})
+        );
+        assert_eq!(
+            canonical("owns_item", json!({"itemId":"U盘","itemType":"OBJECT"})),
+            json!({"itemId":"U盘","itemType":"OBJECT"})
+        );
+    }
+
+    #[test]
     fn audit_normalization_gives_a_canon_candidate_without_authority_the_lowest_level() {
         let normalized = normalize_audit_model_output(
             json!({
@@ -13607,5 +14363,33 @@ mod tests {
         assert_eq!(payload["projectRevision"], 7);
         assert_eq!(payload["activeTaskRefs"][0], "task:current");
         assert!(payload.get("state").is_some());
+    }
+
+    #[test]
+    fn batch38_a_dismissed_rule_is_raw_but_not_confirmed() {
+        let rules = vec![
+            json!({"code":"repeated_event","quote":"他推开夹层。"}),
+            json!({"code":"word_repetition","quote":"他喉结滚动。"}),
+        ];
+        let dismissed = vec![json!({"candidate":{"currentPassage":"他推开夹层。"}})];
+        assert_eq!(
+            confirmed_rule_codes(&rules, &dismissed),
+            vec![json!("word_repetition")]
+        );
+    }
+
+    #[test]
+    fn batch38_an_applied_rule_quote_leaves_the_final_body() {
+        let findings = [
+            json!({"code":"repeated_event","quote":"他推开夹层。"}),
+            json!({"code":"word_repetition","quote":"他喉结滚动。"}),
+        ];
+        assert_eq!(
+            applied_rule_codes(
+                &findings.iter().collect::<Vec<_>>(),
+                "他推开暗格。他喉结滚动。"
+            ),
+            vec![json!("repeated_event")]
+        );
     }
 }

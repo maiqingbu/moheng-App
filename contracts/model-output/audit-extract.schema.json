@@ -105,6 +105,31 @@
     },
     "continuityDetails": {
       "type": "array"
+    },
+    "contractVerdicts": {
+      "description": "One entry per chapterContract.mustChange item: change copies that item's change text, shown says whether the body shows it as a result, and quote copies the body sentence showing it verbatim (omit or empty when shown is false).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "change": {
+            "type": "string"
+          },
+          "shown": {
+            "type": "boolean"
+          },
+          "quote": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "change",
+          "shown"
+        ]
+      }
     }
   },
   "$defs": {

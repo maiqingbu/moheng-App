@@ -51,8 +51,61 @@ fn too_long_step_problem(location: &str, step: &str) -> String {
     )
 }
 
-fn is_too_long_step(problem: &str) -> bool {
-    problem.contains(&format!("」超过 {STEP_CHARS} 字："))
+/// What a direction problem asks of the planner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectionProblemKind {
+    /// The direction goes back until this is fixed.
+    MustFix,
+    /// Worth fixing, but the last round lets it through.
+    Reminder,
+    /// A step that repeats the opening or only speaks a line: taken out of
+    /// the direction handed back.
+    DropStep,
+}
+
+#[derive(Clone, Debug)]
+pub struct DirectionProblem {
+    pub kind: DirectionProblemKind,
+    pub message: String,
+}
+
+impl DirectionProblem {
+    fn must_fix(message: String) -> Self {
+        Self {
+            kind: DirectionProblemKind::MustFix,
+            message,
+        }
+    }
+
+    fn reminder(message: String) -> Self {
+        Self {
+            kind: DirectionProblemKind::Reminder,
+            message,
+        }
+    }
+
+    fn drop_step(message: String) -> Self {
+        Self {
+            kind: DirectionProblemKind::DropStep,
+            message,
+        }
+    }
+}
+
+fn problem_messages(found: Vec<DirectionProblem>) -> Vec<String> {
+    found.into_iter().map(|problem| problem.message).collect()
+}
+
+impl PartialEq<String> for DirectionProblem {
+    fn eq(&self, other: &String) -> bool {
+        &self.message == other
+    }
+}
+
+impl PartialEq<&str> for DirectionProblem {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
 }
 
 /// What a problem says after a step that replays the opening, and after a
@@ -277,59 +330,73 @@ fn says_a_line(step: &str) -> bool {
 /// each with a goal, pressure and turn and cast from `bible`, estimates that
 /// fill between half and all of the `room` chapters, and the antagonist
 /// acting in at least half of them. `label` names the volume.
-fn stage_problems(seed: &Value, bible: &Value, label: &str, room: (&str, i64)) -> Vec<String> {
+fn stage_problems(
+    seed: &Value,
+    bible: &Value,
+    label: &str,
+    room: (&str, i64),
+) -> Vec<DirectionProblem> {
     let mut problems = Vec::new();
     if text(&seed["climax"]).is_empty() {
-        problems.push(format!("{label}要写 climax"));
+        problems.push(DirectionProblem::must_fix(format!("{label}要写 climax")));
     }
     let stages = items(seed, "stages");
     if !STAGE_COUNT.contains(&stages.len()) {
-        problems.push(format!(
+        problems.push(DirectionProblem::must_fix(format!(
             "{label}要分 {} 到 {} 个阶段，现在是 {} 个",
             STAGE_COUNT.start(),
             STAGE_COUNT.end(),
             stages.len()
-        ));
+        )));
     }
     let known = known_names(bible);
     for (index, stage) in stages.iter().enumerate() {
         let number = index + 1;
         for field in ["goal", "pressure", "turn"] {
             if text(&stage[field]).is_empty() {
-                problems.push(format!("第 {number} 个阶段缺 {field}"));
+                problems.push(DirectionProblem::must_fix(format!(
+                    "第 {number} 个阶段缺 {field}"
+                )));
             }
         }
         let steps = names(&stage["steps"])
             .filter(|step| !step.is_empty())
             .count();
         if !STEP_COUNT.contains(&steps) {
-            problems.push(format!(
+            problems.push(DirectionProblem::must_fix(format!(
                 "第 {number} 个阶段要分 {} 到 {} 步（steps），现在是 {steps} 步",
                 STEP_COUNT.start(),
                 STEP_COUNT.end()
-            ));
+            )));
         }
         for (step_index, step) in names(&stage["steps"]).enumerate() {
             if says_a_line(step) {
-                problems.push(format!(
+                problems.push(DirectionProblem::drop_step(format!(
                     "{}「{step}{LINE_MARK}一步写的是结果，这一步之后人物能做、知道或决定什么",
                     step_location(index, step_index as u64 + 1)
-                ));
+                )));
             } else if step.chars().count() > STEP_CHARS {
-                problems.push(too_long_step_problem(
+                problems.push(DirectionProblem::reminder(too_long_step_problem(
                     &step_location(index, step_index as u64 + 1),
                     step,
-                ));
+                )));
             }
         }
         let strangers = names(&stage["cast"])
             .filter(|name| !known.is_empty() && !known.contains(name))
             .collect::<Vec<_>>();
         if !strangers.is_empty() {
-            problems.push(format!(
+            problems.push(DirectionProblem::must_fix(format!(
                 "第 {number} 个阶段的 cast 里有故事圣经之外的人：{}，新人物写进 newCast",
                 strangers.join("、")
-            ));
+            )));
+        }
+        for name in names(&stage["newCast"]) {
+            if !name.is_empty() && !name.contains(['男', '女']) {
+                problems.push(DirectionProblem::must_fix(format!(
+                    "第 {number} 个阶段的 newCast「{name}」要写明性别：写成名字（男）或名字（女）"
+                )));
+            }
         }
     }
     let estimated = stages
@@ -339,12 +406,12 @@ fn stage_problems(seed: &Value, bible: &Value, label: &str, room: (&str, i64)) -
     let (room_label, room) = room;
     let least = least_chapters(room);
     if room > 0 && !(least..=room).contains(&estimated) {
-        problems.push(format!(
+        problems.push(DirectionProblem::must_fix(format!(
             "各阶段 estimatedChapters 加起来是 {estimated} 章，{room_label} {room} 章，应在 {least} 到 {room} 之间"
-        ));
+        )));
     }
     if let Some(gap) = pressure_shortfall(stages, text(&bible["antagonist"]["name"])) {
-        problems.push(gap.problem);
+        problems.push(DirectionProblem::must_fix(gap.problem));
     }
     problems
 }
@@ -407,32 +474,41 @@ fn apply_pressure_repairs(
 
 /// Everything wrong with `direction` for `input`, as feedback for the model.
 pub fn problems(direction: &Value, input: &Value) -> Vec<String> {
+    problem_messages(typed_problems(direction, input))
+}
+
+fn typed_problems(direction: &Value, input: &Value) -> Vec<DirectionProblem> {
     let mut problems = Vec::new();
     if has_chapter_table(direction) {
-        problems.push(NO_CHAPTER_TABLE.to_string());
+        problems.push(DirectionProblem::must_fix(NO_CHAPTER_TABLE.to_string()));
     }
     if text(&direction["protagonistMacroDirection"]).is_empty() {
-        problems.push("protagonistMacroDirection 要写主角整本书从哪里走到哪里".to_string());
+        problems.push(DirectionProblem::must_fix(
+            "protagonistMacroDirection 要写主角整本书从哪里走到哪里".to_string(),
+        ));
     }
     if !items(direction, "majorMysteryGoals")
         .iter()
         .any(|mystery| mystery["answerInVolume"] == 1)
     {
-        problems
-            .push("majorMysteryGoals 至少要有一层在第一卷揭开（answerInVolume 为 1）".to_string());
+        problems.push(DirectionProblem::must_fix(
+            "majorMysteryGoals 至少要有一层在第一卷揭开（answerInVolume 为 1）".to_string(),
+        ));
     }
     if items(&input["storyCore"], "forbiddenReveals")
         .iter()
         .any(|item| !text(item).is_empty())
         && items(direction, "futureReservations").is_empty()
     {
-        problems.push("storyCore.forbiddenReveals 的内容要放进 futureReservations，写明最早第几卷才能揭开（notBeforeVolumeNo）".to_string());
+        problems.push(DirectionProblem::must_fix("storyCore.forbiddenReveals 的内容要放进 futureReservations，写明最早第几卷才能揭开（notBeforeVolumeNo）".to_string()));
     }
     let Some(first) = items(direction, "volumeIntentSeeds")
         .iter()
         .find(|seed| seed["volumeNo"] == 1)
     else {
-        problems.push("volumeIntentSeeds 缺第一卷（volumeNo 为 1）".to_string());
+        problems.push(DirectionProblem::must_fix(
+            "volumeIntentSeeds 缺第一卷（volumeNo 为 1）".to_string(),
+        ));
         return problems;
     };
     let room = input["firstVolume"]["chaptersAfterOpening"]
@@ -589,12 +665,18 @@ pub fn volume_input(
 
 /// Everything wrong with a planned volume `direction` for `input`.
 pub fn volume_problems(direction: &Value, input: &Value) -> Vec<String> {
+    problem_messages(typed_volume_problems(direction, input))
+}
+
+fn typed_volume_problems(direction: &Value, input: &Value) -> Vec<DirectionProblem> {
     let mut problems = Vec::new();
     if has_chapter_table(direction) {
-        problems.push(NO_CHAPTER_TABLE.to_string());
+        problems.push(DirectionProblem::must_fix(NO_CHAPTER_TABLE.to_string()));
     }
     if text(&direction["description"]).is_empty() {
-        problems.push("description 要写这一卷对全书的作用".to_string());
+        problems.push(DirectionProblem::must_fix(
+            "description 要写这一卷对全书的作用".to_string(),
+        ));
     }
     let volume = &input["volume"];
     problems.extend(stage_problems(
@@ -724,7 +806,7 @@ pub fn plan(
         (PLAN_BOOK_DIRECTION, "book-direction"),
         input,
         &opening_prose,
-        problems,
+        typed_problems,
     )?;
     match planned {
         Ok((direction, model_run_id)) => Ok(Planned {
@@ -779,25 +861,41 @@ fn goal_location(stage_index: usize) -> String {
     format!("阶段 {} 的目标", stage_index + 1)
 }
 
-/// Takes the first volume's steps that `feedback` says replay the opening or
-/// only speak a line out of the direction handed back: given back, the
-/// planner keeps them. A step sent back for anything else stays to be fixed
-/// in place.
-pub(crate) fn drop_replayed_steps(direction: &mut Value, feedback: &Value) {
+/// Takes the first volume's steps that `problems` marks `DropStep` (they
+/// replay the opening or only speak a line) out of the direction handed
+/// back: given back, the planner keeps them. A step sent back for anything
+/// else stays to be fixed in place.
+fn drop_replayed_steps(direction: &mut Value, problems: &[DirectionProblem]) {
+    let dropped = problems
+        .iter()
+        .filter(|problem| problem.kind == DirectionProblemKind::DropStep)
+        .map(|problem| problem.message.as_str())
+        .collect::<Vec<_>>();
+    let seed_index = direction["volumeIntentSeeds"]
+        .as_array()
+        .and_then(|seeds| seeds.iter().position(|seed| seed["volumeNo"] == 1));
+    if let Some(index) = seed_index {
+        let seeded = direction
+            .get_mut("volumeIntentSeeds")
+            .and_then(|seeds| seeds.get_mut(index))
+            .and_then(|seed| seed.get_mut("stages"))
+            .and_then(Value::as_array_mut);
+        if let Some(stages) = seeded {
+            drop_steps_in(stages, &dropped);
+            return;
+        }
+    }
+    if let Some(stages) = direction.get_mut("stages").and_then(Value::as_array_mut) {
+        drop_steps_in(stages, &dropped);
+    }
+}
+
+fn drop_steps_in(stages: &mut [Value], dropped: &[&str]) {
     let replayed = |stage_index: usize, index: usize| {
         let start = format!("{}「", step_location(stage_index, index as u64 + 1));
-        items(feedback, "problems").iter().map(text).any(|problem| {
-            problem.starts_with(&start)
-                && (problem.contains(REPLAY_MARK) || problem.contains(LINE_MARK))
-        })
+        dropped.iter().any(|problem| problem.starts_with(&start))
     };
-    let seeds = direction["volumeIntentSeeds"].as_array_mut();
-    let first = seeds
-        .into_iter()
-        .flatten()
-        .find(|seed| seed["volumeNo"] == 1);
-    let stages = first.and_then(|seed| seed["stages"].as_array_mut());
-    for (stage_index, stage) in stages.into_iter().flatten().enumerate() {
+    for (stage_index, stage) in stages.iter_mut().enumerate() {
         if let Some(steps) = stage["steps"].as_array_mut() {
             let mut index = 0..;
             steps.retain(|_| {
@@ -807,6 +905,40 @@ pub(crate) fn drop_replayed_steps(direction: &mut Value, feedback: &Value) {
             });
         }
     }
+}
+
+/// The rejected direction a replan starts from: tidied, with the steps a
+/// `DropStep` problem names taken out. `capability` picks the checks the
+/// problems come from.
+pub(crate) fn prepare_previous_direction(
+    capability: &str,
+    direction: &Value,
+    input: &Value,
+    feedback: &Value,
+) -> Value {
+    let mut previous = direction.clone();
+    tidy(&mut previous, input);
+    let mut found = if capability == PLAN_VOLUME_DIRECTION {
+        typed_volume_problems(&previous, input)
+    } else {
+        typed_problems(&previous, input)
+    };
+    // Batch 32: a replay confirmed by the model is not in the static checks;
+    // it reaches us only as this round's feedback. Keep it, so the step it
+    // names is taken out of previousDirection too.
+    for message in feedback["problems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(text)
+        .filter(|message| message.contains(REPLAY_MARK) || message.contains(LINE_MARK))
+    {
+        if !found.iter().any(|problem| problem.message == message) {
+            found.push(DirectionProblem::drop_step(message.to_string()));
+        }
+    }
+    drop_replayed_steps(&mut previous, &found);
+    previous
 }
 
 fn replay_feedback(location: &str, planned: &str, evidence: &str, reason: &str) -> String {
@@ -977,7 +1109,7 @@ fn quotes_planned_outcome(pair: &Value, quote: &str, opening: &str) -> bool {
 fn confirmed_opening_replay_problems(
     verdict: &Value,
     candidates: &[(Value, String)],
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<DirectionProblem>, String> {
     let confirmed = verdict["confirmedCandidates"]
         .as_array()
         .ok_or(BOOK_CONTINUATION_EVIDENCE_INVALID)?;
@@ -1002,7 +1134,14 @@ fn confirmed_opening_replay_problems(
     }
     Ok(indices
         .into_iter()
-        .map(|index| candidates[index].1.clone())
+        .map(|index| {
+            let (pair, message) = &candidates[index];
+            if pair["step"].is_null() {
+                DirectionProblem::must_fix(message.clone())
+            } else {
+                DirectionProblem::drop_step(message.clone())
+            }
+        })
         .collect())
 }
 
@@ -1092,7 +1231,7 @@ fn run_direction(
     (capability, suffix): (&str, &str),
     input: Value,
     opening_prose: &[Value],
-    check: fn(&Value, &Value) -> Vec<String>,
+    check: fn(&Value, &Value) -> Vec<DirectionProblem>,
 ) -> Result<Result<(Value, String), String>, String> {
     // P2: the methods selected for the book or the volume plan.
     let mut input = input;
@@ -1138,11 +1277,13 @@ fn run_direction(
     let accepted_repair_run = Cell::new(None);
     let accept = |mut direction: Value, lenient: bool| {
         tidy(&mut direction, &input);
-        // On the last round a step that is only too long is let through.
+        // On the last round only problems that must be fixed still fail the
+        // direction: a too-long step and a step taken out for replaying the
+        // opening are let through.
         let checked = |direction: &Value| {
             let mut found = check(direction, &input);
             if lenient {
-                found.retain(|problem| !is_too_long_step(problem));
+                found.retain(|problem| problem.kind == DirectionProblemKind::MustFix);
             }
             found
         };
@@ -1161,8 +1302,8 @@ fn run_direction(
                 // one-repair budget then failed the setup on a gap it had
                 // already closed. Each candidate direction gets one repair;
                 // a gap the repair cannot close still goes to the planner.
-                if let Some(gap) =
-                    pressure_shortfall(stages, antagonist).filter(|gap| gap.problem == found[0])
+                if let Some(gap) = pressure_shortfall(stages, antagonist)
+                    .filter(|gap| gap.problem == found[0].message)
                 {
                     // The repair run is keyed by the stages it sees: a
                     // regenerated direction gets a fresh repair, while the
@@ -1320,11 +1461,17 @@ fn run_direction(
         match (found.is_empty(), lenient) {
             (true, _) => {
                 accepted_repair_run.set(repair_run);
-                Ok((direction, found))
+                Ok((direction, problem_messages(found)))
             }
-            (false, true) => Ok((Value::Null, found)),
-            (false, false) => Err(format!("{DIRECTION_ERROR}:{}", found.join("；"))),
+            (false, true) => Ok((Value::Null, problem_messages(found))),
+            (false, false) => Err(format!(
+                "{DIRECTION_ERROR}:{}",
+                problem_messages(found).join("；")
+            )),
         }
+    };
+    let prepare = |direction: &Value, input: &Value, feedback: &Value| {
+        prepare_previous_direction(capability, direction, input, feedback)
     };
     Ok(
         match crate::production::plan_chapter_with_feedback(
@@ -1335,6 +1482,7 @@ fn run_direction(
             input.clone(),
             now,
             &accept,
+            Some(&prepare),
         ) {
             Ok((direction, model_run_id, _)) if !direction.is_null() => Ok((
                 direction,
@@ -1506,7 +1654,7 @@ pub fn plan_volume_for(
         (PLAN_VOLUME_DIRECTION, "volume-direction"),
         input,
         &[],
-        volume_problems,
+        typed_volume_problems,
     )?;
     Ok(match planned {
         Ok((direction, model_run_id)) => Planned {
@@ -1572,6 +1720,31 @@ fn template_reminder(
     }))
 }
 
+/// VD-1h: each stage's route tasks, one per step when it has steps in the
+/// route, otherwise the stage's own.
+fn stage_units<'a>(
+    stage: &'a Value,
+    route: &Value,
+    volume_id: &str,
+) -> Option<Vec<(&'a Value, String)>> {
+    let task_for = |unit: &Value| {
+        let task_id = crate::planning::stage_task_id(volume_id, unit["id"].as_str()?);
+        items(route, "tasks")
+            .iter()
+            .any(|task| task["taskId"] == task_id.as_str())
+            .then_some(task_id)
+    };
+    let steps = items(stage, "steps")
+        .iter()
+        .filter_map(|step| Some((step, task_for(step)?)))
+        .collect::<Vec<_>>();
+    if steps.is_empty() {
+        Some(vec![(stage, task_for(stage)?)])
+    } else {
+        Some(steps)
+    }
+}
+
 /// VD-1c: where chapter `chapter_no` stands in volume `volume_id`'s stages,
 /// for the planner: the first stage whose task is not completed, how many
 /// chapters it has had since the stage before it ended (the first stage
@@ -1587,29 +1760,9 @@ pub fn chapter_direction(
     chapter_no: i64,
 ) -> Option<Value> {
     let seed = crate::planning::volume_seeds(book_plan, volume_no).next()?;
-    let task_for = |unit: &Value| {
-        let task_id = crate::planning::stage_task_id(volume_id, unit["id"].as_str()?);
-        items(route, "tasks")
-            .iter()
-            .any(|task| task["taskId"] == task_id.as_str())
-            .then_some(task_id)
-    };
-    // VD-1h: each stage's route tasks, one per step when it has steps in the
-    // route, otherwise the stage's own.
     let stages = items(seed, "stages")
         .iter()
-        .filter_map(|stage| {
-            let steps = items(stage, "steps")
-                .iter()
-                .filter_map(|step| Some((step, task_for(step)?)))
-                .collect::<Vec<_>>();
-            let units = if steps.is_empty() {
-                vec![(stage, task_for(stage)?)]
-            } else {
-                steps
-            };
-            Some((stage, units))
-        })
+        .filter_map(|stage| Some((stage, stage_units(stage, route, volume_id)?)))
         .collect::<Vec<_>>();
     if stages.is_empty() {
         return None;
@@ -1832,7 +1985,10 @@ pub fn for_chapter(
         (project_id, &volume_id),
         &route,
         &passed.keys().map(String::as_str).collect(),
-        chapter_no,
+        // A step that waited out its estimated chapters still waits when an
+        // earlier chapter is planned again; counting only chapters before it
+        // would read it as passed.
+        i64::MAX,
     )?;
     passed.extend(waiting);
     // The first volume's stages begin after the opening chapters.
@@ -2171,13 +2327,68 @@ mod tests {
             step_location(0, 2),
             step.as_str().unwrap()
         );
-        drop_replayed_steps(&mut direction, &json!({"problems":[problem,"别的问题"]}));
+        drop_replayed_steps(
+            &mut direction,
+            &[
+                DirectionProblem::drop_step(problem),
+                DirectionProblem::must_fix("别的问题".to_string()),
+            ],
+        );
         let stages = &direction["volumeIntentSeeds"][0]["stages"];
         assert_eq!(
             stages[0]["steps"],
             json!(["陆照查清丹房的账·第一步", "陆照查清丹房的账·第三步"])
         );
         assert_eq!(stages[1]["steps"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn batch32_a_confirmed_replay_step_leaves_previous_direction() {
+        // The model confirms an opening replay only after the static check;
+        // the step must still be taken out of the direction handed back.
+        let direction = direction();
+        let step = direction["volumeIntentSeeds"][0]["stages"][0]["steps"][1]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let problem = replay_feedback(
+            &step_location(0, 2),
+            &step,
+            "开篇已经发生过",
+            "同一结果不能当作新的进展",
+        );
+        let prepared = prepare_previous_direction(
+            PLAN_BOOK_DIRECTION,
+            &direction,
+            &direction_input(),
+            &json!({"problems":[problem]}),
+        );
+        assert!(
+            !prepared["volumeIntentSeeds"][0]["stages"][0]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|remaining| remaining.as_str() == Some(step.as_str())),
+            "{prepared}"
+        );
+    }
+
+    #[test]
+    fn batch32_a_volume_direction_drops_a_replayed_step() {
+        // A volume direction has top-level stages, not volumeIntentSeeds.
+        let mut direction = json!({
+            "description":"这一卷让两个人的关系走到台前",
+            "stages":[{"steps":["她把杯子推回去。","门开了。"]}],
+            "climax":"她说出真相"
+        });
+        let problem = replay_feedback(
+            &step_location(0, 1),
+            "她把杯子推回去。",
+            "上一卷已经推过一次",
+            "同一动作不能当成新的进展",
+        );
+        drop_replayed_steps(&mut direction, &[DirectionProblem::drop_step(problem)]);
+        assert_eq!(direction["stages"][0]["steps"], json!(["门开了。"]));
     }
 
     #[test]
@@ -2191,7 +2402,7 @@ mod tests {
             step_location(1, 1),
             steps[0].as_str().unwrap()
         );
-        drop_replayed_steps(&mut direction, &json!({"problems":[problem]}));
+        drop_replayed_steps(&mut direction, &[DirectionProblem::must_fix(problem)]);
         assert_eq!(
             direction["volumeIntentSeeds"][0]["stages"][1]["steps"],
             steps
@@ -2332,7 +2543,7 @@ mod tests {
             (PLAN_BOOK_DIRECTION, "book-direction"),
             direction_input(),
             &[],
-            problems,
+            typed_problems,
         )
         .unwrap()
         .unwrap();
@@ -2390,7 +2601,7 @@ mod tests {
             (PLAN_BOOK_DIRECTION, "book-direction"),
             direction_input(),
             &[],
-            problems,
+            typed_problems,
         )
         .unwrap()
         .unwrap_err();
@@ -2436,7 +2647,7 @@ mod tests {
             (PLAN_BOOK_DIRECTION, "book-direction"),
             direction_input(),
             &[],
-            problems,
+            typed_problems,
         )
         .unwrap()
         .unwrap();
@@ -2511,7 +2722,7 @@ mod tests {
             (PLAN_BOOK_DIRECTION, "book-direction"),
             direction_input(),
             &[],
-            problems,
+            typed_problems,
         )
         .unwrap()
         .unwrap();
@@ -2807,7 +3018,10 @@ mod tests {
         // Real run round 12: taken out of the direction handed back, the
         // long steps were not replaced, and the stages fell below three steps.
         let mut handed_back = direction.clone();
-        drop_replayed_steps(&mut handed_back, &json!({"problems":found}));
+        drop_replayed_steps(
+            &mut handed_back,
+            &typed_problems(&direction, &direction_input()),
+        );
         assert_eq!(
             handed_back["volumeIntentSeeds"][0]["stages"][1]["steps"],
             direction["volumeIntentSeeds"][0]["stages"][1]["steps"]
@@ -2844,7 +3058,10 @@ mod tests {
             assert!(!says_a_line(named), "{named}");
         }
         let mut handed_back = direction.clone();
-        drop_replayed_steps(&mut handed_back, &json!({"problems":found}));
+        drop_replayed_steps(
+            &mut handed_back,
+            &typed_problems(&direction, &direction_input()),
+        );
         assert_eq!(
             handed_back["volumeIntentSeeds"][0]["stages"][1]["steps"]
                 .as_array()
@@ -3181,11 +3398,11 @@ mod tests {
     fn tidying_moves_a_stage_cast_member_outside_the_bible_into_new_cast() {
         // Real run round 22: three directions in a row failed on this alone.
         let mut direction = direction();
-        direction["volumeIntentSeeds"][0]["stages"][1]["cast"] = json!(["柳漪", "沈掌柜"]);
+        direction["volumeIntentSeeds"][0]["stages"][1]["cast"] = json!(["柳漪", "沈掌柜（男）"]);
         tidy(&mut direction, &direction_input());
         let stage = &direction["volumeIntentSeeds"][0]["stages"][1];
         assert_eq!(stage["cast"], json!(["柳漪"]));
-        assert_eq!(stage["newCast"], json!(["沈掌柜"]));
+        assert_eq!(stage["newCast"], json!(["沈掌柜（男）"]));
         assert_eq!(
             problems(&direction, &direction_input()),
             Vec::<String>::new()
@@ -3208,12 +3425,13 @@ mod tests {
     #[test]
     fn a_stage_cast_member_outside_the_bible_must_be_marked_new() {
         let mut direction = direction();
-        direction["volumeIntentSeeds"][0]["stages"][1]["cast"] = json!(["柳漪", "沈掌柜"]);
+        direction["volumeIntentSeeds"][0]["stages"][1]["cast"] = json!(["柳漪", "沈掌柜（男）"]);
         assert!(problems(&direction, &direction_input()).contains(
-            &"第 2 个阶段的 cast 里有故事圣经之外的人：沈掌柜，新人物写进 newCast".to_string()
+            &"第 2 个阶段的 cast 里有故事圣经之外的人：沈掌柜（男），新人物写进 newCast"
+                .to_string()
         ));
         direction["volumeIntentSeeds"][0]["stages"][1]["cast"] = json!(["柳漪"]);
-        direction["volumeIntentSeeds"][0]["stages"][1]["newCast"] = json!(["沈掌柜"]);
+        direction["volumeIntentSeeds"][0]["stages"][1]["newCast"] = json!(["沈掌柜（男）"]);
         assert_eq!(
             problems(&direction, &direction_input()),
             Vec::<String>::new()

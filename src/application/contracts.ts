@@ -697,6 +697,9 @@ export interface CreativeSkillsProjection {
 export interface NarrativeQualityProjection {
   ref?: { artifactId: string; version: number; payloadHash: string }
   softOnly?: boolean
+  verdict?: 'PASS' | 'REVIEW' | 'BLOCK'
+  overallScore?: number
+  ruleVersion?: string
   tasteProfileVersion?: string
   dimensions?: Record<string, { score: number; severity: string; evidence: string[] }>
   findings?: Array<{ findingId: string; dimension: string; severity: string; evidence: string[]; repairable: boolean }>

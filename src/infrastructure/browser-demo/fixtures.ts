@@ -1,3 +1,10 @@
+/**
+ * DEMO ONLY.
+ *
+ * Sample works and market rows for the browser demo port. This module is
+ * reached only when VITE_BROWSER_DEMO === 'true'; the formal Tauri path never
+ * imports it, and product code must not treat these fixtures as defaults.
+ */
 import type { ProjectBundle } from '../../application/contracts'
 
 export const demoProjectId = 'proj-moheng-demo'

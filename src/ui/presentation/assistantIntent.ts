@@ -37,7 +37,7 @@ const setupFieldLabels: Record<string, string> = {
   method: '手段', role: '角色', relation: '关系', privateAgenda: '私心', speechStyle: '说话方式',
   contrastWithProtagonist: '和主角的反差', firstAppears: '首次出场章', experience: '体验', rules: '规则',
   rule: '规则', numbers: '数值', howReadersSeeIt: '读者怎么看到', object: '物件', memorySummary: '记忆',
-  direction: '走向', protagonistWin: '主角的胜利', chapter: '章',
+  direction: '走向', protagonistWin: '主角的具体变化', chapter: '章',
   // Batch 22: the whole-book plan and the volume route.
   storyPromise: '全书承诺', protagonistMacroDirection: '主角长期走向', endingBoundary: '结局边界',
   mustAchieve: '必须达成', mustNotBreak: '不可破坏', relationshipMacroDirections: '关系长期走向',

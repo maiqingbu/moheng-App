@@ -595,7 +595,7 @@ fn qc1_chapter_one_carries_its_imminent_threat_in_the_first_scene() {
         )
         .unwrap();
     assert!(
-        conflict.contains("迫近的威胁：彭三要收走姑妈的面馆抵债（期限：三天后的月底；开头写法：彭三的伙计把催债单拍在面馆柜台上）"),
+        conflict.contains("开篇压力：彭三要收走姑妈的面馆抵债（时限：三天后的月底；呈现方式：彭三的伙计把催债单拍在面馆柜台上）"),
         "{conflict}"
     );
 }
@@ -647,7 +647,7 @@ fn qc1_chapter_one_without_an_imminent_threat_is_written_with_a_plan_reminder() 
         .as_array()
         .unwrap()
         .iter()
-        .any(|problem| problem.as_str().unwrap().contains("迫在眉睫的威胁")));
+        .any(|problem| problem.as_str().unwrap().contains("开篇压力")));
     drop(inputs);
     let connection = state.manager.open(&project_id, "", NOW).unwrap();
     let payload: String = connection
@@ -657,7 +657,7 @@ fn qc1_chapter_one_without_an_imminent_threat_is_written_with_a_plan_reminder() 
             |row| row.get(0),
         )
         .unwrap();
-    assert!(payload.contains("迫在眉睫的威胁"), "{payload}");
+    assert!(payload.contains("开篇压力"), "{payload}");
 }
 
 #[test]

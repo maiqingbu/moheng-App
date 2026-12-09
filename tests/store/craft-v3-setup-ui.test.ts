@@ -40,7 +40,7 @@ describe('故事底稿与风格卡（CRAFT v3 第 1 步）', () => {
     expect(summary.title).toBe('侧重市井人情')
     expect(summary.lines).toContain('主角：林满——赎回面馆')
     expect(summary.lines).toContain('对手：彭三（放贷二当家）')
-    expect(summary.lines).toContain('第 2 章赢：赢2')
+    expect(summary.lines).toContain('第 2 章变化：赢2')
   })
 
   it('Given 用户编辑底稿 When 检查 Then 缺项、章数不对或风格里写了引号台词都会提示，合格时无提示', () => {

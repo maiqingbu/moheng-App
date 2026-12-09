@@ -1,6 +1,6 @@
 # 墨衡待办与进度（总表）
 
-最后更新：2026-12-05（批次 0–25 已提交并推送，`0a108f9`；批次 21 台账噪声过滤、批次 22 助手起草全书/卷规划修改、批次 23 状态标记词表 + 十章验收 `REVIEW_REQUIRED`、批次 24 助手真实问答样本、批次 25 助手事实/冲突检索修复；WM-2b/2c/2d 记忆体系已完成，未提交）。分支 `release/c-r1-closeout-20261014`，PR maiqingbu/moheng-App#18，负责人要求“暂不合并”。
+最后更新：2026-12-08（批次 0–25 已提交并推送，`0a108f9`；批次 21 台账噪声过滤、批次 22 助手起草全书/卷规划修改、批次 23 状态标记词表 + 十章验收 `REVIEW_REQUIRED`、批次 24 助手真实问答样本、批次 25 助手事实/冲突检索修复；WM-2b/2c/2d 记忆体系已完成；批次 26–40 及批次 27 后的十章验收、批次 33 的现实言情三章验收、批次 35 的修仙三章验收、批次 36 的言情三章验收、批次 37 的修仙新作品三章验收、批次 39 的修仙十章验收、批次 40 的视角/称谓/数量/复用/寿元/重复实验六项检查与修仙十章验收已完成，未提交）。分支 `release/c-r1-closeout-20261014`，PR maiqingbu/moheng-App#18，负责人要求“暂不合并”。
 
 **换会话后先读这份文件。** 每做完一项，就更新本表并提交。旧的逐轮验收记录已按负责人 2026-11-25 的要求删掉，需要时从 git 历史里看。
 
@@ -81,7 +81,7 @@
   - 规划的目标或章末钩子与最近两章太接近（共有字对 ≥30% 且 ≥8）就退回重做；规划提示里有一段文字错位，已修。
   - 连续性复核要区分“动作、披露、状态”。状态描写只有送去改写过、改完还在，才拦章。
   - 字数不计空白和换行；送给模型的前文超长时保留结尾。
-  - 小欠账：导出页字数仍含空白；旧式规划删句没有事件保护；规划重复检查比的是前一章的计划，不是正文。（2026-12-03 批次 8：导出字数已改为不计空白；旧式规划删句已核实传入计划事件保护；规划重复检查仍比对计划，未改）
+  - 小欠账：导出页字数仍含空白；旧式规划删句没有事件保护；规划重复检查比的是前一章的计划，不是正文。（2026-12-03 批次 8：导出字数已改为不计空白；旧式规划删句已核实传入计划事件保护；规划重复检查仍比对计划，未改；2026-12-06 批次 26 已把已提交正文的实际事件并入比对）
 - **五项改动后的都市验收（2026-11-25）停在第 6 章**：签约通过（番茄），第 1–5 章入库（1896–2418 字，不计空白）；6 章里改写都跑了，其中第 3、6 章的改写结果被整批丢弃。样章在 `交接-2026-10-26/验收样章/2026-11-25-都市-deepseek-五项改动后`。
   - **原因 1**：删句只删到上限 2420 字为止；第 6 章改写加了 20 字就超出，整批改写作废，复核随后拦章。第 3 章同样作废。
   - **原因 2**：规划能看到后面 4 个必做小步（`CONTEXT_REQUIRED_TASKS_AHEAD=4`），第 4 章就写了第 3 步的监控和 17 分钟；第 5 章轮到第 2 步时又写一遍。
@@ -99,7 +99,7 @@
   - **原因 3**：第 7 章复核两次确认了多处“重复揭露”，但引文跨两句，系统只按单句核对，全部当成没有证据放行。第 7 章有 23% 的文字（连续 8 字）和第 6 章相同。
   - **原因 4**：第 7 章初稿 5202 字，删掉一半以上，对话只剩半边。
   - 已改（负责人同意四处，已过关卡）：小步取证不再用固定词表直接判否，没写明结果的引文复查一次；开篇三章可作小步证据，卷路线复核确认的“重排开篇”退回重排；小步用满预计章数没核实就标待核实，规划转到下一步，换卷前仍要补；初稿超过上限 1.3 倍退回重写一次，仍超就失败，不再大幅删句。另外两处小修：复核引文可跨三句；来源章填成本章号按本章核对。
-  - 小欠账：一章里几条引文有的写明结果、有的没写明时，只收写明的，没写明的不在同一章复查；重做较早的已入库章时，“待核实”的判断按全卷算；待核实的小步在页面上仍显示进行中。
+  - 小欠账：一章里几条引文有的写明结果、有的没写明时，只收写明的，没写明的不在同一章复查；重做较早的已入库章时，“待核实”的判断按全卷算；待核实的小步在页面上仍显示进行中。（2026-12-06 批次 27 已修：同章再跑一遍放宽并取完成更多的一轮；“待核实”按全卷统计；页面 `taskReality` 改走 `route_task_states`，显示“待核实”）
 - **第七轮都市验收停在卷一之前（2026-11-25）**：前 3 章入库、签约通过；路线复核拦住重排开篇的一步，但退回时带着旧路线，模型原样交回，三次用完。已改：退回时拿掉被点名的小步；验收脚本在路线没过时再生成，最多 3 次。从这三章接着跑，停在第 4 章：复核拦对了（重演第 2 章的比对）。源头是接手代码把开篇三章全文给了路线规划，路线照着复述开篇；复核每次最多报 5 处，漏的进了路线。
   - 已改：规划只看开篇结尾 800 字和各章达成的变化；程序把每个小步与开篇原文逐段比，措辞接近的全部送确认（最多 20 处），是否重演仍由模型判断。
 - **第八轮都市验收停在签约（2026-11-26）**：前 3 章入库；评估模型把 15 项一字不差返回两遍，要求重发后又漏了 R2-5，番茄无法验证。已改：完全相同的重复算一项，不同的照旧重发，通过标准没动。从这三章重新评估后接着跑；第 4–9 章入库，第 10 章写计划时请求中断停下。
@@ -132,8 +132,8 @@
   - 待修小问题：设定字段里的引号应在收下时去掉，不应整份退回（同计划的做法）。
   - 已改（2026-11-26 负责人决定，审查后已修，`66617c8`）：卷路线小步 30 字以内只写局面，章目标不照抄小步；初稿比区间差一成半以上退回重写一次；设定里的引号收下时去掉。
 - **第十二轮第一次停在第 5 章（2026-11-26）**：前 4 章入库；第 5 章的复核审计给正文每一句都列一条“谁知道了什么”（130 多条），写满 8192 个输出上限被截断，重发时输入不变，连截 5 次，额度用完。已改（小缺陷，审查后已修）：回复不是完整 JSON 时，重发会告诉模型“多半太长被截断，列表只留必需的”；审计的“谁知道了什么”最多 12 条。欠账：截断和格式坏仍是同一个错误码，没读模型返回的停止原因（finish_reason）；外层重试的第一次调用仍不带反馈。
-- **第十二轮第二次停在全书方向（2026-11-26）**：前 3 章入库后，规划全书方向时每轮都留下两三步略超 30 字，退了 3 轮整个设定失败。已改（小缺陷，审查后已修）：最后一轮只剩“小步超长”时照收，其他问题照旧退回。欠账：照收的超长小步没留提醒；检查问题仍靠提示文字区分轻重，应改成“必须改 / 只提醒”两类。
-- **第十二轮第三次停在全书方向（2026-11-26）**：退回时超长小步被从交还的方向里删掉（沿用了“重演开篇”小步的删法），模型没补，几个阶段只剩 1–2 步，违反每阶段 3–5 步。已改（小缺陷，审查后已修）：超长小步留在原位，只要求就地改短。欠账：删哪些小步仍靠“排除”判断，应改成只删“重演开篇”和“只写一句台词”两类。
+- **第十二轮第二次停在全书方向（2026-11-26）**：前 3 章入库后，规划全书方向时每轮都留下两三步略超 30 字，退了 3 轮整个设定失败。已改（小缺陷，审查后已修）：最后一轮只剩“小步超长”时照收，其他问题照旧退回。欠账：照收的超长小步没留提醒；检查问题仍靠提示文字区分轻重，应改成“必须改 / 只提醒”两类。（2026-12-06 批次 27 已改成带类型的问题 `DirectionProblemKind`）
+- **第十二轮第三次停在全书方向（2026-11-26）**：退回时超长小步被从交还的方向里删掉（沿用了“重演开篇”小步的删法），模型没补，几个阶段只剩 1–2 步，违反每阶段 3–5 步。已改（小缺陷，审查后已修）：超长小步留在原位，只要求就地改短。欠账：删哪些小步仍靠“排除”判断，应改成只删“重演开篇”和“只写一句台词”两类。（2026-12-06 批次 27 已改：只删 `DropStep` 两类）
 - **第十二轮第四次跑通（2026-11-27）**：十章全部入库（2117–2416 字），番茄签约通过，143 次调用，用时 67 分钟；小步完成 6 个、待核实 1 个（阶段 2 第 1 步）、进行中 1 个。样章在 `验收样章/2026-11-27-都市-第十二轮十章`。比第十一轮好的地方：卷路线小步都在 30 字以内，不再写成动作剧本；每章都有新进展（编号同源、触碰能让灰痕退、备注栏写字不被抹、哼歌共忆），没有原地重演同一套戏；第 6、7 章初稿直接落在区间，第 1、5 章初稿超出一成半后重写一次就落进区间。还没过的地方：
   - **删句仍伤正文**：第 2、8、9、10 章初稿重写后仍有 2749–2997 字，删掉 20%–27%，又留下没头没尾的话（第 10 章“屏幕跳出一行提示”前没输入、“哼一段。”他说、“你笑什么。”她问；第 8 章“红灯的光穿过水面”前没有红灯、“掌心蹭着石墨的地方”；第 9 章陈伯哼歌没起头）。第 3 章只删 12%，看不出伤。第 10 章写了 5 稿，3559–6953 字，重写对这一章没用。写手这套题材自然写到 2800 字左右。
   - **章目标仍是剧本**：规划写的章目标 80–120 字，例如“当着吴医生的面完成体检报告备注栏四字书写，并同步触发灰痕向肘窝褶皱处加速蔓延半寸，证实……”。事件已经只给方向，章目标还没有。结果是每章都在演一套“装置实验 + 灰痕进退半寸”，θ波、莫尔条纹、校准这类术语很多，林恪第 5 章后不再出场，冲突不升级。
@@ -144,9 +144,9 @@
   - 每章调用次数没给改写预留；压缩又多占一次，改写更容易被跳过（现在只是记下）。（2026-12-03 批次 0 已修：每章预留 1 次改写 + 1 次压缩，不够提前报 `B08_PRODUCTION_BUDGET_INSUFFICIENT`）
   - 初稿段落太长仍让写手整章重写一次，而重写稿只做机械分段，两种做法并存；扩写、改写后的正文没有自动分段。（2026-12-03 批次 0 已修：`tidy_final_prose` 覆盖初稿、扩写、改写、压缩四条路径）
   - 压缩发的是写手全部输入；也可以初稿超长时直接压缩、跳过重写。（2026-12-03 批次 1 已删除整章 compress-length 调用，超长直接删句到上限，此项不再适用）
-  - 性别只在设定里预防：卷里新出场的人物和写手临时加的人物没有性别，也没有正文里“他/她”前后不一的检查。（2026-12-03 批次 6 已加正文性别代词检查，只判句首/分句开头的代词；卷里新出场和写手临时加的人物仍没有性别）
-  - 短对白现在按单句拦，自然的回应也会被拦，要看第十三轮改写次数涨多少；更贴近问题的是按“一问一答成组”拦。
-  - 方向检查的问题仍是文字，靠文字标记区分“必须改 / 只提醒 / 要删的小步”，应改成带类型的问题。
+  - 性别只在设定里预防：卷里新出场的人物和写手临时加的人物没有性别，也没有正文里“他/她”前后不一的检查。（2026-12-03 批次 6 已加正文性别代词检查，只判句首/分句开头的代词；2026-12-06 批次 27 已让卷/书方向的 newCast 写成“名字（男/女）”并由方向检查校验，写手临时人物首次出场须写明性别）
+  - 短对白现在按单句拦，自然的回应也会被拦，要看第十三轮改写次数涨多少；更贴近问题的是按“一问一答成组”拦。（2026-12-06 批次 27 已改：只避成组里的问句）
+  - 方向检查的问题仍是文字，靠文字标记区分“必须改 / 只提醒 / 要删的小步”，应改成带类型的问题。（2026-12-06 批次 27 已完成）
 - **第十三轮第一次停在全书方向（2026-11-27）**：前三章入库、签约通过后，规划全书方向连续三轮失败。原因一：开篇复核说某小步重演了开篇，却给不出能在正文找到的原句，再核一次仍找不到，系统把“引文无法定位”当方向问题退回规划，规划改不了，每轮都卡；原因二：复核用英文写了一段超过 160 字的理由，整条回复被判不合格。已改（小缺陷，审查后已修）：再核仍无原句的疑点不算重演，直接去掉；“理由”这类只作说明的字段不再设硬性长度上限（开篇复核、连贯检查、连贯确认三处），提示里要求一句中文、80 字以内；要逐字核对的引文字段上限不变。
 - **第十三轮第二次停在第 4 章（2026-11-27）**：全书方向这次过了，签约通过；第 4 章重演了第 3 章的操作（塞底片、跳校验码、敲十六位、画面浮出），连贯检查发现、改写没改掉、确认后按规则暂停等人决定（B08_NARRATIVE_REVIEW_REQUIRED），验收程序不替人决定所以停下。另见：规划模型的事件（76 字）和章目标（47 字）三轮退回仍超长，最后一轮照收；第 4 章计划里“运行记忆修复协议”一步等于让写手重做第 3 章的操作。负责人定：先从规划上根治再重跑。已改（审查后已修）：每章计划入账时记下它的事件，新计划的事件和最近两章的几乎一样就退回；最后一轮照收的重复问题（异常手法用法相同、事件重做、目标相近）从计划提醒读出交给写手，优先于计划里的用法，不再演一遍。已改（2026-12-02）：异常手法的“用法相同”改为相近即算（同一手法只换一个物件也算重复，真实升级仍放行）；重演判定把只共三对相邻字的短动作也送连贯检查并在首轮报出；首轮改写没改成时仍执行专门的重演修复；改写提示明确“只换同义词不算改”。
 - **第十三轮第三次停在第 6 章（2026-11-27）**：重演修好了（第 1–5 章入库，相邻章没有成句重复），但第 6 章初稿 2889、重写 2823、写手压缩后 2695（只少 5%），超过“压缩后仍超一成半就失败”，连败五次后额度用完。已改（负责人让继续，按推荐做，审查后已修）：写手按区间下沿写；压缩后仍超长就删句删到上限，只有超过 1.3 倍才失败。欠账：压缩这一步实际只删 5%，可考虑去掉直接删句（省一次整章调用）；1.3 倍上限要删约三成，比“删一成半以上就伤正文”宽，可收紧到约 1.2 倍；按下沿写是按 deepseek 校准的，换写手要重看；章目标三轮退回仍超长（如 55 字）。（2026-12-03 批次 1 已做：删除整章压缩调用、上限收紧到 1.2 倍、章目标超 40 字宽松末轮不再照收；按下沿写仍按 deepseek 校准）
@@ -346,11 +346,209 @@
   - 顺带修复：`b12-capability-parity` 与 `b11-negative-matrix` 的 SQL 断言把 HTML 的 `<select ` 误判为 SQL，已改为带前缀边界的匹配。
   - 说明：本轮不改 canon 的单值状态模型；若要求冲突记录在 canon 长期可见，需要另立多值状态设计。
 
+- **批次 26（2026-12-06，规划重复检查比正文）**：
+  - 根因：增量规划复用的 `prior_plan_crafts` 只取各已入库章的 r2 计划；正文若写了计划没列的事件，下一章的计划重复这件事时不会被拦。
+  - 改动：`plan_crafts_before` 为每章附带 `writtenEvents`（该章 `canon_events` 中带逐字 `outcomeQuote` 或证据引文的实际事件，最多 4 条）；`creation_ledger` 把 `writtenEvents` 并入 `endings[*].events`，事件重做检查同时对比计划事件与正文实际事件。
+  - 测试：`craft_v3_plan_checks::a_written_event_the_plan_did_not_say_still_counts_as_done`。
+  - 边界：只覆盖能落到 `canon_events` 且有逐字引文的事件；纯叙述动作仍需靠跨章审计。
+
+- **批次 27（2026-12-06，功能欠账收口）**：
+  - 小步取证：严格轮丢掉措辞未写明的引文、只要有一条写明就提前收下；现于同章再用放宽口径跑一遍，取完成 objective 更多的一轮（`evaluate_stage_step` 调用处比较 `remainingObjectives`，并补单测 `a_second_look_counts_the_objectives_the_strict_pass_left_unclear`）。“待核实”改按全卷统计，重做较早章不会把它误读为已过。页面 `query_plan_route` 的 `taskReality` 改走 `planning::route_task_states`，前端状态词表新增 `AWAITING_EVIDENCE: 待核实`。
+  - 问题分级：新增 `DirectionProblemKind { MustFix, Reminder, DropStep }` 与 `DirectionProblem { kind, message }`。超长小步为 `Reminder`（仅末轮放宽）；重演开篇、只写一句台词的小步为 `DropStep`；阶段目标重演与其余为 `MustFix`。`drop_replayed_steps` 只按 `DropStep` 删除；`plan_chapter_with_feedback` 新增可选的 `previousDirection` 回调，只有方向规划传入，其它规划路径传 `None`。
+  - 人物与对白：`recent_short_lines` 只返回一问一答成组里的问句，不再连自然回应一起禁；`PLAN_BOOK_DIRECTION` / `PLAN_VOLUME_DIRECTION` 要求每条 `newCast` 写成“名字（男/女）”，`stage_problems` 校验；`RENDER_CHAPTER_CRAFT` 要求写手临时人物首次出场写明性别并保持人称一致。
+  - 代码整理：抽出 `stage_units(stage, route, volume_id)` 供 `chapter_direction` 调用；意象与口头禅改写意见确认已共用 `excess_use_findings`；负责人纠正一条就刷新整个项目留待独立改动。
+  - 顺带修复：批次 26 的 `plan_crafts_before` 子查询缺 `AS written` 别名（b2 用例报 `no such column: written.quote`）。
+  - 验证：`cargo test --lib` 538 通过；`craft_v3_plan_checks` 42、`craft_v3_writing` 45、`b2_red_behavior` 47、`wm1_work_memory` 7 通过；`cargo clippy --lib --tests` 仅剩 `work_memory` 既有 1 条复杂度警告。
+  - **本轮十章验收（2026-12-06，新项目 `prj:4c7c301475315c2e07104e66`）**：十章全部入库（1838–2398 字，不计空白），137 次调用，48 分 19 秒；`flowStatus=PASS`、`evidenceBindingStatus=PASS`、`overallStatus=REVIEW_REQUIRED`（正文质量），回执绑定 10/10。样章与回执在 `/tmp/墨衡-十章验收-20261206`（临时目录，需长期留存时另存）。
+  - 正文复核（对终稿十章独立比对）：跨章逐字长句（≥10 字）0；≥8 字整句复用 5 处，均为“沈砚挂了电话。”“沈砚没接话。”这类功能短句且各只出现 2 次；相邻章 8 字公共串集中在人名、日期、专有名词，同款句式 2 处（“周维钧的声音很平”“三行是不是原笔迹”）；十章章末互不相同；重复引号短句仅“为什么”“第三个是我自己”（3、5 章）、“笔迹对得上”（7 章问、10 章答）。终稿未见实际人称冲突，启发式命中的 14 处均在指代沈薇/张姐。
+  - 首稿仍会写出重复、由评审当场改掉：十章合计 `detail_repetition` 41、`repeated_event` 18、`cross_chapter_phrase_repetition` 13、`copied_sentence` 8、`gender_inconsistent` 8，每章改写 7–11 处。结论是“重复被拦住并改写”，不是“首稿一次写干净”。
+  - 批次 27 专项：BookPlan 第 2 版被接受（6 阶段 × 4 步），`newCast` 全为“陈默（男）/吴桂芳（女）/林晚（女）”；路线 27 个任务中已满足 5、进行中 2、未开始 20，`AWAITING_EVIDENCE` 为 0，没有小步卡在“待核实”；“笔迹对得上”作为答句在第 10 章再次出现，符合“只避成组问句”的取舍。
+
+- **批次 28（2026-12-06，重复前置治理）**：
+  - 根因：`repeated_phrases` 只收已出现两次、≥12 字的短语，`recent_short_lines` 只看上一章的问句；因此最近三章里只用过一次的整句（≥8 字）和 5–7 字引号短句，首稿可以照抄，等评审再改。批次 27 验收里仍有 `copied_sentence` 8、`cross_chapter_phrase_repetition` 13。
+  - 改动：新增 `chapter_craft::recent_sentences`，取最近 3 章 ≥8 字的整句（去重、最多 16 条，跳过只有人名/日期的句子）；新增 `repeated_short_lines`，取最近 3 章里出现两次以上的 2–7 字引号短句；两者并入写作输入的 `avoidPhrases`。`RENDER_CHAPTER_CRAFT` 明确“短语和整句都不得逐字复用，同一个信息必须换一种写法”。
+  - 测试：`batch28_a_sentence_used_once_in_the_last_chapter_reaches_the_writer`、`batch28_a_line_spoken_in_two_recent_chapters_is_avoided`。
+  - 验证：`cargo test --lib` 540 通过；`craft_v3_plan_checks` 42、`craft_v3_writing` 45、`b2_red_behavior` 47、`wm1_work_memory` 7 通过；`cargo clippy --lib --tests` 仅既有 1 条警告。
+  - 待验证：下一轮十章验收看 `copied_sentence` 与 `cross_chapter_phrase_repetition` 是否下降；`repeated_event` 仍由批次 26 的 `writtenEvents` 负责，本批不改。
+
+- **批次 29（2026-12-06，批次 28 审查 + 章末状态标记补词）**：
+  - 审查批次 28 发现并修复：
+    - 二次放宽核对可能把“严格轮只证明一部分”的小步补成 `SATISFIED`，但原逻辑只在严格轮结果上跑 `validate_task_completion_claim`，补出来的完成会漏掉完成谓词校验。改为先选定最终结果，再对最终结果做校验（[production.rs](file:///Users/mac/Desktop/moheng-App/src-tauri/src/production.rs) 的 `VERIFY_STAGE_STEP` 分段）。
+    - `recent_sentences` 原按 16 条先到先得，2000 字一章会把名额占满，更早两章进不了清单；改为每章最多 6 条、合计 16 条，覆盖最近三章。
+    - `RENDER_CHAPTER_CRAFT` 的避让措辞收紧为“短语和整句都不得复用，同一信息必须换种写法”。
+  - 章末状态标记：批次 27 验收十章 `stateLedger.markers` 全空。回看正文，代价写的是“左耳还在响/响了一声，比早上细/又响了一下”，而 `BODY_CHANGES` 只认红印、发麻、震颤等，不认“响/鸣”。已补入 `响`、`鸣`，新增单测 `batch29_a_ringing_ear_is_a_cost_marker`；按该十章回放，8 章能取到“左耳”标记（第 2 章只写“听着费劲”，第 4 章只写“杂音一直没停”，仍不触发）。
+  - 验证：`cargo test --lib` 541 通过；`craft_v3_plan_checks` 42、`craft_v3_writing` 45、`b2_red_behavior` 47、`wm1_work_memory` 7 通过；clippy 仅既有 1 条警告。
+  - 十章真实验收（2026-12-06，项目 `prj:c60e838165bac69e94607db0`，写手 `deepseek-v4.1-flash`，主模型 `qwen-plus`）：10 章全部入库，1922–2310 字，`flowStatus=PASS`、`evidenceBindingStatus=PASS`、`proseQuality=REVIEW_REQUIRED`；共 167 次模型调用（含第五章额度耗尽后的续跑重规划）。
+  - 与批次 27 验收对比（均为评审时发现数，非终稿残留）：`copied_sentence` 8→9、`cross_chapter_phrase_repetition` 13→9、`repeated_event` 18→23、`detail_repetition` 41→46、`gender_inconsistent` 8→5。
+  - 终稿独立复核：≥10 字跨章整句复用 0；≥8 字仅 5 处功能短句（“沈砚没回头。”“赵伯没答。”等，各 2 次）；相邻章 8 字公共串每对 0–2 条，均为地点、道具名；十章章末互不相同；未发现“沈砚”被写成“她”的实际冲突。
+  - `stateLedger.markers` 本轮非空：回执中可见“指尖/发麻”“右耳/彻底没了”“耳垂/变深”，批次 29 的补词在“响/鸣”句上生效；章末标记不再全空。
+  - 结论：短语级跨章复读下降，整句级（`copied_sentence`）没有下降但终稿已无长句照抄；`repeated_event` 上升更像本轮故事结构与随机波动，且均在评审中改写，暂不据此改规则。批次 28 的避让清单保留，待再一轮验收判断是否真正降低首稿复制。
+  - 验收插曲：第五章写手连续 4 次超长（2967/4684/3988/3505 字，上限 2420）触发额度保护；按应用内做法重置本章额度，并在续跑时按提示重算计划，之后正常完成。不是代码回归。
+
+- **批次 30（2026-12-06，跨题材审查 + 去样例硬编码）**：
+  - 审查结论：批次 26–29 的机制本身没有写入本轮验收的人物、道具或地名；但项目仍有类型偏向和样例词表驱动，换题材不能保证同等通过。
+  - 已修：`advisory_diagnostics` 原固定 `MAIN_NAMES = ["沈砚","沈玥","林薇","周维钧","陈伯","小满","老张"]`，其他作品的人物名不会被排除，可能被当成跨章重复短语。现改为由 `CraftWriting::chapter_people` 读取当前故事底稿人物，审计与改写两处都传入；新增 `batch30_a_current_story_name_is_not_a_reused_phrase`。
+  - 审查发现待决定（按风险排序）：
+    1. 默认故事核心仍带“悬疑/成长”偏向：`story_core_from_request` 在请求未带 storyCore 时写入 `style:"紧凑、悬疑、带成长回报"`、固定 worldRules/forbiddenReveals。
+    2. 前三章必须写“主角赢的一局”（`craft_plan::plan_problems` 的 `protagonistWin`），对言情、悲剧、文学向不一定成立。
+    3. 章末状态标记依赖固定词表（红印/发麻/响/鸣等），科幻义体、玄幻灵纹、关系状态等代价取不到；它只进入规划提示，不阻塞提交。
+    4. `project_entry_semantic` 的 Generic 画像仍叫“原创长篇 · 类型悬疑”，自定义非悬疑创意会被套上悬疑措辞。
+    5. 十章真实验收只用了一套悬疑底稿，缺少跨题材（如言情、玄幻）的确定性冒烟测试。
+  - 验证：`cargo test --lib` 542 通过；`craft_v3_plan_checks` 42、`craft_v3_writing` 45、`b2_red_behavior` 47、`wm1_work_memory` 7 通过；clippy 仅既有 1 条警告。
+
+- **批次 31（2026-12-06，跨题材冒烟 + 默认值中立化）**：
+  - 默认故事核心去偏向：`story_core_from_request` 不再写死“紧凑、悬疑、带成长回报”“前三章不揭开机制来源”“首卷局部回收/多卷机制真相”；改为中性的 worldRules、空 forbiddenReveals/style/expandableDirections，由作者设置或故事蓝图提供。开篇状态提示同步改为“必须主动回应的变化”“一次具体的小回报”，不再固定“异常/机制回报”。
+  - `project_entry_semantic` 的 Generic 画像由“原创长篇 · 类型悬疑”改为“原创长篇 · 人物与选择”。
+  - 跨题材冒烟：新增言情（第 8 章，无异常手法、无“主角赢”）与玄幻（第 8 章，含异常手法）两套规划，复用同一底稿换名换事后 `plan_problems` 均无问题，证明确定性规划不强制悬疑材料。
+  - 仍未改：前三章“主角赢一局”是冻结合同要求；章末状态标记仍是固定词表；真实模型只跑过悬疑题材，言情/玄幻尚未跑真实十章。
+  - 验证：`cargo test --lib` 542；`craft_v3_plan_checks` 44、`craft_v3_writing` 45、`b2_red_behavior` 47、`wm1_work_memory` 7、`b11_project_entry` 33 通过；clippy 仅既有 1 条警告。
+
+- **批次 32（2026-12-07，代码审查修复 + 样例数据隔离）**：
+  - 审查报告 `review-af9e065a-5750-44df-876c-4a4cbdeb77f0` 确认两条方向剔除问题，均已修复：
+    1. 书方向“确认重演”的小步：`plan_chapter_with_feedback` 现在把本轮 feedback 传给 `prepare` 回调，`prepare_previous_direction` 从 `feedback.problems` 收集带重演/台词标记的 DropStep，再统一剔除。
+    2. 卷方向的小步：`drop_replayed_steps` 同时支持书方向的 `volumeIntentSeeds[volumeNo=1].stages` 与卷方向的顶层 `stages`。
+  - 新增用例 `batch32_a_confirmed_replay_step_leaves_previous_direction`、`batch32_a_volume_direction_drops_a_replayed_step`。
+  - 样例数据隔离：`RealLlmGate.vue` 的故事、禁揭项、标签与章节提示移到 `src/ui/pages/realLlmGateFixture.ts`，标注 ACCEPTANCE ONLY；`browser-demo/fixtures.ts`、`demoPort.ts` 与 `runtimePort.ts` 的演示入口加 DEMO ONLY 边界说明，正式路径仍拒绝回退到演示数据。
+  - 仍未改（审查发现、需单独设计）：开篇“怪事/迫近威胁”、前三章“主角赢一局”、故事底稿强制机制规则、章末状态标记固定词表；真实模型只跑过悬疑题材。
+  - 验证：`cargo test --lib` 544；`craft_v3_plan_checks` 44、`craft_v3_writing` 45、`b2_red_behavior` 47、`wm1_work_memory` 7、`b11_project_entry` 33 通过；`vue-tsc --noEmit` 通过；clippy 仅既有 1 条警告。
+
+- **批次 33（2026-12-07，开篇提示词去题材化）**：
+  - 按负责人决定“开篇承诺来源 = 自动推导 + 作者可改；改造范围 = 先做提示词层”，新增 `craft_plan::opening_promise(story_core)`：从故事宪法 `storyCore.readerPromise` / `conflict` / `desire` 推导 `openingPromise {readerPromise, firstPressure, threeChapterTurn, allowedChanges}`；作者改故事核心即改承诺，不需要改代码。
+  - `WritingContext` 与 `CraftPlanning` 加载 `storyCore`，规划与写作请求都注入 `openingPromise`（故事核心为空时不注入）。
+  - `provider.rs` 三条提示词去题材化：`RENDER_CHAPTER_CRAFT` 不再要求“怪事之前”，第一章开篇压力改由 `openingPromise.firstPressure` 给出；`PLAN_CHAPTER_CRAFT` 的 `protagonistWin` 放宽为“具体获得（让步、知识、暂时安全、关系推进、接受代价）”，`device` 由“奇异能力”改为“故事的机制或现象”，`volumeDirection.storyPromise` 去掉“超自然能力/外部力量”的固定假设；`GENERATE_STORY_BIBLE` 的 `normalWorld` 改为“第一重压力之前”，`mechanism.rules` 允许非超自然故事写现实约束与代价，`openingArc` 的“赢”同步放宽。
+  - 新增 `batch33_the_opening_promise_comes_from_the_story_core`、`batch33_a_story_without_a_core_promises_nothing`、`the_opening_prompts_follow_the_story_not_a_fixed_genre`。
+  - 未改（冻结合同）：前三章 `protagonistWin` 仍是 r2 硬要求，只放宽提示词语义；`openingThreat` 与 `迫近的威胁：` 内部标记保留。
+  - **新题材真实三章验收（2026-12-07，现实言情）**：给 `real_provider_three_chapters` 增加 `MOHENG_REAL_PREMISE=romance`（旧书店店主 vs 旧城改造评估负责人；`storyCore` 不含任何超自然机制）与 `MOHENG_REAL_CRAFT_SETUP=1`（三章测试先确认故事底稿/文风卡，走 CRAFT r2）。项目 `prj:4e0b58e647575aa49791b87e`：三章全部入库，章名「红章贴上门」「消防检查」「蓝墨水的括号」，字数 2190/2060/1937；43 次模型调用（其中 r2 主链 21 次）。开篇为书店清晨日常，前 600 字内出现红头评估通知与拆迁登记期限；全篇无“怪事/诡异/悬疑/奇异能力/记忆档案”等固定悬疑词，三章之间无 ≥10 字整句复用，章内也无 ≥12 字整句重复。正文与日志在 `/tmp/墨衡-三章验收-言情-20261207`，并已收入本批交付包。遗留观察：≥8 字公共串 1–2 章 2 处、1–3 章 22 处、2–3 章 7 处，多为地名与“从围裙兜里摸出”一类生活动作，未硬拦；下一轮可看是否收敛。
+  - 三章测试原断言只统计 r1 的 `PLAN_STRATEGY/RENDER_CHAPTER`，r2 跑完会误报；已把 `PLAN_CHAPTER_CRAFT/RENDER_CHAPTER_CRAFT` 计入 `completedModelRuns`，同一项目续跑校验 `status=PASS`。
+  - 验证：`cargo test --lib` 547；`craft_v3_plan_checks` 44、`craft_v3_writing` 45、`b2_red_behavior` 47、`wm1_work_memory` 7、`b11_project_entry` 33 通过；`vue-tsc --noEmit` 通过；clippy 仅既有 1 条警告。
+
+- **批次 34（2026-12-07，`protagonistChange`：r3 语义、r2 存储）**：
+  - 提示词 `PLAN_CHAPTER_CRAFT` 改要 `craft.protagonistChange`：这一章主角靠行动挣到的具体变化（让步、知道一件事、暂时安全、关系推进、接受代价），不要求胜利；前三章仍必须写，但不再叫“赢”。
+  - `planning::normalize_chapter_plan_model_output` 在 r2 校验前把非空 `protagonistChange` 写入 `protagonistWin`，并删除 `protagonistChange`；旧 r2 计划、旧账本和所有读取方保持兼容。`drop_unchosen_beats` 同步把 `protagonistChange` 纳入可按章挑选的节拍。
+  - `craft_plan::plan_problems` 的标签与报错改为“主角的具体变化”，缺字段时提示“前三章要写这一章的具体变化（不一定是胜利）”。
+  - 作者界面与文档同步：`CraftSetup.vue`、`craftSetup.ts`、`assistantIntent.ts` 的“赢”改为“具体变化”；`CRAFT_V3_DESIGN`、`LEDGER_DOWNGRADE_DESIGN`、`VOLUME_DIRECTION_DESIGN` 同步。
+  - 未改冻结合同：`contracts/schemas/narrative/chapter-plan-r2.schema.json`、生成的校验器和 `story-bible` 的 `openingArc.protagonistWin` 字段名都不动；本轮是 r3 语义落在 r2 存储上，避免在没有合同负责人确认时新建 schema 修订。
+  - 测试：新增 `batch34_a_plan_change_is_stored_in_the_contract_win_field`、`batch34_a_blank_change_does_not_replace_the_win`、`the_planner_asks_for_a_change_not_a_win`；`cargo test --lib` 548；`craft_v3_plan_checks` 46、`craft_v3_writing` 45、`b2_red_behavior` 47、`wm1_work_memory` 7、`b11_project_entry` 33 通过；`vue-tsc --noEmit` 通过；相关 store 测试 11 通过。
+
+- **批次 35（2026-12-07，章末状态标记去固定词表 + 修仙三章验收）**：
+  - `ChapterHistory` 新增 `latest_plan`：历史查询带上最新已提交章的 CRAFT 计划载荷。
+  - `advisory_diagnostics::state_ledger` 改为优先从上一章计划的 `craft.newLosses` 与 `craft.situationChange.after` 生成 `markers`；`newLosses` 每条一个标记（截 20 字、去重），`situationChange.after` 记为“处境”。正文的固定词表只作兜底，且与计划标记去重，总数最多 3 条。
+  - 规划（`commands.rs`）与写作（`production.rs`）两处都改用 `latest_plan` 构造状态台账。
+  - 测试：新增 `batch35_a_loss_from_the_plan_is_a_marker_without_a_fixed_word`、`batch35_the_plan_marker_comes_before_the_prose_fallback`；`cargo test --lib` 550；`b04_ops` 25、`craft_v3_plan_checks` 46、`craft_v3_writing` 45、`b2_red_behavior` 47、`wm1_work_memory` 7、`b11_project_entry` 33、`craft_v3_planning` 14 通过；clippy 仅既有 1 条警告。
+  - 修仙真实三章：项目 `prj:40ad8a9c67213d89e306c5a2`，章名《第一道刻痕》《租约上的朱砂》《三日之约》，字数 2052/2000/2026；三章 `craft.protagonistWin` 都是具体变化（确认代价、放弃惯性路径转向调查、身份从被裁撤者变为可谈判方），不是胜利；第 2、3 章继续“左手/食指/木牌刻痕”的代价链；跨章 ≥10 字整句复用 0。三章测试 `status=PASS`。
+  - 遗留观察：第 2 章 `newLosses` 复述了第 1 章的“一年寿元/左手食指知觉暂失”，说明计划还没区分“本章新失去”与“仍在承受”；下一轮可只在计划提示词里加一句区分，不动结构。
+
+- **批次 36（2026-12-07，P1 四项同批：重复事件、公共串、开篇压力、代价度量）**：
+  - 开篇压力中性化：`craft_plan` 的标记改为“开篇压力：/时限：/呈现方式：”，提示词与第一章检查、写作提醒同步；旧计划里的“迫近的威胁：/期限：/开头写法：”继续双读，不要求重规划。`chapter_craft::threat_as_planned/planned_threat` 先读新标记再读旧标记，`opening_threat_on_page` 沿用 600 字窗口。
+  - ≥8 字公共串去噪：`advisory_diagnostics::phrase_repetition_findings` 先为人名、场景地点（`story_phrases` = 故事底稿人物 + 本章场景人物 + `craft.scenes[].place`）建字符掩码，窗口碰到已知短语就不再算复读；同时解决窗口切断人名产生的半截人名误报。动作复读仍会报，有测试固定。
+  - `repeated_event` 收敛：`replayed_passage_findings` 增加“新结果”豁免，`NEW_RESULT_CUES`（没有/没摸到/没回弹/不再/却/反而/第一次/头一回/无阻力/失效）只作触发提示，不构成内容词表；同一动作但结果不同不再算重演，静态复读仍报。
+  - 十章历史回放（项目 `prj:c60e838165bac69e94607db0`，只读回放，不重生成）：确定性 `repeated_event` 命中从 23 降到 1（残留第 4 章“敲门取特批单”确属重演）；改写阶段 `cross_chapter_phrase_repetition` 从 9 降到 2（第 6 章“从门板上收手”、第 10 章“刷卡让进反手锁门”仍属动作复读）；`advisoryDiagnostics` 的短语句计数与旧结果一致（第 6 章 `phraseRepetition=1`、`propLocation=1` 未变），没有把真复读一起放掉。
+  - 代价度量（第 4 项限定度量+样本，不承诺模型召回）：十章计划 `craft.newLosses` 非空 1/10、`protagonistChange` 0/10（运行时归一化进 `protagonistWin`），其中 2/10 在 `protagonistWin` 里明写“代价”；本次言情三章 `newLosses` 0/3，第 2 章 `protagonistWin` 写“代价是主动关闭一条合法申诉路径”。正文代价词（代价/失去/牺牲/放弃/换/抵）三章分别为 0、5、4，第 1 章计划没写代价，正文也没有，缺口与计划一致。
+  - `qualityFindings` 定向样本（言情三章）：`repeated_event` 4、`detail_repetition` 12、`prose_wordy` 4、`word_repetition` 2、`gender_inconsistent` 5、`prop_location_conflict` 1、`summary_where_scene_needed` 1、短语复读 0；十章旧样本对应为 `repeated_event` 23、`copied_sentence` 9、短语复读 9、`detail_repetition` 46。三章之间 ≥10 字整句复用 0；≥8 字公共串 6 个窗口，全部来自同一句公文措辞“本次结构复核结果”，不是动作或对白复读。
+  - 言情真实三章：项目 `prj:e888add84c0596366bbfa7d4`，章名《评估单来了》《复核时刻》《墨迹疑云》，字数 1956/2415/1914，三章 `status=PASS`、`completedModelRuns=19`。观察：第 1 章计划重试后仍未产出 `openingThreat`，按既有 LD-1 宽松放行并留提醒提交；本轮新标记由单测与 `craft_v3_planning` 夹具端到端验证，未由这条真实样章验证，下一轮可专门观察模型是否按新措辞稳定产出。
+  - 测试：新增 `batch36_a_replay_with_a_new_result_is_not_flagged`、`batch36_the_opening_pressure_parses_new_and_legacy_markers`、`batch36_a_scene_place_is_not_a_repeated_phrase`、`batch36_a_partial_name_is_not_a_repeated_phrase`、`batch36_a_gesture_is_still_a_repeated_phrase`；`cargo test --lib` 555 通过；`b04_ops` 25、`b11_project_entry` 33、`b2_red_behavior` 47、`craft_v3_plan_checks` 46、`craft_v3_plan_r2` 3、`craft_v3_setup` 10、`craft_v3_writing` 45、`craft_v3_planning` 10、`ld1_model_output` 4、`wm1_work_memory` 7、`qc1_continuity` 通过；`cargo fmt --check` 通过。
+
+- **批次 37（2026-12-07，P2 四项重新梳理：章末承接、节奏落地、计数残渣、章末同构）**：
+  - 重新梳理：原 P2 清单在上下文压缩中丢失，本批按十章回执与正文复核重排四项；性别代词、修复账本数字、计划重复取证、人物声腔列为 P3（见待做第 17 项）。
+  - 章末承接：`RENDER_CHAPTER_CRAFT` 提示词要求第一段回答 `recentChapters[0].ending` 的问题、声音或动作，或以明确时间短语（第二天、三天后、回到……）换场，不允许把上一章的悬念丢下直接跳到无关场景。十章复核确认第 7 章末“你手里攥着什么？”在第 8 章没有回应。
+  - 节奏落地：`rhythm_notes` 新增“比喻偏多：每千字 X 个，风格卡上限 Y 个”；节拍提示不再只写回执，首次改写和重复短语补写都带 `rhythmNotes`；`REWRITE_PASSAGES` 提示词要求按风格卡拆分过长段落、让短叙述或对白独立成段、删多余比喻，且不改事件、事实、顺序与章节长度。
+  - 计数残渣：新增 `ordinal_residue_findings`，独立成段的“第二次。”这类次序词作为 `ordinal_residue` 送改写。十章复核第 8 章有一处；第 10 章的“第二次。”在引号对白内，是正常回答，不报。
+  - 章末同构：新增 `template_ending_findings`，最近 5 章有 3 章以带“像”的比喻句收尾时，本章同形收尾作为 `template_ending` 送改写。十章复核有 4 章比喻收尾（第 3、4、6、9 章），当前分布未触发，作为后续护栏。
+  - 测试：新增 `batch37_a_lone_ordinal_paragraph_is_residue`、`batch37_three_simile_endings_make_a_template`、`batch37_rhythm_notes_name_excess_similes`、`batch37_the_writer_answers_the_previous_ending_and_the_rewrite_follows_rhythm_notes`；`cargo test --lib` 559 通过；`craft_v3_writing` 45、`craft_v3_plan_checks`、`b2_red_behavior` 通过；`cargo fmt --check` 通过。
+  - 修仙真实三章（新题材新作品）：项目 `prj:ac145aa6b787ab0023e2ebaf`，章名《废丹燃命》《残页银线》《讲经册子的墨渍》，字数 2073/2256/2128，三章 `status=PASS`、`completedModelRuns=21`。三章 `rhythmNotes` 均为空，说明段落与短段目标已达标，本轮节奏改写路径没有被真实触发；第 1→2 章、第 2→3 章的开头都接住了上一章结尾（第 2 章从柴房醒来，接第 1 章夜里去取残页；第 3 章跨进藏书阁，接第 2 章进库房找租约底册）。三章跨章 ≥8 字公共串只剩“癸卯年七月初三林”这一日期签名，不是动作复读。
+  - 修仙样章观察：第 2 章回执 `repeated_event` 4 次，但正文没有 4 字以上重复动作，疑似审计模型语义误报；第 3 章“看了一眼”出现 4 次，落在 `detail_repetition`；三章各有 2 次 `gender_inconsistent`，与十章情况一样，需按指代对象校准，见待做第 17 项。
+  - 十章整体质量复核（项目 `prj:c60e838165bac69e94607db0`，`REVIEW_REQUIRED`，批次 29 旧规则生成）：除规则计数外，正文复核确认以下问题——(1) 第 7 章末问题在第 8 章无回应；(2) 第 8 章独立成段“第二次。”是计数残渣；(3) 第 10 章“这八个字，你写了四遍”与同章“四行‘九七年八月’”矛盾（5 字×4 行）；(4) 第 3 章“三年前那卷《城东口述史》该还了”与第 4 章借阅记录“2003.04.12”对不上；(5) 第 9 章林晚说话却写“他说”，是真实性别/说话人错误；(6) 第 3 章掌心划伤到第 10 章变成食指指腹结痂，外伤位置漂移且无过渡；(7) “焦边一碰就掉渣”在第 3、5、8 章复用，赵伯在第 3、8 章从同一柜台暗格两次取出半张照片，属细节/动作复用；(8) 第 1 章平均段长 35.6 字，超过风格卡上限 25 字，6/10 章有“段落偏长/短段太少”提示；(9) 人物声腔偏同质，设定解释有外露句（第 8 章赵伯讲锈色、第 10 章苏砚讲记忆擦除）。
+
+- **批次 38（2026-12-07，P3 第 17 项四条同批：回执真实性、事实账本、启发式修正、提示词/技能）**：
+  - 回执真实性：#1 在 `production.rs` 增加纯函数 `confirmed_rule_codes` 与 `applied_rule_codes`；`proseReview` 新增 `ruleCodesRaw`，`ruleCodes` 只保留确认步骤没有驳回的规则，新增 `appliedRuleCodes`（引文已从最终正文消失的规则）。测试：`batch38_a_dismissed_rule_is_raw_but_not_confirmed`、`batch38_an_applied_rule_quote_leaves_the_final_body`。
+  - 结构化事实账本：#2 扩展 `advisory_diagnostics::state_ledger_with_events`，在原有 clock/openObjects/markers/threads 之外增加 `heldObjects`（已取出、仍在角色手里的物件）、`counts`（N个字/N遍/第N次）、`dates`（绝对日期）、`relativeTimes`（N年前/N年后）、`bodyParts`（已付出代价的部位，`COST_BODY_PARTS` 补食指/中指/无名指/拇指/指腹/指背/指甲盖）与 `revealedInfo`（已揭示/已取得的事件）；生产路径的规划与写作输入都注入该台账，`PLAN_CHAPTER_CRAFT` 与 `RENDER_CHAPTER_CRAFT` 提示词同步说明。确定性检查 `established_count_findings`、`established_date_findings` 只在共享 2 字上下文时比较，序数（第一次/第二次）不参与数量比较；`quoted_count_findings` 同时检查单个引号旁与“第一块/第二块……”列表后的字数。全部只送改写，不硬拦。
+  - 启发式修正：#3 说话人绑定改为“引号前最近、且只在本句/上一句唯一命名”的人物，引号内人名不再算本句主语；`MAX_PRONOUN_FINDINGS` 提到 3。`states_a_new_result` 下沉到 `replayed_transition_findings`、`replayed_dialogue_findings` 与模型 `narrative_continuity_findings` 的 `REPEATED_EVENT`；“第一次/头一回”从新结果线索中移除，避免把“再次发生却说成首次”当成新结果放行。
+  - 提示词/技能：#4 `chapter-plan-r2` 的计划场景新增可选 `sceneType`（合同、生成校验器、提示词同步），`plan_signals` 同时读取 `craft.scenes[].sceneType` 与旧的 `sceneExecution`，对话/设定交代类技能可再次被选中；写作输入为每个计划人物补 `gender` 与 `voice`（`speechStyle`，主角回退 `innerVoiceStyle`）；节奏提示首次成为改写触发（不再只在已改写时附加）；新增 `first_paragraph_findings`，第一段既不回应上一章结尾、也没有明确时间短语时送改写，换场词补到 24 个。
+  - 测试：新增 `batch38_the_ledger_carries_counts_dates_and_a_cost_the_chapter_fixed`、`batch38_the_ledger_records_the_relative_times_already_used`、`batch38_the_ledger_records_what_was_already_revealed`、`batch38_a_count_a_prior_chapter_fixed_is_not_restated_differently`、`batch38_a_date_a_prior_chapter_fixed_is_not_restated_differently`、`batch38_a_dialogue_tag_binds_to_the_speaker_not_a_name_in_the_quote`、`batch38_a_count_beside_a_quote_matches_its_length`、`batch38_a_count_naming_a_list_of_quotes_matches_the_list`、`batch38_a_model_replay_with_a_new_result_is_not_held`、`batch38_the_first_paragraph_answers_the_previous_ending`、`batch38_craft_scene_types_reach_the_skill_signals`、`batch38_planned_people_carry_the_bible_gender_and_voice`、`batch38_the_writer_and_planner_use_the_structured_state_ledger`；`cargo test --lib` 574 通过；`b08_h03` 186、`craft_v3_writing` 45、`qc1_continuity` 21 通过；`contracts:drift-check`、`contracts:validate`、`contracts:golden` 通过。
+  - 修仙真实十章（新作品）：项目 `prj:c780151789ea45cd331cbfe3`，字数 1879/2281/2296/1906/2199/2222/2169/1949/2064/2206，`completedModelRuns=148`；签约评估 `coreStatus=PASS`、`finalStatus=committed`（平台专属 AI 政策项为 FAIL/NOT_VERIFIED），十章验收 `overallStatus=REVIEW_REQUIRED`。十章 `repeated_event` 仍为每章 2–4 次，但正文以“数到第七下/冷炊饼/炉火”等有意 motif 为主，未发现新的整句逐字复用。
+  - 十章质量复核新增观察：(1) 第 3 章“九个字”实际是“癸未冬至/林守业/灵田东区”共 11 字，本轮新增的列表计数检查可捕获，但该检查在本轮生成后才加入；(2) 第 3 章“一年换三个字”与同章 11 字结果不一致；(3) 第 1 章“十年前那个雨夜”与第 7、10 章“三十年前”的断香来源需要作者确认是否同一件事；(4) 第 9 章“哑伯已经走了。假腿磕在石阶上”把沈砚的假腿写给了哑伯；(5) 第 10 章“师傅/师父”混用；(6) 第 10 章“烧第三回香”与全章已多次燃香不符。以上 (1) 已有确定性护栏，(2)–(6) 仍需下一轮提示词或台账补强。（2026-12-07 批次 39 已把 (3)–(6) 做成确定性检查，只送改写，见下条）
+
+- **批次 39（2026-12-07，P3 第 17 项续：人物固定特征、相对时间、称谓与序数）**：
+  - 人物固定特征：`chapter_craft::character_prop_findings` 列 17 个永久身体特征（假腿/假肢/义肢/木腿/铁腿/钢腿/断指/断臂/独臂/残臂/瞎眼/独眼/假眼/义眼/眼罩/铁钩/钩手），12 个转交动词豁免（递给/交给/塞给……）。归属只认 bible 或已提交章节里唯一命名的人；两人共有、工具类物件或判不出归属时不动。命中条件：同句“错误人名+特征”（`X的假腿`，或特征作主语接 24 个身体动作之一），或无主语句紧接在另一人之后。只送改写，最多 2 条。
+  - 相对时间：`relative_time_findings` 提取“N年前”及前后 2–4 字上下文，`advisory_diagnostics::relative_time_facts` 每个上下文保留最新值；前文或本章前文把同一上下文写成另一个年数时报 `relative_time_changed`，不同上下文不互相比较（“十年前那个雨夜”不会和无关的“三十年前”对撞）。
+  - 称谓与序数：`honorific_variant_findings` 只在“师父/师傅”两种写法同时出现、且主用变体由已提交前言主导（≥2 倍）时，把少数写法送出改写；`ordinal_drift_findings` 只读“第N回V”/“第N次VO”，按前文与本章同动词宾语的已演次数比较，已演次数 > N+1 才报（“烧第三回香”而前文已燃两次即报），普通计数残渣不算。
+  - 接入：`production.rs` 在 `established_date_findings` 后接入四项，全部只进 `leadingFindings` 送改写，不拦章。
+  - 测试：新增 `batch39_a_permanent_feature_belongs_to_one_body`、`batch39_a_relative_time_keeps_the_word_it_describes`、`batch39_the_books_address_is_kept`、`batch39_an_ordinal_must_match_the_events_already_staged`；`cargo test --lib` 578 通过；`b08_h03`、`craft_v3_writing`、`qc1_continuity`、`wm2_owner_corrections`、`craft_v3_facts` 通过；`contracts:drift-check`、`contracts:validate`、`contracts:golden` 通过。
+  - **本轮修仙十章（新项目 `prj:33d9e6424a5720dc92bc1573`）**：十章全部 COMMITTED，章名 炉底刻痕/靛蓝渗腕/松风亭无松/紫丝初现/三份勘误录/铜钉倒影/朱砂漫指/蚀纹初明/第七坑裂开/藏经阁重写，字数 2020/2002/1937/2045/2349/1955/2250/1819/2077/1902（不计空白），`completedModelRuns=146`；验收 `flowStatus=PASS`、`evidenceBindingStatus=PASS`、`evidenceStatus/proseQualityStatus/overallStatus=REVIEW_REQUIRED`（真实运行既定口径），回执绑定 10/10。样章在 `/tmp/b39-ten-20261207/`。
+  - 三类问题复核（对终稿十章独立扫描）：(1) 本轮设定没有假腿等 17 个固定特征（人物为陆照/沈砚/柳穗/赵大锤/周砚白），`character_prop_mismatch` 无候选可命中；新增检查由单测覆盖，带假腿/断指人物的真实回归留待下一轮。(2) “师父”24 次、“师傅”0 次；第 2 章“七日之内第二回”、第 7 章“第二回印泥”、第 4 章“第七次”均与文中已发生次数一致，无“第三回香”式漂移。(3) 相对时间只有“当年/那年”这类无年数表述，同一上下文未改年数，`relative_time_changed` 0 命中。四项新规则码在项目库中均为 0 条，既有 `established_count_changed`/`gender_inconsistent` 等仍可检索，确认不是查询遗漏。
+  - 其他复核：跨章 ≥18 字整句复用 0；十章章末互不相同；首稿 `detail_repetition`/`repeated_event` 仍每章 2–4 条、`gender_inconsistent` 8 条（第 4/5/6/9 章），均由改写处理，终稿抽查未见人称冲突。两次 `B08_RENDER_LENGTH_OUT_OF_RANGE` 失败后重写成功，未影响入库。
+  - 小欠账：固定特征检查依赖 bible 或前文唯一命名，本轮新故事换了人物，旧十章“哑伯/假腿”样本未复现；相对时间只认“N年前”，不含“三年前那卷书 vs 借阅日期”这类绝对/相对时间对齐。
+
+- **批次 40（2026-12-08，P3 第 17 项续：视角、称谓、数量、复用、寿元、重复实验）**：
+  - 视角人称：`chapter_craft::pov_pronoun_findings`——每段以第一个出现的人为视角；后面若以“她/他 + 记得/想起/知道/看见/听见/觉得/明白/认得/猜到/感到/意识到”开头、性别与段首人物不同，且同性别人只在代词之后才出现，就送改写（“她记得……柳穗还咳了两声”这类跳视角）。
+  - 悬空称谓：`dangling_address_findings`——师叔/师伯/师姑/师祖/师娘/师母/师兄/师姐/师弟/师妹，设定与前文都没有、同段也没写名字时送改写；本段此前的名字或设定里的称谓都算绑定（“沈砚。守阁人，他师兄。”不报）。
+  - 最后一件台账：`last_item_findings`——前文已给过“最后一块/一颗/一件……”的对象，本章再写同一对象为“最后一件”就报；“只剩最后X”取 X 前的名词。
+  - 分句复用：`clause_reuse_findings`——与最近八章比较规范化正文，报 12 字以上连续相同的段落，按首个匹配句出 quote；整句查重（15 字）漏掉的“把自己的手腕递过来，并在他掌边……节奏渐渐合到一处/合在一处”现在能报。
+  - 寿元余额：`lifespan_balance_findings`——本章出现“寿元/阳寿”且写了“还有N年/只剩N年”，但设定、前文、本章都没交代原本多少年、也没写过余额时送改写；前文已有余额而本章变大也报。
+  - 重复实验：正文 `repeated_experiment_findings` 与上一章比较，若共享两段以上 10 字连续文本，报“同一场试验又演了一遍”；计划层 `craft_plan::experiment_repeat_problems` 在“同一地点 + 事件重复 ≥5 个 telling pair”且异常手法未标 ESCALATED、newLosses 为空时退回重编。
+  - 接入：`production.rs` 在批次 39 四项后接入六项，全部只进 `leadingFindings` 送改写，不拦章。
+  - 测试：新增 8 个单测（六项 + 设定称谓 + 计划层）；`cargo test --lib` 585 通过；`b08_h03`、`craft_v3_writing`、`qc1_continuity`、`wm2_owner_corrections`、`craft_v3_facts` 通过；`contracts:drift-check`、`contracts:validate`、`contracts:golden` 通过。用旧十章正文回放，除第 1 章“师兄”误报（已由“同段前句名字/设定称谓算绑定”修正）外，新检查命中的均为真实问题。
+  - **修仙十章复跑（项目 `prj:f347c12f7e61210ad8663e52`）**：章名 朱砂不咽/咳声七字/矿镐暗码/灰烬第七格/猪食桶第七格/地窖口的监察令/陶瓮第七格/申时侧室/赭石粉的来处/北坡矿道，字数 1801/1816/1985/1954/1941/1935/2183/1813/2353/2419（不计空白），`completedModelRuns=168`；验收 `flowStatus=PASS`、`evidenceBindingStatus=PASS`、`evidenceStatus/proseQualityStatus/overallStatus=REVIEW_REQUIRED`（真实运行既定口径），回执绑定 10/10。样章在 `/tmp/b40-ten-20261207/`。
+  - 六项复核（终稿十章 + 真实设定）：六项检查命中 0（探针用简化设定时报第 2 章“看看你师兄”一次，改用真实设定后归零，说明设定称谓已绑定）；手动扫描“师父”14 次、“师傅”0 次，无师叔/师伯，无“最后X”重复，无“还有N年”，无“她记得”式视角跳转；跨章 ≥18 字整句复用 0；相邻章无两段以上 10 字连续文本。
+  - 过程问题：首次签约评估因模型漏返回 R2-5 必评项而 `NOT_VERIFIED`（FANQIE 条目本身 PASS），重评通过；第 8 章连续 4 次渲染 2900–4100 字，重置额度并重编计划后以 1813 字入库。两项均为真实运行波动，不是新检查拦章。
+  - 小欠账：`repeated_experiment` 只比较相邻章，隔一章的同一实验仍靠 `clause_reuse`；寿元台账要求正文出现“寿元/阳寿”，只写“燃一次少一年”的章节不触发。
+
+- **批次 41–43（2026-12-08，故事脊椎、钩子账本与真实闸门）**：
+  - 批次 41 故事脊椎：`chapter-plan.r2` 新增 `spine{goal,change,cost}`、`openLoops[{id,question,openedChapter,dueChapter}]`、`closedLoopIds`、`conflictSignature{place,people,action}`、场景 `estimatedCharacters`；`craft_plan::spine_problems` 校验目标漂移（换目标必须用 closedLoopIds 关闭旧目标）、重要章代价重复、钩子丢失/到期、连续章冲突签名重复；`creationLedger` 与 `promptLedger` 跨章携带脊椎与钩子；`chapter_craft::planned_scene_findings` 校验场景事件、结局局面与永久改变落地；渲染输入按场景估算生成 `sceneBudgets`，提示词要求逐场预算、事件按序、只写计划指定的代价。
+  - 批次 42 硬事实：`chapter_craft::hard_fact_findings`（横竖×格数自相矛盾、年代久远却断口/锈迹“还新”）、`dialogue_reassignment_findings`（同一句分给两个人物）接入 `production.rs` 的 `leadingFindings`，只送改写。
+  - 批次 43 结构闸门：`craft_plan` 把“到期钩子未回收 / 钩子被丢弃 / 目标漂移未关闭 / 代价重复 / 冲突签名重复 / 缺脊椎或钩子账本”标记为 `【硬】`，`craft_result` 汇总为 `B08_PLAN_STRUCTURE`；`production::note_if_lenient` 不再把结构错误降级为提醒，规划重试后仍破坏结构则本章失败而不入库。规划输入新增 `creationLedger.dueLoops` 与“本章必须回收、不得改 dueChapter 拖期”的提示，渲染提示词要求回收钩子的答案落在计划场景里。
+  - 批次 43 真实闸门：`production.rs` 在提交前复算 `hard_fact_findings`，仍有 HIGH 硬伤则把候选挂起等待人工复核（`B08_NARRATIVE_REVIEW_REQUIRED`），不再带病入库。连续审查提示词明确“环境声/拟声词/光/气味不算重演”；`chapter_craft::sensory_detail_only` 把仅由环境声构成的已确认阻断降级，修复真实十章在第 7 章因“炉膛又噗一声”被整章拦下的误判。渲染提示词新增“同章时辰只能向后，回忆要显式标记”。
+  - 测试：新增 `batch43_an_unpaid_due_hook_is_not_accepted_leniently`、`batch43_a_repeated_ambient_sound_is_not_a_material_replay`；`cargo test --lib` 591 通过；`craft_v3_plan_checks` 46、`craft_v3_planning/writing/facts/plan_r2/contracts` 66、`qc1_continuity` 21 全通过。
+  - 真实运行：旧十章回归项目 `prj:95e7b2752f7006345de3338f` 在第 7 章被环境声误判挂起（6 章入库），暴露“钩子逐章滑期、从未回收”的结构问题；本批次修复后的真实三章/十章结果补在本条目末尾。
+
+- **批次 44（2026-12-08，章质量报告接入真实链路）**：
+  - 新增 `chapter_quality`：五个维度（计划兑现 35、连续性 25、重复 15、风格 15、节奏 10）全部由管线已有信号计算，总分加权，判定 `BLOCK`（硬伤/已确认连续性问题）、`REVIEW`（总分 < 75 或任一维度 < 70）、`PASS`。
+  - `production.rs` 在正文定稿后、审计前生成 `chapter-quality-r1` 报告，作为 `NarrativeQualityReport` 产物进入同一 `CommitBundle`；`qualityReportRef` 从审计输入、终稿、回执三处的硬编码 `null` 改为真实引用，回执另记 `qualityStatus` 与 `qualityScore`。
+  - 测试：`chapter_quality` 5 个单测；`b08_h03` 186、`craft_v3_writing` 45、`qc1_continuity` 21、`cargo test --lib` 598 全通过。
+  - 说明：这是“质量口径”第一批，只做度量与入库，不改判定后的流水线行为（`REVIEW` 照常提交）；提示词分层重构（系统硬约束 / 本章任务 / 技能方法）已获负责人同意，留待下一批。
+
+- **批次 45（2026-12-08，提示词分层与质量露出）**：
+  - `PLAN_CHAPTER_CRAFT` 与 `RENDER_CHAPTER_CRAFT` 加入显式分层：`[PRIORITY]`（冲突时的执行顺序）、`[CONTRACT]`、`[CHAPTER TASK]`、`[SCENES AND PEOPLE]`、`[LEDGER AND CONTINUITY]`、`[WORLD STATE]`、`[DICTION]`、`[PROSE]`、`[PLAN AND FORBIDDEN]`、`[ENDING]`、`[FEEDBACK]`。只重排结构、不改任何一条既有约束的语义；优先级固定为 ownerCorrections > 本章任务 > 输出契约与检查 > craftGuidance 方法 > 风格偏好。
+  - 质量报告负载改为与前端 `NarrativeQualityProjection` 一致：`dimensions` 为按维度名索引的对象（score/severity/weight/evidence），`findings` 带 findingId/dimension/severity/repairable，补 `softOnly:false`、`evaluatorKind:"DETERMINISTIC_RULES"`、`softAssessment.qualityScore`、`repairableDimensions`。
+  - 前端 `ProductionCenter` 显示质量判定与总分（通过/建议复核/需阻断复核），维度名补 `plan_fulfilled/continuity/style`；`NarrativeQualityProjection` 增加 `verdict/overallScore/ruleVersion`。
+  - 测试：新增提示词分层断言（两个提示词都带 PRIORITY/CONTRACT/CHAPTER TASK/ENDING 且优先级在前、写明冲突顺序）；`cargo test --lib` 598、`b08_h03` 186、`craft_v3_writing` 45、`vue-tsc --noEmit` 全通过。
+
+- **批次 46（2026-12-08，章纲契约、规则合同与语义核对）**：
+  - 新增 `chapter_contract`：按 `PRODUCTION_RULES.md` §2/§3 从计划与当前阶段小步派生五项交接——`task`（taskId/objective/outcomeRules.conditions/chapterGoal）、`prior`（situationChange.before）、`mustChange`（spine.change 与 situationChange.after）、`optional`（本章选中的 beat/device/newLosses）、`mustPay`（closedLoopIds）、`closure`（endHook 与场景事件）。派生是同一权威的视图，不新建账本；结果写入渲染输入与审计输入的 `chapterContract`。
+  - 计划侧：`chapter_contract::completeness_problems` 接入 `plan_problems`，校验 `mustChange` 非空、`spine.change` 不得与 `spine.goal` 相同；不新增正则式判定。
+  - 质量规则合同：权重、每项扣分、`passScore 75`、`dimensionFloor 70` 迁入 `contracts/rules/chapter-quality-r1.json`，`chapter_quality` 编译期读取，数值与旧实现一致，代码不再保留第二份。
+  - 语义核对：`AUDIT_EXTRACT` 输出新增可选 `contractVerdicts`（只核 `mustChange`，逐项 `{change, shown, quote}`）；`chapter_contract::review_verdicts` 按 telling-pairs 匹配契约项、校验引文可在正文定位，未核对/未发生/引文找不到分别记 `CONTRACT_CHANGE_UNJUDGED` / `CONTRACT_CHANGE_NOT_SHOWN` / `CONTRACT_QUOTE_UNVERIFIED`，进入本章提醒而非直接拦章；结论写入审计 `normalization.chapterContract` 并复制到回执 `chapterContract`。
+  - 提示词：审计提示词加入 contractVerdicts 规则（只判 mustChange、结果要看得见、引文逐字）；写手提示词加入“从 prior 开始、mustChange 要落到可见结果、按计划回收 mustPay、落在 closure 上，optional 可自由取舍”。
+  - 测试：`chapter_contract` 7 个单测 + `chapter_quality` 规则合同加载断言；`cargo test --lib` 606 通过。
+
+- **批次 47（2026-12-08，十章正文缺陷的代码归因修复）**：
+  - 十个真实章节复核发现第 4 章与第 2 章有 1 处连续 1193 字逐字重合，第 6/8 章各有百余字复用，另有章内拼接重复。归因：写手输入带前章末段原文、连续性复核一条坏数据整份作废、章内重复只在开篇硬拦。
+  - 跨章长片段：`chapter_craft::copied_prior_span`（80 字窗口，扩展到最长连续重合）与 `copied_span_findings` 接入 `leadingFindings` 和重写后的复用复查，写入 `B08_PRIOR_COPY_SPAN` 硬拦，阻止部分复制入库。
+  - 连续性复核容错：`chapter_craft::salvage_continuity_payload` 按合同字段重建回复，逐项校验，坏的 `narrativeIssues` 去掉 `hardEvidence` 后保留，`dismissedCandidates` 的额外字段裁剪；`production.rs` 解析失败时先用可救部分，`_salvaged` 记录原拒绝原因。
+  - 章内重复：`repeated_sentence_span`（≥20 字、第三次出现）与 100 字连续窗口对所有章节生效，统一报 `B08_RENDER_DUPLICATE_SPAN`；开篇不再单独走一套。
+  - 前端文案补 `B08_PRIOR_COPY_SPAN`，重复提示改为“重复句或连续重复片段”。
+  - 测试：`cargo test --lib` 612（新增 6 个批次 47 单测）、`b08_h03` 186、`craft_v3_writing` 45、`craft_v3_plan_checks` 46、`qc1_continuity` 21 全通过。
+
+- **批次 49（2026-12-08，记忆投影随提交刷新）**：
+  - 仙侠十章真实验收：第 1–9 章四条全过，第 10 章仅 `MEMORY_UNREADABLE` 失败。根因不是数据丢失：`work_memory` 由回执派生，原先只在“下一章规划/写作取记忆前”补齐，最后一章提交后没有下一次规划，记忆视图自然为空。
+  - 修根：`repositories::work_memory::refresh` 在章节提交成功后立即同步（`production.rs` 提交段，与 B09 投影同级）；刷新失败只标记 `DEFERRED_REBUILDABLE`，不影响已提交章节。响应新增 `memoryProjectionStatus` / `memoryProjectionError`。
+  - 验收侧：`ten_chapter_acceptance` 在读记忆前先按产品同样方式重建一次投影（本作品在修复前提交），并把结果写入 `acceptance.json` 的 `memoryProjectionStatus`。
+  - 测试：新增 `wm1_a_committed_chapter_is_in_the_memory_before_the_next_plan`（写一章后立即断言 `work_memory` 有该章细节）；`craft_v3_writing`、`wm3_memory_view`、`real_provider_three_chapters` 非实模用例通过。
+  - G8 收口：结果比对只用于“前文正文内”的重复；前引文绑定到章节正式记录（`priorSource`，已发生的主事件）时，按重演成立、不比对措辞。恢复 `an_archived_main_event_is_checked_when_a_replay_shares_no_phrase`，并补单测断言正式来源路径。
+
+- **批次 48（2026-12-08，G8 与质量通过四条）**：
+  - G8：`chapter_craft::same_completed_outcome` 比较 `priorOutcome` 与 `currentOutcome`——一方包含另一方，或 telling pairs 重合 ≥3（短结果要求 ≥2 且过半）才算同一结果；仙侠第 8 章“引气后青线往前爬”不再被 `repeated_event` 误扣，round68/69 的重演判定保持。新增 `round70_*` 单测。
+  - 质量通过：`chapter_quality::chapter_passes` 按负责人四条逐章判定（已提交、无硬事实、无已确认连续性问题、字数含 10% 上限落在区间、正式章/回执/审计/章纲绑定、事实与记忆可回读）；`work_acceptance` 聚合十章输出 `PASS/FAIL`、每章 `failures` 与缺失章号。`NarrativeQualityReport` 增加 `hardFacts` / `continuityBlockers` 计数。
+  - 十章验收：`tests/real_provider_three_chapters.rs` 的 `ten_chapter_acceptance` 改为读库逐章聚合上述条件，`acceptance.json` 的 `overallStatus` 直接表示四条是否全 pass；`proseQualityStatus` 仍是参考值。
+  - 测试：`cargo test --lib` 624、`qc1_continuity` 21、`real_provider_three_chapters` 非实模用例全通过；`cargo fmt --check`、`cargo clippy -- -D warnings` 通过。
+
 ## 4. 待做
+
+0. **代码地图（2026-12-08 批次 49）**：排查与改动前先读 [CODE_MAP](CODE_MAP.md)；每个批次结束前更新其中的能力、闸门与错误码表。G8 已修（批次 48），记忆随提交刷新已修（批次 49），批次 50 优先修 G2（作者纠正 subject 过滤）、G6（段落文体），并补 L1 录制回放。
 
 1. ~~相邻章节重复情节点~~：2026-12-02 已收紧相邻章重复判定并前置连贯/重演修复（`0da66b7`），效果待新一轮样章确认。2026-12-03 批次 2/5 又扩了查重窗口、加了跨章手势复读拦截，仍待新一轮样章确认。2026-12-04 十章复核确认：整句第二次逐字复用（跨章）与同章同一动作第三次仍会放行，见第 4 节第 14 项。
 2. `PRODUCTION_RULES.md` 的规则逐条核对是否真的接上了。（2026-12-03 批次 7 已核对：与当前代码不一致的条目已在规则文件内就地标注；短对白“前两章”与“上一章”两处冲突，按第十二轮的“上一章”执行）
-3. 章末状态与事件证据试点（`d5d51bb`）：2026-12-05 批次 19 十章已核对——`stateLedger.markers` 10 章全空（规则只认裂纹/印记等固定词，本轮题材未触发）；`openObjects` 有提取噪声（第 5 章“像”、第 9 章“光”）。批次 21 已加整词非物件过滤并补单测；批次 23 已扩状态标记的题材词表（名词/身体部位/变化词三组），并按本轮验收样章补入“发麻/不听使唤/震颤/没了/漫”等写法，回放 4/10 章有标记；补词前跑的那轮验收里规划几乎没有标记，端到端效果待下一轮验收。
+3. ~~章末状态与事件证据试点~~（2026-12-07 批次 35 关闭）：`stateLedger.markers` 不再只靠固定名词/身体部位/变化词表。`ChapterHistory` 现在带上一章已提交的 CRAFT 计划；`state_ledger` 先从该计划的 `craft.newLosses` 和 `craft.situationChange.after` 生成标记，正文词表只作兜底，且去重、最多 3 条。修仙真实三章验证：第 1 章计划记下“一年寿元”“左手食指知觉暂失”，第 2、3 章正文继续写左手、食指、木牌刻痕；言情三章也保持关系/处境连续。遗留观察：第 2 章 `newLosses` 原样复述第 1 章的代价，说明“新失去”与“仍在承受”还没分开，后续可让计划区分这两类。
 4. S38 的作用要看正文，等负责人读样章。
 5. ~~**P5 项目助手 harness**~~：2026-12-05 批次 25 已完成并关闭。27 项只读能力、17 项规划菜单、4 种修复；真实模型问答四问引用 4/4（事实与记录冲突均已修复）。详见 [P5 差距表](P5_ASSISTANT_HARNESS_GAP.md)。
 6. ~~助手能起草全书规划和卷规划的修改~~：2026-12-05 批次 19 完成“提交时校验”（`change_request_create` 调目标责任方校验）；批次 22 完成全书/卷规划草案能力（`DRAFT_PLAN_CHANGE`，前端“起草目标”可选故事底稿/全书规划/本卷规划）。真实模型样本批次 24/25 已补并在四问验收中通过。
@@ -364,6 +562,12 @@
 14. ~~批次 13 重复治理~~：2026-12-04 已做跨章整句第二次使用、同章第三次、手势窗口扩到 8 章；只送改写，不硬拦（硬拦会破坏 motif 行与旧检查点的既有流程）。**十章验收后整句跨章复用 0 句（上轮 13 句），≥8 字公共串 29 对（上轮 30 对）**，残留为系列意象而非整句复制。
 15. ~~计划归一化清理未知字段~~：2026-12-04 批次 17 已做计划顶层、`craft`、`situationChange`、`device`、`scenes`、`people` 的契约外字段裁剪，并从 `craft` 读取嵌套 `openingThreat`；待模型再次产出契约外字段时真实验证。
 16. ~~被扣章节重试复用旧计划~~：2026-12-04 批次 17 已做重绑失败后的自动重编译（作用域/过期类错误返回 `Ok(None)` 走全新规划）；待“计划被扣 + 路线变化”的重试场景真实验证。
+17. **P3 剩余任务（2026-12-07 批次 37 重新梳理）**：
+    - ~~性别代词按指代对象与说话人判定~~（2026-12-07 批次 38 已做第一版）：引号内人名不再算本句主语；新增说话人标记绑定（引号后“他说/她说”绑定本句或上一句唯一命名的人物）；`MAX_PRONOUN_FINDINGS` 提到 3。十章真实运行 `gender_inconsistent` 从“每章约 2 次”降到 3 次（第 2、3、8 章）。仍建议继续收集逐字引文校准跨句推断。
+    - 修复账本与数字自洽（2026-12-07 批次 38 已做一部分）：`stateLedger` 新增 counts/dates/relativeTimes/heldObjects/revealedInfo；`established_count_findings`、`established_date_findings` 与 `quoted_count_findings`（含“第一块/第二块……N个字”列表）只送改写。十章复核的“九个字 vs 11 字”已可由列表检查捕获；**“借阅日期 vs 相对时间”仍未做**，需要故事当前年份或同一事件的绝对/相对锚点。
+    - ~~计划层重复取证/重复揭示~~（2026-12-07 批次 38 已做）：规划与写作输入都注入 `heldObjects`（已取出物件）与 `revealedInfo`（已揭示信息），计划提示词明确“不能再当成新发现重讲”，不硬拦。
+    - ~~人物声腔差异化~~（2026-12-07 批次 38 已做第一版）：写作输入为每个计划人物补 `gender` 与 `voice`（`speechStyle`，主角回退 `innerVoiceStyle`）；十章新样章仍有“短句+反问+格言”同质倾向，提示词层继续观察。
+    - 开篇承诺兑现跟踪：十章开篇的“别信扫描仪”“身份互换为何发生”到第 10 章仍未兑现。先做复盘用的“开篇承诺 → 兑现章节”清单，不新增硬校验。
 
 ## 5. 推迟与欠账
 
@@ -380,10 +584,18 @@
   - WM-2d 事件时间线：`event_timeline` 按故事顺序取最近 40 条已记录事件，外加卷方向/上一章正文点名的事件，作为 `eventTimeline` 进入 `PLAN_CHAPTER_CRAFT` 输入；重复事件检查本身仍属暂缓项，本轮只提供依据。
   - 测试：新增 `wm2b_a_detail_seen_in_one_chapter_is_not_recalled_until_a_second_names_it`、`wm2c_a_relation_weighs_more_than_a_detail_of_the_same_closeness`、`wm2d_the_timeline_is_in_story_order_and_keeps_an_older_named_event`、`wm2c_the_story_bible_reaches_a_chapter_far_into_the_book`、`wm2d_the_next_plan_carries_the_recorded_event_timeline`；`wm1_work_memory` 与 `craft_v3_writing` 的既有样本已按“两章才记住”调整。
   - 验证：`cargo test --lib` 537 通过；`wm1_work_memory` 7 通过；`craft_v3_writing` 45 通过；`cargo clippy --all-targets` 无警告。
+- ~~**WM-G1..G8 静态审查遗留项**~~（2026-12-08，分支 `feature/work-memory-complete`）：全部处理，详见 `CODE_MAP.md` 第 11 节与 `WORK_MEMORY_DESIGN.md` 第 9 节。
+  - WM-G1 纠正 subject 写入时校验，未知对象返回 `WM2_CORRECTION_SUBJECT_UNKNOWN`。
+  - WM-G2 非外貌细节改按 telling pairs 判同一细节；WM-G3 召回/磨损改分桶比较。
+  - WM-G4 迁移 20 `work_memory_sync_state` + 章节索引，提交集未变时跳过回执全量比对。
+  - WM-G5 召回加 6000 字符预算，裁掉条数记 `establishedFactsOmitted`。
+  - WM-G6 新增只读 `query_memory_view`。
+  - WM-G8 章纲阶段加保守的重复事件提醒（≥4 组 telling pairs 重合且新增 <3 组），不硬拦。
+  - 测试：`wm_g5_a_chapter_budget_cuts_the_rest_of_the_recall`、`wm_g8_a_planned_event_already_recorded_is_a_reminder`、`wm_g8_a_different_event_of_the_same_subject_is_not_flagged`；其余以 `wm1_work_memory`/`wm2_owner_corrections` 回归。
 - **WM-3 向量检索**：收尾阶段做，必做。
 - 读者期待表没有数据。
-- 代价写得少：继续观察，不够再单独治理。
+- 代价写得少：批次 36 已加度量与定向样本（十章 `newLosses` 1/10、言情三章 0/3；第 1 章正文代价词 0），仍属观察项，计划提示词何时要求“本章新失去”待单独决定。
 - 第 30 轮出现过一次外键失败，原因没查到，之后没再出现；报错现在会写明是哪一条数据。
-- **代码整理**：阶段和小步的判断合成 `stage_units`；意象和口头禅的改写意见共用一个函数；负责人纠正改一条就刷新整个项目。
+- **代码整理**：~~阶段和小步的判断合成 `stage_units`~~（2026-12-06 批次 27 已做）；~~意象和口头禅的改写意见共用一个函数~~（已共用 `excess_use_findings`）；负责人纠正改一条就刷新整个项目（未做，留独立改动）。
 - **发布清单重写**：等负责人说开始。
 - **PR #18 合并**：要负责人确认。

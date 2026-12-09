@@ -1416,11 +1416,14 @@ fn story_core_from_request(request: &Value, blueprint: &EntryArtifactRow) -> Val
         "desire":blueprint.payload["protagonistDirection"],
         "mechanism":blueprint.payload["mechanismBoundary"],
         "conflict":blueprint.payload["coreConflict"],
-        "worldRules":["核心机制必须支付可验证代价"],
+        // Batch 31: the blueprint does not fix a genre. A missing storyCore
+        // gets no genre wording, no fixed reveal ban and no fixed style; the
+        // author's setup supplies those.
+        "worldRules":["关键选择的代价必须可验证"],
         "readerPromise":blueprint.payload["readerPromise"],
-        "forbiddenReveals":["前三章不揭开机制来源"],
-        "style":"紧凑、悬疑、带成长回报",
-        "expandableDirections":["首卷局部回收","多卷机制真相"]
+        "forbiddenReveals":[],
+        "style":"",
+        "expandableDirections":[]
     })
 }
 
@@ -2035,7 +2038,7 @@ pub fn query_opening_ready(
         "projectId":project_id,"ready":ready,"firstChapterPlan":plan.as_ref().map(|row| json!({"artifactId":row.artifact_id,"version":row.version,"payloadHash":row.payload_hash,"owner":"B07::PlanningOwner"})),
         "firstChapter":topology.as_ref().map(|item| json!({"bookId":item.book_id,"volumeId":item.volume_id,"chapterId":item.chapter_id})),
         "openingProgress":serde_json::to_value(opening_progress).map_err(|error| error.to_string())?,
-        "firstChapterGoal":"让主角面对一个必须主动回应的异常","firstThreeChapterPromise":"兑现一次局部机制回报并留下更深的问题","forbiddenReveals":["前三章不揭开机制来源"],"readerDesire":"看见主角如何用自己的选择承担机制代价。"
+        "firstChapterGoal":"让主角面对一个必须主动回应的变化","firstThreeChapterPromise":"兑现一次具体的小回报，并留下更大的问题","forbiddenReveals":[],"readerDesire":"看见主角如何用自己的选择承担代价。"
     }))
 }
 

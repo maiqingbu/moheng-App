@@ -32,7 +32,7 @@ export function bibleSummary(bible: Json): { title: string; lines: string[] } {
       `主角：${text(bible.protagonist?.name)}——${text(bible.protagonist?.wantsNow)}`,
       `对手：${text(bible.antagonist?.name)}（${text(bible.antagonist?.position)}）`,
       ...(Array.isArray(bible.openingArc) ? bible.openingArc : []).map(
-        (arc: Json) => `第 ${arc.chapter} 章赢：${text(arc.protagonistWin)}`,
+        (arc: Json) => `第 ${arc.chapter} 章变化：${text(arc.protagonistWin)}`,
       ),
     ],
   }

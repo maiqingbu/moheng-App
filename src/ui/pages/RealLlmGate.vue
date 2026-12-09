@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { getFrontendPort } from '../../app/providers/runtimePort'
+import { REAL_LLM_GATE_STORY } from './realLlmGateFixture'
 import type { CommandReceipt } from '../../application/contracts'
 
 const enabled = import.meta.env.VITE_REAL_LLM_UI_GATE === 'true'
@@ -81,9 +82,9 @@ async function run() {
     })
     const created = await command('project_create_from_idea', {
       title: `真实 UI 闭环验收 ${Date.now()}`,
-      idea: '城市记忆档案调查员发现每次修复记忆都会失去自身现实痕迹，必须追查被抹除的姐姐线索。',
+      idea: REAL_LLM_GATE_STORY.idea,
       mode: 'DIRECTOR', platform: '番茄小说', length: '长篇',
-      forbidden: '前三章不揭露幕后者，不用梦境推翻前文', tags: ['都市悬疑', '成长'],
+      forbidden: REAL_LLM_GATE_STORY.forbidden, tags: REAL_LLM_GATE_STORY.tags,
     }) as Record<string, unknown>
     projectId.value = String(created.resultProjectId ?? created.projectId)
     revision.value = Number(created.afterRevision ?? 0)
@@ -91,7 +92,7 @@ async function run() {
     const directions = await frontendPort!.queryStoryDirections({ projectId: projectId.value, scope: 'directions', pageSize: 10 } as never) as unknown as Record<string, unknown>
     const pitches = (directions.pitches as Array<Record<string, unknown>> | undefined) ?? []
     await command('pitch_select', { pitchIds: [pitches[0]?.id], mode: 'single' })
-    await command('story_setup_save', { storyCore: { protagonist: '城市记忆档案调查员沈砚', desire: '找回被抹去的姐姐', mechanism: '修复记忆会同步抹去现实痕迹', conflict: '档案局要求掩盖真相', readerPromise: '每章解决一个可验证的小谜题' } })
+    await command('story_setup_save', { storyCore: REAL_LLM_GATE_STORY.storyCore })
     await command('opening_ready', { approved: true })
     const volumes = await frontendPort!.queryVolumeList({ projectId: projectId.value, scope: 'volumes', pageSize: 10 } as never) as unknown as Record<string, unknown>
     const volume = ((volumes.items as Array<Record<string, unknown>> | undefined) ?? [])[0]
@@ -100,7 +101,7 @@ async function run() {
     const chapters = await frontendPort!.queryChapterList({ projectId: projectId.value, volumeId, scope: 'chapters', pageSize: 10 } as never) as unknown as Record<string, unknown>
     const openingChapters = ((chapters.items as Array<Record<string, unknown>> | undefined) ?? []).filter(chapter => Number(chapter.number) <= 3).sort((a, b) => Number(a.number) - Number(b.number))
     for (const chapter of openingChapters) {
-      await productionWithRetry({ chapterId: chapter.id, volumeId, executionMode: 'OPENING_BOOTSTRAP', skillsEnabled: false, chapterLengthRange: { min: 2000, max: 3000 }, chapterGoalHint: `完成第${chapter.number}章并让实际正文进入正式审计。` })
+      await productionWithRetry({ chapterId: chapter.id, volumeId, executionMode: 'OPENING_BOOTSTRAP', skillsEnabled: false, chapterLengthRange: { min: 2000, max: 3000 }, chapterGoalHint: REAL_LLM_GATE_STORY.openingGoal(Number(chapter.number)) })
     }
     await command('opening_evaluate')
     await command('book_plan_revise')
@@ -110,8 +111,8 @@ async function run() {
     const afterPrepare = await frontendPort!.queryChapterList({ projectId: projectId.value, volumeId, scope: 'chapters', pageSize: 20 } as never) as unknown as Record<string, unknown>
     const chapter4 = ((afterPrepare.items as Array<Record<string, unknown>> | undefined) ?? []).find(chapter => Number(chapter.number) === 4)
     if (!chapter4?.id) throw new Error('UI_GATE_CHAPTER4_NOT_FOUND')
-    await command('planning_compile_chapter_plan', { chapterId: chapter4.id, chapterGoalHint: '用上一阶段 Reality 的真实事实推进下一项调查。' })
-    const production4 = await productionWithRetry({ chapterId: chapter4.id, volumeId, executionMode: 'LONG_FORM', skillsEnabled: false, chapterLengthRange: { min: 2000, max: 3000 }, chapterGoalHint: '推进调查并让真实选择产生可验证后果。' })
+    await command('planning_compile_chapter_plan', { chapterId: chapter4.id, chapterGoalHint: REAL_LLM_GATE_STORY.chapter4PlanGoal })
+    const production4 = await productionWithRetry({ chapterId: chapter4.id, volumeId, executionMode: 'LONG_FORM', skillsEnabled: false, chapterLengthRange: { min: 2000, max: 3000 }, chapterGoalHint: REAL_LLM_GATE_STORY.chapter4Goal })
     const after = await frontendPort!.queryChapterList({ projectId: projectId.value, volumeId, scope: 'chapters', pageSize: 20 } as never) as unknown as Record<string, unknown>
     const chapter5 = ((after.items as Array<Record<string, unknown>> | undefined) ?? []).find(chapter => Number(chapter.number) === 5)
     trace.value = { rootTraceId, projectId: projectId.value, finalSourceCommit: import.meta.env.VITE_SOURCE_COMMIT ?? 'runtime', uiPath: 'TauriFrontendPort', directExecuteCommandImpl: 0, provider: 'formal app composition root', openingChapters: openingChapters.map(chapter => chapter.id), chapter4: chapter4.id, chapter5: chapter5?.id ?? null, production4, events: events.value, status: 'PASS' }

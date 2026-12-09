@@ -685,6 +685,70 @@ pub fn query_owner_corrections_impl(state: &KernelState, request: Value) -> Resu
         .map_err(|error| error.to_string())
 }
 
+/// WM-G6: one read-only view of what a work remembers: every detail its
+/// receipts recorded (staging or remembered), the looks and habits its
+/// chapters wore out, the owner's corrections and the recorded events.
+/// Rules, identity and state stay in the story bible and the canon ledger,
+/// which `query_story_setup` and `query_canon` already read.
+pub fn query_memory_view_impl(state: &KernelState, request: Value) -> Result<Value, String> {
+    let request = request.get("request").cloned().unwrap_or(request);
+    let project_id = required_string(&request, "projectId")?;
+    let event_limit = request
+        .get("eventLimit")
+        .and_then(Value::as_u64)
+        .unwrap_or(200)
+        .clamp(1, 1_000) as usize;
+    state
+        .manager
+        .with_read_connection(project_id, "1970-01-01T00:00:00Z", |connection| {
+            let memories = crate::repositories::work_memory::all_memories(connection, project_id)
+                .map_err(ManagerError::ProjectCommand)?;
+            let established = crate::work_memory::established(&memories);
+            let items = memories
+                .iter()
+                .zip(established)
+                .map(|(memory, established)| {
+                    json!({
+                        "chapter":memory.chapter,
+                        "subject":memory.subject,
+                        "kind":memory.kind,
+                        "memoryType":crate::work_memory::memory_type(&memory.kind),
+                        "detail":memory.detail,
+                        "established":established
+                    })
+                })
+                .collect::<Vec<_>>();
+            let remembered = items
+                .iter()
+                .filter(|item| item["established"] == json!(true))
+                .count();
+            let worn = crate::work_memory::worn(&memories);
+            let corrections = crate::repositories::work_memory::corrections(connection, project_id)
+                .map_err(ManagerError::ProjectCommand)?;
+            let events = crate::repositories::work_memory::recent_events(
+                connection,
+                project_id,
+                event_limit,
+            )
+            .map_err(ManagerError::ProjectCommand)?;
+            let counts = json!({
+                "memories":items.len(),
+                "established":remembered,
+                "staging":items.len()-remembered,
+                "worn":worn.len(),
+                "events":events.len()
+            });
+            Ok(json!({
+                "memories":items,
+                "worn":worn,
+                "corrections":corrections,
+                "events":events,
+                "counts":counts
+            }))
+        })
+        .map_err(|error| error.to_string())
+}
+
 /// WM-2a (WORK_MEMORY_DESIGN §6.2): records or revokes one of the owner's
 /// corrections: a writing rule for the whole work, or a remembered
 /// reminder for the person or thing it names. Kept on this machine with the
@@ -725,15 +789,21 @@ fn execute_owner_correction(
     } else {
         let content =
             text("content").ok_or_else(|| "WM2_CORRECTION_CONTENT_REQUIRED".to_string())?;
+        let subject = (command_type == "memory_correction_add")
+            .then(|| text("subject"))
+            .flatten();
+        if let Some(subject) = &subject {
+            if !crate::repositories::work_memory::subject_known(&handle, project_id, subject)? {
+                return Err(format!("WM2_CORRECTION_SUBJECT_UNKNOWN:{subject}"));
+            }
+        }
         let correction = crate::work_memory::Correction {
             // From the command, so a retried command records it once.
             correction_id: format!(
                 "correction:{}",
                 &sha256_canonical(&json!(command_id)).map_err(|error| error.to_string())?[..24]
             ),
-            subject: (command_type == "memory_correction_add")
-                .then(|| text("subject"))
-                .flatten(),
+            subject,
             content,
             source_decision_id: text("decisionId"),
             created_at: requested_at.into(),
@@ -3820,7 +3890,7 @@ pub fn plan_route_from_authority(
     let truncated = tasks.len() > bound;
     tasks.truncate(bound);
     Ok(
-        json!({"projectId":project_id,"projectRevision":revision,"volumeId":volume_id,"volumeIntentRef":volume_intent_ref,"volumePlanRef":route_ref,"routeVersion":route.get("routeVersion").cloned().unwrap_or(Value::Null),"tasks":tasks,"routeInvariants":route.get("routeInvariants").cloned().unwrap_or_else(|| json!([])),"requiredExitConditions":route.get("requiredExitConditions").cloned().unwrap_or_else(|| json!([])),"capacityBudget":route.get("capacityBudget").cloned().unwrap_or_else(|| json!({})),"goalContractRefs":route.get("goalContractRefs").cloned().unwrap_or_else(|| json!([])),"compiledFromProjectRevision":route.get("compiledFromProjectRevision").cloned().unwrap_or(Value::Null),"sourceEvidenceRefs":route.get("sourceEvidenceRefs").cloned().unwrap_or_else(|| json!([])),"semanticDigest":route.get("semanticDigest").cloned().unwrap_or(Value::Null),"taskReality":progress.get("tasks").cloned().unwrap_or_else(|| json!([])),"planningPressure":progress.get("planningPressure").cloned().unwrap_or_else(|| json!({})),"continuityThreads":continuity_threads,"futureReservations":future_reservations,"currentChapterPlan":current_chapter_plan,"horizonPreview":horizon_preview,"stale":if route_stale { json!({"status":"STALE","reason":"受影响内容需要重新核对"}) } else { json!({"status":"FRESH"}) },"owner":"B07::PlanningRoute","truncated":truncated}),
+        json!({"projectId":project_id,"projectRevision":revision,"volumeId":volume_id,"volumeIntentRef":volume_intent_ref,"volumePlanRef":route_ref,"routeVersion":route.get("routeVersion").cloned().unwrap_or(Value::Null),"tasks":tasks,"routeInvariants":route.get("routeInvariants").cloned().unwrap_or_else(|| json!([])),"requiredExitConditions":route.get("requiredExitConditions").cloned().unwrap_or_else(|| json!([])),"capacityBudget":route.get("capacityBudget").cloned().unwrap_or_else(|| json!({})),"goalContractRefs":route.get("goalContractRefs").cloned().unwrap_or_else(|| json!([])),"compiledFromProjectRevision":route.get("compiledFromProjectRevision").cloned().unwrap_or(Value::Null),"sourceEvidenceRefs":route.get("sourceEvidenceRefs").cloned().unwrap_or_else(|| json!([])),"semanticDigest":route.get("semanticDigest").cloned().unwrap_or(Value::Null),"taskReality":serde_json::to_value(crate::planning::route_task_states(connection, project_id, volume_id, &route).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,"planningPressure":progress.get("planningPressure").cloned().unwrap_or_else(|| json!({})),"continuityThreads":continuity_threads,"futureReservations":future_reservations,"currentChapterPlan":current_chapter_plan,"horizonPreview":horizon_preview,"stale":if route_stale { json!({"status":"STALE","reason":"受影响内容需要重新核对"}) } else { json!({"status":"FRESH"}) },"owner":"B07::PlanningRoute","truncated":truncated}),
     )
 }
 
@@ -8007,7 +8077,11 @@ fn compile_current_chapter_plan(
     }
     let thread_values =
         serde_json::to_value(&context_input.continuity_threads).unwrap_or(Value::Null);
-    let mut ledger = crate::advisory_diagnostics::state_ledger(&history.bodies);
+    let mut ledger = crate::advisory_diagnostics::state_ledger_with_events(
+        &history.bodies,
+        history.latest_plan.as_ref(),
+        &history.actual_events,
+    );
     ledger["threads"] = crate::advisory_diagnostics::thread_summaries(
         thread_values
             .as_array()
@@ -8126,6 +8200,7 @@ fn compile_current_chapter_plan(
         planning_input.clone(),
         requested_at,
         &accept,
+        None,
     )?;
     // The plan's own scope (its tasks and entities) selects state that the
     // context compiled before planning did not hold; the plan binds the
@@ -9220,6 +9295,28 @@ fn execute_planning_command_with_observer(
                 .map_err(|error| {
                     crate::commit::CommitError::ContractInvalid(format!("B03_RUNTIME_JOB:{error}"))
                 })?;
+                // G6: an approved volume route is the current plan index, so
+                // health and the planning projections can read it.
+                if artifact_type == "VolumePlan" {
+                    let target_chapters = result_payload
+                        .pointer("/capacityBudget/maxChapters")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1);
+                    crate::repositories::volume_lifecycle::VolumeLifecycleRepository::update_plan_index(
+                        connection,
+                        project_id,
+                        &scope_key,
+                        &artifact_id,
+                        version,
+                        target_chapters,
+                        requested_at,
+                    )
+                    .map_err(|error| {
+                        crate::commit::CommitError::ContractInvalid(format!(
+                            "B03_VOLUME_PLAN_INDEX:{error}"
+                        ))
+                    })?;
+                }
                 DurableJobService::set_project_phase(
                     connection,
                     project_id,
@@ -10617,6 +10714,12 @@ pub fn query_craft_setup(state: State<'_, KernelState>, request: Value) -> Resul
     query_craft_setup_impl(&state, request)
 }
 
+/// WM-G6: the read-only memory view (see `query_memory_view_impl`).
+#[tauri::command]
+pub fn query_memory_view(state: State<'_, KernelState>, request: Value) -> Result<Value, String> {
+    query_memory_view_impl(&state, request)
+}
+
 #[tauri::command]
 pub fn query_owner_corrections(
     state: State<'_, KernelState>,
@@ -11258,6 +11361,7 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool {
         query_story_setup,
         query_craft_setup,
         query_owner_corrections,
+        query_memory_view,
         query_opening_ready,
         query_assistant_repair_plan,
         query_production_center,

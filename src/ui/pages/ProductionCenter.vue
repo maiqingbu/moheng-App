@@ -89,7 +89,8 @@ const timelineDescription = (item: { title?: unknown; description?: unknown; sta
 const statusLabel = (value: unknown) => productStatusLabel(value, '待检查')
 const detailLabel = (value: unknown, fallback = '当前状态已查询。') => sanitizeProductText(value, fallback)
 const scopeLabel = (value: unknown) => /^[A-Z_]+$/.test(String(value)) ? productScopeLabel(value) : sanitizeProductText(value, '当前作品')
-const dimensionLabel = (value: unknown) => ({ agency: '主角主动性', desire: '主角欲望', hook: '开篇吸引力', pacing: '节奏', voice: '叙事声音', dialogue: '对话', subtext: '潜台词', repetition: '重复风险', exposition: '信息呈现', emotionalPayoff: '情绪回报' } as Record<string, string>)[String(value)] ?? '叙事维度'
+const dimensionLabel = (value: unknown) => ({ agency: '主角主动性', desire: '主角欲望', hook: '开篇吸引力', pacing: '节奏', voice: '叙事声音', dialogue: '对话', subtext: '潜台词', repetition: '重复风险', exposition: '信息呈现', emotionalPayoff: '情绪回报', plan_fulfilled: '计划兑现', continuity: '连续性', style: '风格目标' } as Record<string, string>)[String(value)] ?? '叙事维度'
+const qualityVerdictLabel = (value: unknown) => ({ PASS: '无自动问题', REVIEW: '建议人工复核', BLOCK: '需人工复核' } as Record<string, string>)[String(value)] ?? '待确认'
 const historicalB10Terms = ['ReaderDesire', 'SOFT 质量评估', 'HARD Gate']
 const productUxEvidenceMode = computed(() => isProductUxEvidenceDemoEnabled() ? String(route.query.productUxEvidence ?? '') : '')
 const productUxReceipt = computed(() => receiptSummary({ finalStatus: 'committed', result: { status: 'VERIFIED' } }))
@@ -869,7 +870,7 @@ function costText(value: number | null | undefined) {
       <section v-if="production.creativeSkills || production.quality" class="card pad section">
         <div class="card-head">
           <div><h2 class="card-title">创作建议与叙事质量</h2><p class="card-subtitle">建议用于改善正文表现；正式准入仍以作品记录和结构化检查为准。</p></div>
-          <span class="muted">{{ production.quality?.softOnly ? '辅助质量评估' : '等待质量评估' }}</span>
+          <span class="muted">{{ production.quality?.verdict ? `自动核对 ${qualityVerdictLabel(production.quality.verdict)} · ${production.quality.overallScore ?? 0} 分` : '等待自动核对' }}</span>
         </div>
         <div v-if="production.creativeSkills" class="metric-grid">
           <MetricCard label="创作建议状态" value="已加载" note="使用当前作品的受限建议" />
@@ -887,8 +888,8 @@ function costText(value: number | null | undefined) {
           </div>
         </div>
         <div v-if="production.quality" class="task-row">
-          <strong>读者期待：{{ production.quality.softAssessment?.readerDesire || '等待评估' }}</strong>
-          <small class="muted">当前偏好版本已记录 · 评估方式 {{ production.quality.evaluatorKind === 'HEURISTIC_KEYWORD' ? '关键词启发式' : '待确认' }}</small>
+          <strong>质量评分：{{ production.quality.softAssessment?.qualityScore ?? production.quality.overallScore ?? '-' }} 分</strong>
+          <small class="muted">自动核对：确定性规则（计划兑现 / 连续性 / 重复 / 风格 / 节奏）· 正文质量仍以人工复核结论为准{{ production.quality.ruleVersion ? ` · ${production.quality.ruleVersion}` : '' }}</small>
         </div>
         <div v-if="production.quality?.repair" class="task-row">
           <strong>{{ production.quality.repair.status === 'ADVISORY_ESCALATION' ? '质量提示待复核' : `局部修订 ${production.quality.repair.run}/${production.quality.repair.limit}` }}</strong>

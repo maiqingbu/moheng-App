@@ -1,5 +1,20 @@
 # 项目协作指令
 
+## 改动前必读（强制）
+
+任何后续的代码审查、修改、重构、加功能或修缺陷，动第一行代码之前**必须**先读以下四类文档；不读就改视为违规：
+
+1. **需求文档**：`docs/development/PRODUCT_REQUIREMENTS_CURRENT.md` —— 当前产品功能、条件、用户可见行为与验收口径。
+2. **架构文档**：`docs/architecture/Narrative_Runtime_Architecture_Amendment_R1_FROZEN.md` —— 叙事运行时权威、分层、Authority Matrix、禁止新增的表/Engine。
+3. **实时代码地图**：`docs/development/CODE_MAP.md` —— 生产链、提示词能力、闸门错误码、已知架构缺口 G1–G8。
+4. **实时数据表地图**：`docs/development/TABLE_MAP.md` —— 107 张表的作用/读写归属/状态，以及死表与半接表台账。
+
+补充要求：
+- 改动涉及生产、闸门、提示词、记忆、健康、规划时，还要读对应的设计与规则文档（`PRODUCTION_RULES.md`、`WORK_MEMORY_DESIGN.md`、`B13_HEALTH_POLICY_R1.md` 等），见 `CODE_MAP.md` 相关小节。
+- 若实现与上述文档冲突，**先改文档或提出讨论对齐，再改代码**；不允许让代码和文档长期脱节。
+- 代码审查时必须核对本次改动是否仍符合这四份文档；若文档本身有缺陷，应在交付中列出并同步修订，而不是绕过。
+- 每次完成改动后，按各自维护规则更新 `CODE_MAP.md`（批次/变更记录）与 `TABLE_MAP.md`（表状态/读写点）；需求或架构变化时同步更新第 1、2 份文档。
+
 ## 交付物卫生（强制）
 
 每次开发任务完成后必须执行以下收尾流程：

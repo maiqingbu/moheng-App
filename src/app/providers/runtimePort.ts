@@ -1,5 +1,7 @@
 import type { FrontendPort } from '../../application/contracts'
 import { TauriFrontendPort, getTauriInvoke } from '../../infrastructure/tauri/frontendPort'
+// Demo-only: selected only when VITE_BROWSER_DEMO === 'true'; the formal
+// path throws instead of falling back to these fixtures.
 import { frontendPort as browserDemoPort } from '../../infrastructure/browser-demo/demoPort'
 
 function getR4ProductionE2eInvoke() {

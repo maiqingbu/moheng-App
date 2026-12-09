@@ -1003,6 +1003,14 @@ pub struct ChapterPlanR2Craft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_losses: Option<Vec<String>>,
     pub end_hook: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spine: Option<ChapterPlanR2CraftSpine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_loops: Option<Vec<ChapterPlanR2CraftOpenLoopsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_loop_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_signature: Option<ChapterPlanR2CraftConflictSignature>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1024,6 +1032,8 @@ pub struct ChapterPlanR2CraftSituationChange {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChapterPlanR2CraftScenesItem {
     pub place: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_type: Option<String>,
     pub people: Vec<ChapterPlanR2CraftScenesItemPeopleItem>,
     pub conflict: String,
     pub events: Vec<String>,
@@ -1039,6 +1049,31 @@ pub struct ChapterPlanR2CraftScenesItemPeopleItem {
     pub wants: String,
     pub hides: String,
     pub why_here: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChapterPlanR2CraftSpine {
+    pub goal: String,
+    pub change: String,
+    pub cost: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChapterPlanR2CraftOpenLoopsItem {
+    pub id: String,
+    pub question: String,
+    pub opened_chapter: i64,
+    pub due_chapter: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChapterPlanR2CraftConflictSignature {
+    pub place: String,
+    pub people: Vec<String>,
+    pub action: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

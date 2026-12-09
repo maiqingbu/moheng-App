@@ -122,13 +122,6 @@ const QUERIES: &[QuerySpec] = &[
         architecture_equivalent: false,
     },
     QuerySpec {
-        name: "reader_desire_events_desire",
-        table: "reader_desire_events",
-        sql: "SELECT * FROM reader_desire_events WHERE desire_id=?1 AND chapter_id=?2",
-        accepted: &["idx_reader_desire_events_desire"],
-        architecture_equivalent: false,
-    },
-    QuerySpec {
         name: "chapters_volume_no",
         table: "chapters",
         sql: "SELECT * FROM chapters WHERE volume_id=?1 AND chapter_no=?2",

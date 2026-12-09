@@ -53,8 +53,21 @@ pub fn plan_crafts_before(
     project_id: &str,
     chapter_no: i64,
 ) -> Result<Vec<(i64, serde_json::Value)>, libsql_rusqlite::Error> {
+    // The plan's craft is what the writer was told; the committed chapter's
+    // canon events are what the prose actually did. The repetition checks
+    // compare against both, so a plan that repeats written prose is caught
+    // even when the plan said something else.
     let mut statement = connection.prepare(
-        "SELECT c.chapter_no, json_set(json_extract(p.payload_json,'$.craft'),'$.chapterGoal',json_extract(p.payload_json,'$.chapterGoal')) FROM chapters c \
+        "SELECT c.chapter_no, json_set(json_extract(p.payload_json,'$.craft'),'$.chapterGoal',json_extract(p.payload_json,'$.chapterGoal')), \
+         (SELECT json_group_array(written.quote) FROM ( \
+            SELECT COALESCE(json_extract(e.payload_json,'$.event.outcomeQuote'),x.quote) AS quote \
+            FROM canon_events e JOIN canon_evidence x ON x.project_id=e.project_id AND x.event_id=e.event_id AND x.final_chapter_id=e.chapter_id \
+            WHERE e.project_id=c.project_id AND e.chapter_id=c.chapter_id \
+              AND x.source_artifact_id=c.final_artifact_id AND x.source_version=c.final_version \
+              AND COALESCE(json_extract(e.payload_json,'$.event.outcomeQuote'),x.quote) IS NOT NULL \
+              AND length(COALESCE(json_extract(e.payload_json,'$.event.outcomeQuote'),x.quote))>0 \
+            ORDER BY x.range_start, e.event_id LIMIT 4) AS written) \
+         FROM chapters c \
          JOIN canonical_heads h ON h.project_id=c.project_id AND h.artifact_type='FinalChapter' \
          AND h.scope_level='CHAPTER' AND json_extract(h.scope_key,'$.chapterId')=c.chapter_id \
          AND h.artifact_id=c.final_artifact_id AND h.version=c.final_version \
@@ -67,15 +80,24 @@ pub fn plan_crafts_before(
     )?;
     let rows = statement
         .query_map(libsql_rusqlite::params![project_id, chapter_no], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows
         .into_iter()
-        .filter_map(|(chapter, craft)| {
-            serde_json::from_str(&craft)
-                .ok()
-                .map(|craft| (chapter, craft))
+        .filter_map(|(chapter, craft, written)| {
+            let mut craft = serde_json::from_str::<serde_json::Value>(&craft).ok()?;
+            let written = written
+                .and_then(|events| serde_json::from_str::<serde_json::Value>(&events).ok())
+                .unwrap_or_else(|| serde_json::json!([]));
+            if written.as_array().is_some_and(|events| !events.is_empty()) {
+                craft["writtenEvents"] = written;
+            }
+            Some((chapter, craft))
         })
         .collect())
 }

@@ -1601,3 +1601,85 @@ FinalChapter CHAPTER commit → VolumePlan canonical head 不变；runtime task 
 - B05 不得越界实现 Renderer / Skill / Retcon / Endgame。
 
 **Architecture Amendment R1 Freeze Verdict：FROZEN。**
+
+---
+
+## 39. 长期记忆与质量通过判定（2026-12-08 修订）
+
+本节为新增修订，不改动上文冻结条款；与旧设计冲突时，以本节对“记忆归属”和“质量通过”的界定为准。
+
+### 39.1 长期记忆是回执的派生投影
+
+- 每章 `ProductionReceipt.continuityDetails` 是记忆的唯一来源。记忆表（`work_memory`、`work_memory_sources`、`work_memory_sync_state`）与作者纠正表（`owner_corrections`）由 `repositories::work_memory` 独占读写，其他模块不得直接读表。
+- 记忆可随时从回执重建；纠正为手写数据，不随回执重建。章节不再提交时，对应记忆随 `sync` 删除。
+- 读取入口只有两个：规划/写作通过 `work_memory::recall*` 取召回；界面与排查通过只读命令 `query_memory_view` 取全量视图。铁律、身份与状态仍归故事底稿与事实账本，不并入记忆表。
+
+### 39.2 记忆预算属于上下文编译
+
+- `establishedFacts` 是上下文编译的**软来源**：最多 40 条、6000 字，与 `avoidDetails`、`eventTimeline` 一同进入规划与写作输入。
+- 超出预算而未装入的已定细节，必须记入上下文的 `omittedSoftSources` 类信息（当前写作输入记 `establishedFactsOmitted`），不得静默丢弃。
+- 两章门槛、写腻剔除、对象级纠正校验属于记忆的固定语义，不得由模型或单章逻辑改写。
+
+### 39.3 质量通过判定（负责人 2026-12-08）
+
+单章“质量通过”同时满足四条；十章验收要求十章全部满足：
+
+| 条件 | 判定点 | 不满足时 |
+| --- | --- | --- |
+| 签约 pass | `signing.rs` 的评估结论与平台确认 | 不进入长篇生产 |
+| 无明显硬伤 | `chapter_craft::hard_fact_findings` + 已确认连续性问题 | 挂起待复核，不入库 |
+| 字数达标 | 本章字数区间（含浮动） | 重写/压缩/删句，仍超限则失败 |
+| 数据不丢失、不错乱 | 正式章、回执、事实、记忆可回读且互相对应（`commit/final_gate.rs` + `work_memory` 同步校验） | 拒绝提交，保留未完成状态 |
+
+质量报告（`NarrativeQualityReport`）与模型审读只作参考，不构成通过条件；不得用 finding code 数量替代上述四条。
+
+### 39.4 复核判定约束
+
+- 复核确认“同一事件重演”时，必须比较前后结果的内容，而不只校验引文能在原文中定位；结果不同（写出了新后果）不得判为 HIGH 重演。
+- 该约束对所有作品、题材与人物通用，不引入作品级特例。
+
+---
+
+## 40. 数据表治理与文档联动（2026-12-09 修订）
+
+本节为新增修订，不改动上文冻结条款；与旧设计冲突时，以本节对“死表处置”和“advisory 升级”的界定为准。
+
+### 40.1 表地图是唯一实时表清单
+
+- `docs/development/TABLE_MAP.md` 登记全部 107 张表的作用、写入点、读取点、状态与来源迁移，是数据表的唯一实时清单。
+- 本节只规定**治理原则**；具体表行以 TABLE_MAP 为准，二者冲突时先修 TABLE_MAP 再改本文。
+
+### 40.2 死表与半接表的处置
+
+本节 §37 的默认规则仍适用于其他旧表：**旧表不因“暂时不用”就删除；先断流、再删除**。但经负责人 2026-12-09 明确授权，T50 对从未接线的 §21.2 预留表执行了一次性清理（详见 TABLE_MAP 第 11 节）：
+
+- **19 张删除**：`artifact_schemas`、`book_plan_index`、`arc_plan_index`、`chapter_plan_index`、`canon_aliases`、`obligation_dependencies`、`foreshadow_windows`、`character_arc_states`、`reader_desire_events`、`reader_desire_evidence`、`narrative_taste_profile_index`、`prompt_registry`、`chapter_index`、`entity_index`、`volume_health_projection`、`book_health_projection`、`production_timeline_projection`、`reader_desire_health_projection`、`retention_policies`。删除由**新增迁移 `0021`** 执行，冻结迁移 `0001–0006` 不改；同时清理 `copy_policy_registry` 与两张治理目录中指向这些表的行。
+- **`arcs` 保留**：`chapters.arc_id` 仍带冻结外键指向 `arcs`，因此 `arcs` 作为空的结构占位保留；Arc 在 R1 仍为 OPTIONAL（§32）。
+- **3 张半接表**：`canon_timepoints`（时间实际存 `canon_events.story_time`）、`planning_state_ledger_index`（义务/伏笔 id 恒空）、`quality_trend_projection`（只读不写）。
+- 被替代关系（接通前以替代者为权威）：规划索引类 → Artifact + `canonical_heads`；健康投影类 → 0013 `health_*`；`artifact_schemas` → `contracts/*.schema.json`；`prompt_registry` → `provider.rs` 常量；检索索引 → `search_documents`；`foreshadow_windows` → `foreshadows` 内联字段。
+- 后续若再遇到“建了但没接线”的表，仍按 §37 先登记、先断流；删除必须像 T50 一样有负责人授权、用新迁移执行，并同步清理复制策略与治理目录。
+
+### 40.3 文档与实现必须一致
+
+- 本文 §2「基线源码事实」点名的表（如 `canon_timepoints`、`foreshadow_windows`、`character_arc_states`、`reader_desires`）在代码中若为死表或半接表，必须在 TABLE_MAP 标记状态并给出“接通或保留”的决定，**不得把“schema 已存在”表述为“能力已实现”**。
+- 后续批次修改表结构或读写归属，必须同批更新 TABLE_MAP；涉及权威归属变化时，同批更新本文 §6。
+
+### 40.4 advisory 升级为阻断的门槛
+
+当前的确定性提醒（`repeated_event`、`prop_location_conflict`、`established_count_changed`、`gender_inconsistent`、`first_paragraph_ignores_ending` 等，见 `advisory_diagnostics.rs`）默认**不阻断**。若要升级为阻断，必须同时满足：
+
+1. 判定是确定性的、可复现的，且有可定位的正文/证据引用；
+2. 已给模型一次改写或修正机会，仍不通过；
+3. 经真实十章验收证明不会系统性误伤正确内容；
+4. **先更新需求文档与 `PRODUCTION_RULES.md` 的闸门口径，再改代码**，不得直接把 advisory 改成 blocker。
+
+新增阻断项必须登记到 `CODE_MAP.md` 第 4 节错误码表。
+
+T50（2026-12-09）已按上述门槛落实两项：①**输出完整性** `body_integrity`（正文出现 JSON 花括号/方括号、代码围栏、`\\n`/`\\t` 转义或 `}，{` 拼接）在改写后仍存在时阻断，错误码 `B08_BODY_INTEGRITY`；②**跨章已定数字/日期/寿元**（`established_count_findings`、`established_date_findings`、`lifespan_balance_findings`）改写后仍与前文冲突时阻断，错误码 `B08_ESTABLISHED_FACT_CONFLICT`。其余 advisory（`repeated_event`、`prop_location_conflict`、`gender_inconsistent`、`first_paragraph_ignores_ending`）保持“送改写、不硬拦”。
+
+### 40.5 章节生成链的 T50 调整（2026-12-09）
+
+- **章契约携带上章结尾状态**：`chapter_contract` 新增 `priorExit`（上一章 `ending` + 正文末 600 字 + 转场规则），写手必须承接上一章结尾的时间、地点、在场人物与未完成动作；时间/场景跳转必须在前两段交代。对应 §4「计划服从已经正式发生的 Reality」。
+- **`repeated_event` 只记提醒**：已确认的重复事件/对白不再进入 `B08_NARRATIVE_REVIEW_REQUIRED`，记 `QC1_REPEATED_EVENT`；改写阶段仍收到该 finding。
+- **补长闭环**：一轮没有增长时，下一轮改整章扩写（仍接受插入格式）；两轮后仍不足下限才失败，不得以“模型不肯扩写”直接入库短章。
+- **验收口径**：`MEMORY_UNREADABLE` 以“记忆投影已与回执同步”为准；某章没有新增持久细节、投影为空，也算可回读。

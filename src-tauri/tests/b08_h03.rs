@@ -4522,10 +4522,20 @@ fn b10_runtime_without_skill_keeps_the_same_b08_commit_root() {
         "SELECT COUNT(*) FROM artifacts WHERE project_id='p-b10-no-skill' AND artifact_type='FinalChapter' AND artifact_status='COMMITTED'",
         [], |row| row.get(0)
     ).unwrap(), 1);
+    // Batch 44: the chapter's quality is measured and committed with it; the
+    // retired v1.2 enrichment is what stays off, not the report itself.
     assert_eq!(connection.query_row::<i64, _, _>(
         "SELECT COUNT(*) FROM artifacts WHERE project_id='p-b10-no-skill' AND artifact_type='NarrativeQualityReport'",
         [], |row| row.get(0)
-    ).unwrap(), 0);
+    ).unwrap(), 1);
+    let verdict: String = connection.query_row(
+        "SELECT json_extract(p.payload_json,'$.verdict') FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id='p-b10-no-skill' AND a.artifact_type='NarrativeQualityReport'",
+        [], |row| row.get(0)
+    ).unwrap();
+    assert!(
+        matches!(verdict.as_str(), "PASS" | "REVIEW" | "BLOCK"),
+        "{verdict}"
+    );
     assert_eq!(connection.query_row::<i64, _, _>(
         "SELECT COUNT(*) FROM canonical_heads WHERE project_id='p-b10-no-skill' AND artifact_type='FinalChapter'",
         [], |row| row.get(0)
@@ -7971,7 +7981,6 @@ fn b3_formal_side_effect_snapshot(
         .unwrap();
     let canon_tables = [
         "canon_entities",
-        "canon_aliases",
         "canon_facts",
         "canon_relations",
         "canon_knowledge",

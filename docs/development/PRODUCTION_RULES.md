@@ -62,9 +62,15 @@
 
 1. **流程完成。** 相应命令是否执行，章回执是否正式提交，进度能否从数据库重开后回读。
 2. **证据通过。** 章纲约定的必做结果是否逐项有证据，来源、引用和运行记录是否绑定当前版本。没有完成的小步继续待办。
-3. **正文质量通过。** 人工编辑复核是否确认新事件、新后果和状态承接成立。自动核对齐全时，样章仍须填写正文复核结论。整体通过需要三项都满足。脚本和界面分别展示三项，流程成功的退出码只表示执行完成。
+3. **正文质量通过。** 2026-12-08 负责人定义：每章同时满足四条——签约评估 pass 且平台已确认；无硬事实发现、无已确认连续性问题；字数落在本章区间（含 10% 上限）；正式章、回执、事实、记忆可回读且互相对得上。十章全部满足才算整体通过，判定见 `chapter_quality::chapter_passes` 与 `work_acceptance`；模型审读与质量分只作参考，不替代这四条。需要人工复核的样本仍可填写复核结论。整体通过需要三项都满足。脚本和界面分别展示三项，流程成功的退出码只表示执行完成。
 
 十章试点继续沿用已选定的每章推进证据口径。开跑前记录章号范围、必做结果、连续性条件和回查要求，整轮都按当时的口径判定。正式生产安排缓冲章时，先明确该章角色和要兑现的叙事作用，再对照同一份验收标准。
+
+`prior-copy.r1`（2026-12-08，批次 47）：候选正文与最近三章已提交正文按 80 字窗口比对，出现连续重合即 `B08_PRIOR_COPY_SPAN`，先送改写，改不掉不入库。章内同一句话（20 字以上）第三次出现或连续重复 100 字，`B08_RENDER_DUPLICATE_SPAN` 对所有章节生效。连续性复核回包只有一项不合规范时，按合同字段重建并逐项保留有效发现，原拒绝原因记为 `B08_CONTINUITY_PAYLOAD_SALVAGED`；一个有效项都没有才整份作废。
+
+`repeated-event.r1`（2026-12-08，批次 48）：复核确证 `COMPLETED_OUTCOME_REPLAYED` 时，除前后引文可逐字定位外，还要比较两侧结果——一方包含另一方，或 telling pairs 重合 ≥3（短结果需 ≥2 且过半）才算同一结果；重复同一动作但写出新后果的，不按重演扣章。批次 49 补充：前一处引文来自章节的正式记录（`priorSource`，即已发生的主事件）时，该记录本身就是已完成的结果，重新讲述即按重演成立，不受措辞差异影响；结果比对只约束“前文正文内”的重复。
+
+`memory-readback.r1`（2026-12-08，批次 49）：记忆由回执派生。章节提交成功后立即刷新记忆投影（`work_memory::refresh`），保证这一章的细节在提交后即可从记忆视图回读，不依赖下一次规划；刷新失败记 `DEFERRED_REBUILDABLE`，以回执重建，不据此判章失败或回滚章节。验收读取记忆前先确认投影已刷新，再核对细节与回执一致。
 
 付费验收前先固定并回放既有样章，让同一输入可以跨版本比较。
 
@@ -136,5 +142,8 @@
 - 旧章纲与旧证据仍按原有合同读取。新版规则在新编译的章纲上生效。运行时核对条件编号、原文范围和前文原句，并对比对类目标检查结果证据。不同措辞下的等义判断仍由审读模型提供，验收保留正文复核。
 - [模型输出规范](../../contracts/model-output/README.md)、[Schema 校验](../../src-tauri/src/model_output.rs)和[模型提示组装](../../src-tauri/src/provider.rs)。
 - [卷纲合同](../../contracts/schemas/narrative/volume-plan-r1.schema.json)、[章纲合同](../../contracts/schemas/narrative/chapter-plan-r2.schema.json)和[卷一方向门禁](../../src-tauri/src/book_direction.rs)。
+- [章纲契约](../../src-tauri/src/chapter_contract.rs)：从计划与当前阶段小步派生第 2 节的五项交接，写入写手与审计的同一个 `chapterContract`；审计只按 `mustChange` 逐项给结论和可定位引文。
+- [质量规则合同](../../contracts/rules/chapter-quality-r1.json)：第 6 节三项结论中自动核对的维度、权重、每项扣分与通过阈值；代码只读取，改规则须同时改版本号。
 - [生产、小步取证及入库回执](../../src-tauri/src/production.rs)、[完成谓词](../../src-tauri/src/planning.rs)、[连续性候选核验](../../src-tauri/src/chapter_craft.rs)和[正式提交校验](../../src-tauri/src/commit/final_gate.rs)。
+- 第 5 节的复制与重复边界：`chapter_craft::copied_prior_span` 查跨章连续重合，`repeated_sentence_span` 查章内第三次整句，`salvage_continuity_payload` 重建不合规范的复核回包；对应错误码 `B08_PRIOR_COPY_SPAN`、`B08_RENDER_DUPLICATE_SPAN`、`B08_CONTINUITY_PAYLOAD_SALVAGED`。
 - [QC-1 质量治理设计](QUALITY_CONTROL_DESIGN.md)记录了此前的句子定位、局部改写和提醒策略。跨阶段的通过与暂停条件统一登记在规则合同中。

@@ -185,20 +185,33 @@ pub fn validate_plan_craft(plan: &Value, recent_chapters: &[Value]) -> Result<()
 
 /// Signals for the steps after planning, read from the committed plan.
 pub fn plan_signals(plan: &Value, chapter_number: Option<u32>) -> StepSignals {
+    // Batch 38: the v3 plan writes its scene kinds on craft.scenes, while the
+    // older plan wrote sceneExecution. Read both, or the dialogue and
+    // exposition methods are never selected.
+    let mut scene_types = plan
+        .get("sceneExecution")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|scene| scene.get("sceneType").and_then(Value::as_str))
+        .map(crate::skills_v2::canonical_scene_type)
+        .collect::<Vec<_>>();
+    for scene in plan["craft"]["scenes"].as_array().into_iter().flatten() {
+        let Some(label) = scene["sceneType"].as_str() else {
+            continue;
+        };
+        let label = crate::skills_v2::canonical_scene_type(label);
+        if !scene_types.contains(&label) {
+            scene_types.push(label);
+        }
+    }
     StepSignals {
         chapter_number,
         chapter_role: plan
             .get("chapterRole")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
-        scene_types: plan
-            .get("sceneExecution")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|scene| scene.get("sceneType").and_then(Value::as_str))
-            .map(crate::skills_v2::canonical_scene_type)
-            .collect(),
+        scene_types,
         ..StepSignals::default()
     }
 }
@@ -259,6 +272,18 @@ pub fn plan_feedback(code: &str) -> Option<Value> {
         return Some(json!({
             "rejectedFor":crate::craft_plan::PLAN_CRAFT_ERROR,
             "instruction":"上一版计划没有通过写作决定检查：逐条修正 problems 里的问题，返回完整的新计划。",
+            "problems":problems.split('；').collect::<Vec<_>>()
+        }));
+    }
+    // Batch 43: the same feedback for a broken spine, unpaid hook or repeated
+    // conflict, but this error is not downgraded by the lenient last pass.
+    if let Some(problems) = code
+        .strip_prefix(crate::craft_plan::PLAN_STRUCTURE_ERROR)
+        .and_then(|rest| rest.strip_prefix(':'))
+    {
+        return Some(json!({
+            "rejectedFor":crate::craft_plan::PLAN_STRUCTURE_ERROR,
+            "instruction":"上一版计划破坏了故事脊椎、欠下到期钩子或重复了同一冲突：逐条修正 problems 里的问题，返回完整的新计划；这一项不接受带病通过。",
             "problems":problems.split('；').collect::<Vec<_>>()
         }));
     }
@@ -861,6 +886,9 @@ pub fn craft_rule_findings(
     style_card: Option<&Value>,
 ) -> Vec<Value> {
     let mut findings = rule_findings(plan, body);
+    findings.extend(ordinal_residue_findings(body));
+    // Batch 38: a count next to a quote has to match what the quote holds.
+    findings.extend(quoted_count_findings(body));
     let unique = unique_sentences(body);
     let mut flag = |sentence: &str, code: &str, problem: String, suggestion: &str| {
         if !findings.iter().any(|finding| finding["quote"] == sentence) {
@@ -930,7 +958,9 @@ pub fn craft_rule_findings(
 }
 
 /// Batch 6: how many gender-contradicting pronouns a chapter is told about.
-const MAX_PRONOUN_FINDINGS: usize = 2;
+/// Batch 38 raises it to three so a speaker-tag binding can join the
+/// sentence-level findings.
+const MAX_PRONOUN_FINDINGS: usize = 3;
 
 /// Batch 6: a chapter sentence that names exactly one character of known
 /// gender but calls them by the other pronoun — the setting fixed 「吴医生，
@@ -948,16 +978,19 @@ fn pronoun_findings(body: &str, bible: &Value) -> Vec<Value> {
             break;
         }
         let sentence = &body[start..end];
+        // Batch 38: a name inside the quoted speech is not the sentence's
+        // subject, so it must not make a correct speaker tag look wrong.
+        let outside = outside_quotes(sentence);
         let named = people
             .iter()
-            .filter(|(name, _)| sentence.contains(name.as_str()))
+            .filter(|(name, _)| outside.contains(name.as_str()))
             .collect::<Vec<_>>();
         let [only] = named.as_slice() else {
             continue;
         };
         let (name, expected) = (only.0.as_str(), only.1);
         let other = if expected == '他' { '她' } else { '他' };
-        if pronoun_starts_a_clause(&outside_quotes(sentence), other) {
+        if pronoun_starts_a_clause(&outside, other) {
             push_pronoun_finding(&mut findings, sentence, name, expected, other, false);
             continue;
         }
@@ -970,7 +1003,110 @@ fn pronoun_findings(body: &str, bible: &Value) -> Vec<Value> {
             push_pronoun_finding(&mut findings, next, name, expected, other, true);
         }
     }
+    // Batch 38: a dialogue tag binds to the speaker of the quote, not only to
+    // the sentence that happens to carry the name.
+    for finding in speaker_tag_findings(body, &people) {
+        if findings.len() >= MAX_PRONOUN_FINDINGS {
+            break;
+        }
+        if !findings
+            .iter()
+            .any(|known| known["quote"] == finding["quote"])
+        {
+            findings.push(finding);
+        }
+    }
     findings
+}
+
+/// The speaker tags a chapter writes after a closing quote.
+const SPEAKER_TAGS: [&str; 6] = ["他说", "她说", "他问", "她问", "他道", "她道"];
+
+/// Batch 38: the pronoun of the dialogue tag after a quote must match the
+/// nearest named person before that quote in the same paragraph. Only that
+/// clear case is judged, so a paragraph without a preceding name or with an
+/// unknown gender stays alone.
+fn speaker_tag_findings(body: &str, people: &[(String, char)]) -> Vec<Value> {
+    let mut findings = Vec::new();
+    for paragraph in body.split('\n') {
+        let spans = sentence_spans(paragraph);
+        for (close, _) in paragraph.match_indices('”') {
+            let after = &paragraph[close + '”'.len_utf8()..];
+            let written = after
+                .trim_start_matches(['，', ',', ' ', '　'])
+                .chars()
+                .take(2)
+                .collect::<String>();
+            let Some(pronoun) = SPEAKER_TAGS
+                .iter()
+                .find_map(|tag| (*tag == written).then(|| tag.chars().next().unwrap()))
+            else {
+                continue;
+            };
+            let Some((index, &(start, end))) = spans
+                .iter()
+                .enumerate()
+                .find(|(_, (start, end))| *start <= close && close < *end)
+            else {
+                continue;
+            };
+            let sentence = &paragraph[start..end];
+            // Names inside the quoted speech are not the speaker. The
+            // sentence's own subject, or the previous sentence's one named
+            // person, is.
+            let before_tag = outside_quotes(&sentence[..close - start]);
+            let here = distinct_names(&before_tag, people);
+            let speaker = match here.len() {
+                1 => here.into_iter().next(),
+                0 => index
+                    .checked_sub(1)
+                    .map(|previous| {
+                        let (from, to) = spans[previous];
+                        distinct_names(&outside_quotes(&paragraph[from..to]), people)
+                    })
+                    .filter(|previous| previous.len() == 1)
+                    .and_then(|previous| previous.into_iter().next()),
+                _ => None,
+            };
+            let Some((name, expected)) = speaker else {
+                continue;
+            };
+            if expected == pronoun {
+                continue;
+            }
+            if findings
+                .iter()
+                .any(|known: &Value| known["quote"] == sentence)
+            {
+                continue;
+            }
+            findings.push(rule_finding(
+                "gender_inconsistent",
+                "MEDIUM",
+                sentence,
+                format!(
+                    "这句用「{pronoun}」作说话人标记，但说话人是{name}，设定里{}",
+                    gender_name(expected)
+                ),
+                format!("说话人标记改成「{expected}」，或直接写{name}").as_str(),
+            ));
+            if findings.len() >= MAX_PRONOUN_FINDINGS {
+                return findings;
+            }
+        }
+    }
+    findings
+}
+
+/// The distinct story people named in `text`, with their pronouns.
+fn distinct_names(text: &str, people: &[(String, char)]) -> Vec<(String, char)> {
+    let mut named: Vec<(String, char)> = Vec::new();
+    for (name, expected) in people {
+        if text.contains(name.as_str()) && !named.iter().any(|(known, _)| known == name) {
+            named.push((name.clone(), *expected));
+        }
+    }
+    named
 }
 
 fn push_pronoun_finding(
@@ -1124,6 +1260,14 @@ pub fn rhythm_notes(body: &str, style_card: &Value) -> Vec<String> {
             ));
         }
     }
+    if let Some(max) = target("similePer1k", "max") {
+        if metrics.simile_per_1k > max {
+            notes.push(format!(
+                "比喻偏多：每千字 {} 个，风格卡上限 {max} 个",
+                metrics.simile_per_1k
+            ));
+        }
+    }
     if metrics.exclaim_per_1k == 0.0
         && metrics.question_per_1k == 0.0
         && metrics.ellipsis_per_1k == 0.0
@@ -1215,16 +1359,16 @@ fn line_key(line: &str) -> &str {
     line.trim_end_matches(['。', '！', '？', '…', '，', '.', '!', '?'])
 }
 
-/// The whole short lines in quotes (such as “记着。”) of `text`, in speaking
-/// order: two to `SHORT_LINE_CHARS` characters, and not only common words,
-/// so 好 or 是的 never count.
-fn short_lines_in_order(text: &str) -> Vec<&str> {
+/// The whole quoted lines (such as “记着。”) of `text`, in speaking order:
+/// two to `max` characters, and not only common words, so 好 or 是的 never
+/// count.
+fn quoted_lines_in_order(text: &str, max: usize) -> Vec<&str> {
     text.split('“')
         .skip(1)
         .filter_map(|rest| rest.split_once('”').map(|(line, _)| line.trim()))
         .filter(|line| {
             let key = line_key(line);
-            (2..=SHORT_LINE_CHARS).contains(&key.chars().count())
+            (2..=max).contains(&key.chars().count())
                 && key
                     .chars()
                     .any(|c| is_han(c) && !COMMON_CHARACTERS.contains(c))
@@ -1232,8 +1376,8 @@ fn short_lines_in_order(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn short_lines(text: &str) -> BTreeSet<&str> {
-    short_lines_in_order(text).into_iter().collect()
+fn short_lines_in_order(text: &str) -> Vec<&str> {
+    quoted_lines_in_order(text, SHORT_LINE_CHARS)
 }
 
 /// The short exchanges `text` speaks: each line with the line that answers
@@ -1251,11 +1395,92 @@ fn short_exchanges(text: &str) -> BTreeSet<(String, String)> {
 /// below the length the phrase checks look at; round 12: a chapter spoke
 /// the one before's exchanges again).
 pub fn recent_short_lines(history: &[String]) -> Vec<String> {
-    history
-        .first()
+    let Some(latest) = history.first() else {
+        return Vec::new();
+    };
+    // Batch 27: only the line that starts an exchange is avoided. A lone
+    // short line is often a natural reply (“上个月。”), and banning it made
+    // the writer dodge ordinary answers; the question is the part that
+    // repeats.
+    let mut seen = BTreeSet::new();
+    short_lines_in_order(latest)
+        .windows(2)
+        .map(|pair| pair[0].to_string())
+        .filter(|line| seen.insert(line_key(line).to_string()))
+        .collect()
+}
+
+/// How many recent chapters the writer is shown lines and sentences from.
+const RECENT_REUSE_CHAPTERS: usize = 3;
+/// The longest sentence listed: longer ones are passages, not a phrase.
+const RECENT_SENTENCE_CHARS: usize = 60;
+/// How many sentences one chapter contributes, so all the recent chapters
+/// are covered rather than the newest filling the list alone.
+const MAX_SENTENCES_PER_CHAPTER: usize = 6;
+/// How many sentences one chapter's writing is asked to say differently.
+const MAX_RECENT_SENTENCES: usize = 16;
+/// A quoted line this long is distinctive enough to avoid once it has been
+/// spoken in more than one recent chapter.
+const REPEATED_LINE_CHARS: usize = 7;
+
+/// Whole sentences of `COPIED_SENTENCE_CHARACTERS` or more characters the
+/// recent chapters wrote, newest first (batch 28: `repeated_phrases` only
+/// lists phrases already used twice, so a sentence used once in the last
+/// chapter was free to copy; the review then had to rewrite it).
+pub fn recent_sentences(history: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut listed = Vec::new();
+    for text in history.iter().take(RECENT_REUSE_CHAPTERS) {
+        let mut from_chapter = 0;
+        for (start, end) in sentence_spans(text) {
+            let sentence = &text[start..end];
+            if !(COPIED_SENTENCE_CHARACTERS..=RECENT_SENTENCE_CHARS)
+                .contains(&sentence.chars().count())
+            {
+                continue;
+            }
+            // A sentence of dates or names alone teaches the writer nothing.
+            if !sentence
+                .chars()
+                .any(|character| is_han(character) && !COMMON_CHARACTERS.contains(character))
+            {
+                continue;
+            }
+            if seen.insert(sentence.to_owned()) {
+                listed.push(sentence.to_owned());
+                from_chapter += 1;
+                if from_chapter == MAX_SENTENCES_PER_CHAPTER || listed.len() == MAX_RECENT_SENTENCES
+                {
+                    break;
+                }
+            }
+        }
+        if listed.len() == MAX_RECENT_SENTENCES {
+            break;
+        }
+    }
+    listed
+}
+
+/// Quoted lines of two to `REPEATED_LINE_CHARS` characters spoken in more
+/// than one of the recent chapters (the batch 27 acceptance still repeated
+/// 第三个是我自己 and 笔迹对得上 across chapters). A lone natural reply is
+/// left alone; a line that already came back is the writer reusing it.
+pub fn repeated_short_lines(history: &[String]) -> Vec<String> {
+    let mut chapters = BTreeMap::<&str, usize>::new();
+    for text in history.iter().take(RECENT_REUSE_CHAPTERS) {
+        let in_chapter = quoted_lines_in_order(text, REPEATED_LINE_CHARS)
+            .into_iter()
+            .map(line_key)
+            .collect::<BTreeSet<_>>();
+        for line in in_chapter {
+            *chapters.entry(line).or_default() += 1;
+        }
+    }
+    chapters
         .into_iter()
-        .flat_map(|latest| short_lines(latest))
-        .map(ToOwned::to_owned)
+        .filter(|(_, chapters)| *chapters >= 2)
+        .map(|(line, _)| line.to_owned())
         .collect()
 }
 
@@ -1434,8 +1659,8 @@ pub fn opening_threat_finding(plan: &Value, body: &str) -> Option<Value> {
         "opening_threat",
         "HIGH",
         unique_quote_ending_at(body, &spans, 0)?,
-        format!("开头 600 字内没有写出迫近的威胁：{threat}"),
-        "保留这句原文，紧接着用一两句写出这件事和期限（按开头写法：通知、电话或有人当面说出），其余不变",
+        format!("开头 600 字内没有写出开篇压力：{threat}"),
+        "保留这句原文，紧接着用一两句写出这件事和时限（按呈现方式：通知、电话或有人当面说出），其余不变",
     ))
 }
 
@@ -1823,6 +2048,217 @@ pub fn copied_sentence_findings(history: &[String], body: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Batch 47 (ten-chapter review 2026-12-08): how long a passage copied word
+/// for word from a committed chapter must be before it blocks the chapter.
+/// Sentence-level hints already exist; chapter 4 of the review still carried
+/// 1193 characters of chapter 2 because only four short sentences per pass
+/// were listed and nothing checked the whole passage.
+const PRIOR_COPY_SPAN_CHARS: usize = 80;
+/// Batch 47: within one chapter, an exact sentence this long repeated twice
+/// is a stitching defect (the render and the expansion both wrote it).
+const REPEATED_SENTENCE_SPAN_CHARS: usize = 20;
+
+/// The longest passage of `body`, at least `PRIOR_COPY_SPAN_CHARS`, that
+/// already occurs word for word in one of `history`; grown to the full run
+/// so the writer is shown the whole block, not an arbitrary window.
+pub(crate) fn copied_prior_span(history: &[String], body: &str) -> Option<String> {
+    let offsets = body
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(body.len()))
+        .collect::<Vec<_>>();
+    if offsets.len() <= PRIOR_COPY_SPAN_CHARS {
+        return None;
+    }
+    for start_index in 0..offsets.len() - PRIOR_COPY_SPAN_CHARS {
+        let start = offsets[start_index];
+        let mut end_index = start_index + PRIOR_COPY_SPAN_CHARS;
+        let mut end = offsets[end_index];
+        if !history.iter().any(|text| text.contains(&body[start..end])) {
+            continue;
+        }
+        while end_index + 1 < offsets.len() {
+            let longer = &body[start..offsets[end_index + 1]];
+            if history.iter().any(|text| text.contains(longer)) {
+                end_index += 1;
+                end = offsets[end_index];
+            } else {
+                break;
+            }
+        }
+        return Some(body[start..end].to_owned());
+    }
+    None
+}
+
+/// A complete sentence of `body` this long that the chapter has already
+/// written twice: the render and the length expansion wrote it a third
+/// time. Two uses can be a deliberate callback; the third is stitching.
+pub(crate) fn repeated_sentence_span(body: &str) -> Option<String> {
+    sentence_spans(body).iter().find_map(|&(start, end)| {
+        let sentence = &body[start..end];
+        (sentence.chars().count() >= REPEATED_SENTENCE_SPAN_CHARS
+            && body[..start].matches(sentence).count() + 1 >= REPEATED_SENTENCE_TIMES)
+            .then(|| sentence.to_owned())
+    })
+}
+
+/// Batch 47: the copied passage as one rewrite finding, so the existing
+/// rewrite pass is told exactly which block to write anew.
+pub fn copied_span_findings(history: &[String], body: &str) -> Vec<Value> {
+    copied_prior_span(history, body)
+        .map(|span| {
+            vec![rule_finding(
+                "copied_passage",
+                "HIGH",
+                &span,
+                "这一段和已提交的前章大段一字不差，读者会认出是旧内容".into(),
+                "整段改写成本章的新行动或新后果，不要保留原来的句子顺序和措辞",
+            )]
+        })
+        .unwrap_or_default()
+}
+
+/// Batch 47 (owner decision 2026-12-08): one malformed advisory item must
+/// not discard the whole continuity reply. The ten-chapter review lost the
+/// review of chapters 4, 6, 8 and 9 because a single extra or missing
+/// property failed the spec; the rules say to keep the parts that verify.
+/// Rebuild the reply from the fields the spec knows, drop items that still
+/// fail on their own, and return it only when the result is valid.
+pub(crate) fn salvage_continuity_payload(capability: &str, raw: &Value) -> Option<Value> {
+    let (required, fields): (&[&str], &[&str]) = match capability {
+        "CHECK_CONTINUITY" => (
+            &["contradictions", "catchphrases"],
+            &[
+                "contradictions",
+                "narrativeIssues",
+                "catchphrases",
+                "motifs",
+            ],
+        ),
+        "CONFIRM_NARRATIVE_CONTINUITY" => (
+            &["narrativeIssues"],
+            &["narrativeIssues", "dismissedCandidates"],
+        ),
+        _ => return None,
+    };
+    let object = raw.as_object()?;
+    if !fields.iter().any(|field| object.contains_key(*field)) {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    let mut had_items = false;
+    let mut any_kept = false;
+    for field in fields {
+        let mut kept = Vec::new();
+        for item in raw
+            .get(*field)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            had_items = true;
+            let Some(cleaned) = clean_continuity_item(field, item) else {
+                continue;
+            };
+            if continuity_item_alone(capability, required, fields, field, &cleaned) {
+                kept.push(cleaned);
+            } else if *field == "narrativeIssues" {
+                // A hardEvidence block the model got wrong (an extra
+                // `subject`, a missing outcome) still leaves a usable
+                // candidate: keep the item without it.
+                let mut without = cleaned.clone();
+                if let Some(object) = without.as_object_mut() {
+                    object.remove("hardEvidence");
+                }
+                if continuity_item_alone(capability, required, fields, field, &without) {
+                    kept.push(without);
+                }
+            }
+        }
+        any_kept |= !kept.is_empty();
+        out.insert((*field).into(), json!(kept));
+    }
+    // Nothing the model meant to report survived: the reply is not a clean
+    // "no issues", so it must still fail instead of quietly passing.
+    if had_items && !any_kept {
+        return None;
+    }
+    let candidate = Value::Object(out);
+    crate::model_output::check(capability, &candidate)
+        .ok()
+        .map(|()| candidate)
+}
+
+/// The fields a spec item may carry, in each continuity reply.
+fn clean_continuity_item(field: &str, item: &Value) -> Option<Value> {
+    fn pick(item: &Value, keys: &[&str]) -> Value {
+        let mut object = serde_json::Map::new();
+        for key in keys {
+            if let Some(value) = item.get(*key) {
+                object.insert((*key).into(), value.clone());
+            }
+        }
+        Value::Object(object)
+    }
+    match field {
+        "catchphrases" | "motifs" => item.as_str().map(|text| json!(text)),
+        "contradictions" => Some(pick(
+            item,
+            &["sentence", "fact", "conflict", "impossibleTogether"],
+        )),
+        "narrativeIssues" => {
+            let mut object = pick(
+                item,
+                &[
+                    "sentence",
+                    "chapter",
+                    "priorSentence",
+                    "currentQuote",
+                    "priorQuote",
+                    "kind",
+                    "reason",
+                ],
+            );
+            if let Some(hard) = item.get("hardEvidence") {
+                object["hardEvidence"] = pick(
+                    hard,
+                    &[
+                        "relation",
+                        "replays",
+                        "priorOutcome",
+                        "currentOutcome",
+                        "subject",
+                    ],
+                );
+            }
+            Some(object)
+        }
+        "dismissedCandidates" => Some(pick(
+            item,
+            &["number", "relation", "currentQuote", "earlierQuote"],
+        )),
+        _ => None,
+    }
+}
+
+/// Whether one rebuilt item passes the spec on its own, with every other
+/// list empty.
+fn continuity_item_alone(
+    capability: &str,
+    required: &[&str],
+    fields: &[&str],
+    field: &str,
+    item: &Value,
+) -> bool {
+    let mut probe = serde_json::Map::new();
+    for name in required.iter().copied().chain(fields.iter().copied()) {
+        probe.insert(name.into(), json!([]));
+    }
+    probe.insert(field.into(), json!([item]));
+    crate::model_output::check(capability, &Value::Object(probe)).is_ok()
+}
+
 /// How many appearance regressions one chapter's reminder lists.
 const MAX_APPEARANCE_REGRESSIONS: usize = 5;
 
@@ -1999,30 +2435,38 @@ fn longest_common_han_run(a: &str, b: &str) -> Vec<char> {
     a[best.1 - best.0..best.1].to_vec()
 }
 
-/// All that follows 迫近的威胁 in chapter 1's first scene.
+/// All that follows the opening-pressure marker in chapter 1's first scene.
+/// Batch 36 reads the neutral marker first and the pre-36 wording second.
 fn threat_as_planned(plan: &Value) -> Option<&str> {
-    let (_, threat) = plan
+    let conflict = plan
         .pointer("/craft/scenes/0/conflict")
-        .and_then(Value::as_str)?
-        .split_once(crate::craft_plan::OPENING_THREAT_MARK)?;
-    Some(threat)
+        .and_then(Value::as_str)?;
+    conflict
+        .split_once(crate::craft_plan::OPENING_THREAT_MARK)
+        .or_else(|| conflict.split_once(crate::craft_plan::LEGACY_OPENING_THREAT_MARK))
+        .map(|(_, threat)| threat)
 }
 
-/// Chapter 1's planned threat: the event and its deadline that follow
-/// 迫近的威胁 in its first scene, without how the opening shows it (whose
-/// props alone would not show the threat).
+/// Chapter 1's planned pressure: the event and its deadline that follow the
+/// opening-pressure marker in its first scene, without how the opening shows
+/// it (whose props alone would not show the pressure).
 fn planned_threat(plan: &Value) -> Option<String> {
     let threat = threat_as_planned(plan)?;
     let threat = threat
         .split_once(crate::craft_plan::THREAT_ON_PAGE)
+        .or_else(|| threat.split_once(crate::craft_plan::LEGACY_THREAT_ON_PAGE))
         .map_or(threat, |(before, _)| before);
-    Some(threat.replace(crate::craft_plan::THREAT_DEADLINE, ""))
+    Some(
+        threat
+            .replace(crate::craft_plan::THREAT_DEADLINE, "")
+            .replace(crate::craft_plan::LEGACY_THREAT_DEADLINE, ""),
+    )
 }
 
-/// QC-1.2: whether chapter 1's planned threat (the first scene's
-/// 迫近的威胁) shows within the first `OPENING_THREAT_WITHIN` characters of
+/// QC-1.2: whether chapter 1's planned pressure (the first scene's opening
+/// marker) shows within the first `OPENING_THREAT_WITHIN` characters of
 /// `body`, the place the writer is told to put it: at least `THREAT_PAIRS`
-/// telling character pairs of it are there. Without a planned threat there
+/// telling character pairs of it are there. Without a planned pressure there
 /// is nothing to check.
 pub fn opening_threat_on_page(plan: &Value, body: &str) -> bool {
     const THREAT_PAIRS: usize = 3;
@@ -2159,6 +2603,74 @@ pub fn ending_repetition_findings(bodies: &[String], body: &str) -> Vec<Value> {
         })
         .into_iter()
         .collect()
+}
+
+/// Batch 37: a paragraph that is only an ordinal ("第二次。") is generation
+/// residue, not prose; the reader sees the counter instead of the story.
+pub fn ordinal_residue_findings(body: &str) -> Vec<Value> {
+    const ORDINAL_CHARS: &str = "零一二三四五六七八九十百两";
+    body.split('\n')
+        .map(str::trim)
+        .filter(|paragraph| {
+            let text = paragraph.trim_end_matches(['。', '！', '？', '…', ' ']);
+            let Some(rest) = text.strip_prefix('第') else {
+                return false;
+            };
+            let Some(rest) = rest
+                .strip_suffix('次')
+                .or_else(|| rest.strip_suffix('回'))
+                .or_else(|| rest.strip_suffix('遍'))
+            else {
+                return false;
+            };
+            !rest.is_empty() && rest.chars().all(|c| ORDINAL_CHARS.contains(c))
+        })
+        .take(2)
+        .map(|paragraph| {
+            rule_finding(
+                "ordinal_residue",
+                "MEDIUM",
+                paragraph.trim(),
+                "这一行只有一个次序词，像是生成过程留下的计数残渣".into(),
+                "删掉这一行，或把它并回上一段，把第几次写进具体动作里",
+            )
+        })
+        .collect()
+}
+
+/// Batch 37: chapters in a row closed on a simile ("……像有人替他把门关好了").
+/// The images differ, so the sentence-level ending check misses the template.
+pub fn template_ending_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+    const TEMPLATE_ENDING_WINDOW: usize = 5;
+    const TEMPLATE_ENDING_MIN: usize = 3;
+    let spans = sentence_spans(body);
+    let Some(&(start, end)) = spans.last() else {
+        return Vec::new();
+    };
+    let closing = &body[start..end];
+    if !closing.contains('像') || closing.chars().count() > 60 {
+        return Vec::new();
+    }
+    let window = prior_bodies.len().min(TEMPLATE_ENDING_WINDOW);
+    let earlier = prior_bodies
+        .iter()
+        .take(TEMPLATE_ENDING_WINDOW)
+        .filter(|prior| {
+            sentence_spans(prior)
+                .last()
+                .is_some_and(|&(start, end)| prior[start..end].contains('像'))
+        })
+        .count();
+    if earlier < TEMPLATE_ENDING_MIN {
+        return Vec::new();
+    }
+    vec![rule_finding(
+        "template_ending",
+        "MEDIUM",
+        closing,
+        format!("最近 {window} 章里有 {earlier} 章用带「像」的比喻句收尾，这一章又是同一种收法"),
+        "换一个收尾方式：用一个动作、物件或一句对白停住，不要再用比喻句作结",
+    )]
 }
 
 /// QC-1.4: each sentence using one of `catchphrases` after the chapter's
@@ -2445,6 +2957,1527 @@ pub fn number_time_findings(bible: &str, plan: &Value, body: &str) -> Vec<Value>
         }
     }
     findings
+}
+
+/// Batch 38: the chapter restates an established count with another number
+/// ("默念八个字" becoming "默念十个字"). The shared two-character context and
+/// the same unit keep this from matching an unrelated count; it only feeds
+/// the rewrite, never blocks the chapter.
+pub fn established_count_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    let established = crate::advisory_diagnostics::established_count_facts(prior_bodies);
+    if established.is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    let mut reported: Vec<String> = Vec::new();
+    for (start, end) in sentence_spans(body) {
+        let sentence = body[start..end].trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        for (value, _number, unit, context) in crate::advisory_diagnostics::count_phrases(sentence)
+        {
+            // Ordinals ("第一次") easily describe different occurrences of the
+            // same action; only counted quantities are compared.
+            if unit == "次" || value.starts_with('第') {
+                continue;
+            }
+            let Some(prior) = established.iter().find(|item| {
+                item["unit"].as_str() == Some(unit.as_str())
+                    && item["context"].as_str() == Some(context.as_str())
+                    && item["value"].as_str() != Some(value.as_str())
+            }) else {
+                continue;
+            };
+            if reported.contains(&value) {
+                continue;
+            }
+            let prior_value = prior["value"].as_str().unwrap_or_default().to_owned();
+            reported.push(value.clone());
+            findings.push(rule_finding(
+                "established_count_changed",
+                "MEDIUM",
+                sentence,
+                format!("前文已经写定「{prior_value}」，这里写成了「{value}」"),
+                "沿用前文的数量；如果数量确实变了，写清是什么让数量改变",
+            ));
+            if findings.len() >= MAX {
+                return findings;
+            }
+        }
+    }
+    findings
+}
+
+/// Batch 38: the chapter states an absolute date differently from a
+/// committed chapter that describes it with the same preceding words. The
+/// shared context keeps two unrelated dates apart; it only feeds the
+/// rewrite.
+pub fn established_date_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    let established = crate::advisory_diagnostics::established_date_facts(prior_bodies);
+    if established.is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    let mut reported: Vec<String> = Vec::new();
+    for (start, end) in sentence_spans(body) {
+        let sentence = body[start..end].trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        for (value, context) in crate::advisory_diagnostics::date_phrases(sentence) {
+            let Some(prior) = established.iter().find(|item| {
+                item["context"].as_str() == Some(context.as_str())
+                    && item["value"].as_str() != Some(value.as_str())
+            }) else {
+                continue;
+            };
+            if reported.contains(&value) {
+                continue;
+            }
+            let prior_value = prior["value"].as_str().unwrap_or_default().to_owned();
+            reported.push(value.clone());
+            findings.push(rule_finding(
+                "established_date_changed",
+                "MEDIUM",
+                sentence,
+                format!("前文已经写定日期「{prior_value}」，这里写成了「{value}」"),
+                "沿用前文已经写定的日期；如果日期确实不同，写清是另一件事的日期",
+            ));
+            if findings.len() >= MAX {
+                return findings;
+            }
+        }
+    }
+    findings
+}
+
+/// Batch 38: a count word next to a quotation must match the quotation's
+/// own length ("这八个字" naming 「九七年八月」, five characters). Only the
+/// count words that sit beside the quote are read; it feeds the rewrite.
+pub fn quoted_count_findings(body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    let spans = sentence_spans(body);
+    let mut findings = Vec::new();
+    let counted = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace() && !is_punctuation(*c))
+            .count()
+    };
+    for (index, (start, end)) in spans.iter().enumerate() {
+        let sentence = body[*start..*end].trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        let quotes = quote_pairs(sentence);
+        // The count word beside one quotation.
+        for &(open, close) in &quotes {
+            let quoted = &sentence[open + '“'.len_utf8()..close];
+            let count = counted(quoted);
+            if count < 2 {
+                continue;
+            }
+            let before = sentence[..open].chars().rev().take(12).collect::<String>();
+            let after = sentence[close + '”'.len_utf8()..]
+                .chars()
+                .take(12)
+                .collect::<String>();
+            let Some(expected) = count_word_in(&before).or_else(|| count_word_in(&after)) else {
+                continue;
+            };
+            if expected == count {
+                continue;
+            }
+            findings.push(rule_finding(
+                "quoted_count_mismatch",
+                "MEDIUM",
+                sentence,
+                format!("这里写「{expected}个字」，但引号里是「{quoted}」，共 {count} 个字"),
+                "按引号里的实际字数改写计数，或换成不写具体字数的说法",
+            ));
+            if findings.len() >= MAX {
+                return findings;
+            }
+        }
+        // A count that names a list of quotations ("第一块：“癸未冬至”……九个字").
+        if !quotes.is_empty() || index == 0 {
+            continue;
+        }
+        let Some(expected) = count_word_in(sentence) else {
+            continue;
+        };
+        let previous = body[spans[index - 1].0..spans[index - 1].1].trim();
+        if quote_pairs(previous).is_empty() {
+            continue;
+        }
+        let from = index.saturating_sub(3);
+        let mut quoted: Vec<&str> = Vec::new();
+        let mut enumerated = false;
+        for (span_start, span_end) in &spans[from..index] {
+            let part = &body[*span_start..*span_end];
+            if part.contains("第一") || part.contains("其一") || part.contains('、') {
+                enumerated = true;
+            }
+            for (open, close) in quote_pairs(part) {
+                quoted.push(&part[open + '“'.len_utf8()..close]);
+            }
+        }
+        if !enumerated || !(2..=4).contains(&quoted.len()) {
+            continue;
+        }
+        let total = quoted.iter().map(|part| counted(part)).sum::<usize>();
+        if total == expected {
+            continue;
+        }
+        findings.push(rule_finding(
+            "quoted_count_mismatch",
+            "MEDIUM",
+            sentence,
+            format!(
+                "这里写「{expected}个字」，但前面列出的「{}」共 {total} 个字",
+                quoted.join("、")
+            ),
+            "按引号里的实际字数改写计数，或换成不写具体字数的说法",
+        ));
+        if findings.len() >= MAX {
+            return findings;
+        }
+    }
+    findings
+}
+
+fn quote_pairs(text: &str) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    let mut open = None;
+    for (index, character) in text.char_indices() {
+        if character == '“' {
+            open = Some(index);
+        } else if character == '”' {
+            if let Some(start) = open.take() {
+                pairs.push((start, index));
+            }
+        }
+    }
+    pairs
+}
+
+fn count_word_in(text: &str) -> Option<usize> {
+    for (at, _) in text.match_indices("个字") {
+        let digits = text[..at]
+            .chars()
+            .rev()
+            .take_while(|c| is_numeral(*c))
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>();
+        if let Some(number) = crate::advisory_diagnostics::parse_number(&digits) {
+            return Some(number);
+        }
+    }
+    None
+}
+
+fn is_punctuation(c: char) -> bool {
+    "，。！？；：、“”‘’（）《》〈〉【】…—,.!?;:\"'()[]{}".contains(c)
+}
+
+/// Batch 38: the opening paragraph must answer the previous ending's
+/// question, sound or action, or make an explicit jump with a time phrase.
+/// It only feeds the rewrite; a shared telling pair or any explicit time
+/// phrase is enough to leave the chapter alone.
+pub fn first_paragraph_findings(prior_ending: &str, body: &str) -> Vec<Value> {
+    const OPENING_TRANSITIONS: [&str; 24] = [
+        "第二天",
+        "第二日",
+        "次日",
+        "翌日",
+        "第三天",
+        "第三日",
+        "两天后",
+        "两日后",
+        "三天后",
+        "三日后",
+        "几天后",
+        "数日后",
+        "半个月后",
+        "一个月后",
+        "当晚",
+        "深夜",
+        "凌晨",
+        "清晨",
+        "天没亮",
+        "天亮前",
+        "天亮",
+        "黄昏",
+        "回到",
+        "与此同时",
+    ];
+    let prior_ending = prior_ending.trim();
+    if prior_ending.is_empty() {
+        return Vec::new();
+    }
+    let Some(first) = body
+        .split('\n')
+        .map(str::trim)
+        .find(|paragraph| !paragraph.is_empty())
+    else {
+        return Vec::new();
+    };
+    if OPENING_TRANSITIONS
+        .iter()
+        .any(|phrase| first.contains(phrase))
+        || pairs_overlap(&telling_pairs(first), &telling_pairs(prior_ending), 1)
+    {
+        return Vec::new();
+    }
+    vec![rule_finding(
+        "first_paragraph_ignores_ending",
+        "MEDIUM",
+        first,
+        "第一段既没有回应上一章结尾留下的问题、声音或动作，也没有用明确的时间短语换场".to_string(),
+        "让第一段接住上一章结尾，或用“第二天”“三天后”“回到……”这类明确时间短语换场",
+    )]
+}
+
+/// Batch 39: the permanent features that identify one body — a prosthetic
+/// leg, a missing finger, an eye patch. A feature is never a tool: tools are
+/// handed between people and would only add noise.
+const PERSONAL_FEATURES: [&str; 17] = [
+    "假腿", "假肢", "义肢", "木腿", "铁腿", "钢腿", "断指", "断臂", "独臂", "残臂", "瞎眼", "独眼",
+    "假眼", "义眼", "眼罩", "铁钩", "钩手",
+];
+/// A feature named with one of these is being handed over, so the sentence
+/// no longer attributes it to the person it mentions.
+const FEATURE_TRANSFERS: [&str; 12] = [
+    "递给", "交给", "还给", "塞给", "借给", "送给", "转交", "递回", "交回", "接过", "拿走", "夺过",
+];
+/// Body motions that make a feature the subject of a sentence ("假腿磕在石
+/// 阶上"), rather than a detail someone looks at or uses as an object.
+const FEATURE_ACTIONS: [&str; 24] = [
+    "磕", "碰", "迈", "抬", "站", "走", "蹲", "跪", "踩", "跺", "伸", "弯", "搁", "横", "夹", "撑",
+    "颤", "抖", "响", "蹬", "踢", "挪", "拖", "晃",
+];
+
+fn bible_person_entries(bible: &Value) -> impl Iterator<Item = &Value> {
+    std::iter::once(&bible["protagonist"])
+        .chain(std::iter::once(&bible["antagonist"]))
+        .chain(bible["cast"].as_array().into_iter().flatten())
+}
+
+/// Whether a clause opens with `feature` and then a body motion, so the
+/// sentence stages the feature as the body's own: "假腿磕在石阶上".
+fn feature_opens_an_action(text: &str, feature: &str) -> bool {
+    text.split(['，', ',', '；', ';', '：', ':'])
+        .map(str::trim)
+        .any(|clause| {
+            let Some(rest) = clause.strip_prefix(feature) else {
+                return false;
+            };
+            FEATURE_ACTIONS
+                .iter()
+                .any(|action| rest.starts_with(*action))
+        })
+}
+
+/// Batch 39: a permanent personal feature belongs to one person. When a
+/// chapter writes it in a sentence naming someone else, or right after
+/// someone else leaves — "哑伯已经走了。假腿磕在石阶上" — the feature is
+/// attributed to the wrong body. Only owners the bible or committed chapters
+/// establish with one clear name are judged; a feature claimed by two people
+/// is ambiguous and left alone. It only feeds the rewrite.
+pub fn character_prop_findings(prior_bodies: &[String], body: &str, bible: &Value) -> Vec<Value> {
+    const MAX: usize = 2;
+    let people = bible_people(bible);
+    if people.is_empty() {
+        return Vec::new();
+    }
+    let mut owners: Vec<(String, String)> = Vec::new();
+    for feature in PERSONAL_FEATURES {
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        for person in bible_person_entries(bible) {
+            let name = person["name"].as_str().unwrap_or_default();
+            if name.is_empty() || !people.iter().any(|(known, _)| known == name) {
+                continue;
+            }
+            let mut texts = Vec::new();
+            collect_strings(person, &mut texts);
+            if texts.iter().any(|text| text.contains(feature)) {
+                found.insert(name.to_owned());
+            }
+        }
+        if found.is_empty() {
+            for prior in prior_bodies {
+                for (start, end) in sentence_spans(prior) {
+                    let outside = outside_quotes(&prior[start..end]);
+                    if !outside.contains(feature) {
+                        continue;
+                    }
+                    let named = distinct_names(&outside, &people);
+                    if named.len() == 1 {
+                        found.insert(named[0].0.clone());
+                    }
+                }
+            }
+        }
+        if found.len() == 1 {
+            owners.push((
+                feature.to_string(),
+                found.into_iter().next().unwrap_or_default(),
+            ));
+        }
+    }
+    if owners.is_empty() {
+        return Vec::new();
+    }
+    let mut findings: Vec<Value> = Vec::new();
+    for paragraph in body.split('\n') {
+        let spans = sentence_spans(paragraph);
+        for (index, &(start, end)) in spans.iter().enumerate() {
+            let sentence = &paragraph[start..end];
+            let outside = outside_quotes(sentence);
+            let named = distinct_names(&outside, &people);
+            for (feature, owner) in &owners {
+                if !outside.contains(feature)
+                    || FEATURE_TRANSFERS.iter().any(|verb| outside.contains(*verb))
+                {
+                    continue;
+                }
+                let wrong = if named.len() == 1 && &named[0].0 != owner {
+                    let wrong = named[0].0.clone();
+                    let possessive = format!("{wrong}的{feature}");
+                    (outside.contains(&possessive) || feature_opens_an_action(&outside, feature))
+                        .then_some(wrong)
+                } else if named.is_empty() && feature_opens_an_action(&outside, feature) {
+                    index.checked_sub(1).and_then(|previous| {
+                        let (from, to) = spans[previous];
+                        let earlier =
+                            distinct_names(&outside_quotes(&paragraph[from..to]), &people);
+                        (earlier.len() == 1 && &earlier[0].0 != owner).then(|| earlier[0].0.clone())
+                    })
+                } else {
+                    None
+                };
+                let Some(wrong) = wrong else {
+                    continue;
+                };
+                if findings.iter().any(|finding| finding["quote"] == sentence) {
+                    continue;
+                }
+                findings.push(rule_finding(
+                    "character_prop_mismatch",
+                    "MEDIUM",
+                    sentence,
+                    format!("前文里「{feature}」是{owner}的，这里紧接在{wrong}之后，读起来成了{wrong}的"),
+                    format!("写清是{owner}的{feature}，或把这段动作换回{owner}").as_str(),
+                ));
+                if findings.len() >= MAX {
+                    return findings;
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// Batch 39: a relative time the committed chapters already tied to a
+/// concrete word, restated with another year count ("十年前那个雨夜" becoming
+/// "三十年前那个雨夜"). The shared context keeps unrelated times apart; it
+/// only feeds the rewrite.
+pub fn relative_time_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    let established = crate::advisory_diagnostics::relative_time_facts(prior_bodies);
+    let mut findings: Vec<Value> = Vec::new();
+    let mut reported: Vec<String> = Vec::new();
+    let mut local: Vec<(String, String)> = Vec::new();
+    for (start, end) in sentence_spans(body) {
+        let sentence = body[start..end].trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        for (value, contexts) in crate::advisory_diagnostics::relative_time_phrases(sentence) {
+            let mut conflict: Option<(String, &'static str, String)> = None;
+            for context in &contexts {
+                if let Some(fact) = established.iter().find(|fact| {
+                    fact["context"].as_str() == Some(context.as_str())
+                        && fact["value"].as_str() != Some(value.as_str())
+                }) {
+                    conflict = Some((
+                        fact["value"].as_str().unwrap_or_default().to_owned(),
+                        "前文",
+                        context.clone(),
+                    ));
+                    break;
+                }
+                if let Some((_, earlier)) = local
+                    .iter()
+                    .find(|(known, earlier)| known == context && earlier != &value)
+                {
+                    conflict = Some((earlier.clone(), "本章前面", context.clone()));
+                    break;
+                }
+            }
+            for context in contexts {
+                if !local.iter().any(|(known, _)| known == &context) {
+                    local.push((context, value.clone()));
+                }
+            }
+            let Some((previous, source, context)) = conflict else {
+                continue;
+            };
+            if reported.contains(&value) {
+                continue;
+            }
+            reported.push(value.clone());
+            findings.push(rule_finding(
+                "relative_time_changed",
+                "MEDIUM",
+                sentence,
+                format!("{source}把「{context}」写成「{previous}」，这里改成了「{value}」"),
+                "沿用一个年数；如果确是另一件事，写清它换了一个具体的参照物",
+            ));
+            if findings.len() >= MAX {
+                return findings;
+            }
+        }
+    }
+    findings
+}
+
+/// Batch 39: one address written two ways across the book ("师父/师傅"). The
+/// variant the committed chapters use is the book's; a chapter that switches
+/// to the other one is sent to the rewrite.
+pub fn honorific_variant_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    const PAIRS: [(&str, &str); 1] = [("师父", "师傅")];
+    let mut findings: Vec<Value> = Vec::new();
+    for (first, second) in PAIRS {
+        let prior_first = prior_bodies
+            .iter()
+            .map(|text| text.matches(first).count())
+            .sum::<usize>();
+        let prior_second = prior_bodies
+            .iter()
+            .map(|text| text.matches(second).count())
+            .sum::<usize>();
+        let current_first = body.matches(first).count();
+        let current_second = body.matches(second).count();
+        let total_first = prior_first + current_first;
+        let total_second = prior_second + current_second;
+        let (dominant, minority, dominant_total, minority_current, prior_dominant) =
+            if total_first >= total_second {
+                (
+                    first,
+                    second,
+                    total_first,
+                    current_second,
+                    prior_first >= prior_second,
+                )
+            } else {
+                (
+                    second,
+                    first,
+                    total_second,
+                    current_first,
+                    prior_second >= prior_first,
+                )
+            };
+        if minority_current == 0 {
+            continue;
+        }
+        let minority_total = total_first + total_second - dominant_total;
+        if dominant_total < 2 || dominant_total < 2 * minority_total || !prior_dominant {
+            continue;
+        }
+        for (start, end) in sentence_spans(body) {
+            let sentence = body[start..end].trim();
+            if sentence.is_empty() || !sentence.contains(minority) {
+                continue;
+            }
+            if findings.iter().any(|finding| finding["quote"] == sentence) {
+                continue;
+            }
+            findings.push(rule_finding(
+                "honorific_variant",
+                "MEDIUM",
+                sentence,
+                format!("这本书一直写「{dominant}」，这一句写成了「{minority}」"),
+                format!("统一成「{dominant}」").as_str(),
+            ));
+            if findings.len() >= MAX {
+                return findings;
+            }
+        }
+    }
+    findings
+}
+
+/// The verbs that mark a countable event next to the object an ordinal names
+/// ("烧第三回香", "抄第二遍经").
+const ORDINAL_VERBS: [char; 19] = [
+    '烧', '燃', '点', '焚', '上', '敬', '续', '插', '供', '添', '引', '抄', '写', '念', '诵', '读',
+    '敲', '推', '撬',
+];
+/// A function word after a verb is not the object of a countable event.
+const ORDINAL_OBJECT_STOPS: [char; 20] = [
+    '来', '去', '了', '着', '过', '的', '地', '得', '到', '在', '上', '下', '里', '中', '他', '她',
+    '它', '我', '你', '人',
+];
+
+/// The ordinals that name a countable event in one sentence, as
+/// `(ordinal, object, verb)`. Only "V第N回O" and "第N次VO" are read, so a
+/// recitation count followed by punctuation ("第三遍，") is not an event.
+fn ordinal_actions(sentence: &str) -> Vec<(usize, String, char)> {
+    let chars = sentence.chars().collect::<Vec<_>>();
+    let mut found = Vec::new();
+    for (index, character) in chars.iter().enumerate() {
+        if *character != '第' {
+            continue;
+        }
+        let mut end = index + 1;
+        while end < chars.len() && is_numeral(chars[end]) {
+            end += 1;
+        }
+        if end == index + 1 {
+            continue;
+        }
+        let Some(classifier) = chars.get(end).copied() else {
+            continue;
+        };
+        if !"次回遍趟".contains(classifier) {
+            continue;
+        }
+        let number = chars[index + 1..end].iter().collect::<String>();
+        let Some(ordinal) = crate::advisory_diagnostics::parse_number(&number) else {
+            continue;
+        };
+        if ordinal <= 1 {
+            continue;
+        }
+        let after = end + 1;
+        let (verb, object_start) = if index > 0 && ORDINAL_VERBS.contains(&chars[index - 1]) {
+            (chars[index - 1], after)
+        } else if chars
+            .get(after)
+            .is_some_and(|character| ORDINAL_VERBS.contains(character))
+        {
+            (chars[after], after + 1)
+        } else {
+            continue;
+        };
+        let object = chars[object_start..]
+            .iter()
+            .take_while(|character| is_han(**character))
+            .take(2)
+            .collect::<String>();
+        if object.is_empty()
+            || ORDINAL_OBJECT_STOPS.contains(&object.chars().next().unwrap_or_default())
+        {
+            continue;
+        }
+        found.push((ordinal, object, verb));
+    }
+    found
+}
+
+/// How many clauses in `texts` stage the event `verb` + `object`.
+fn count_action_clauses(texts: &[String], verb: char, object: &str) -> usize {
+    let mut count = 0;
+    for text in texts {
+        for sentence in sentences(text) {
+            for clause in sentence.split([
+                '，', '。', '；', '！', '？', '、', '：', ',', ';', ':', '!', '?',
+            ]) {
+                if clause.contains(verb) && clause.contains(object) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Batch 39: an ordinal that understates how often the chapter and the
+/// committed chapters already staged the same event — "你等我烧第三回香"
+/// after the incense has burned more than three times. One extra mention is
+/// tolerated because "烧剩的香" is a state, not another burn. It only feeds
+/// the rewrite.
+pub fn ordinal_drift_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    let mut texts = prior_bodies.to_vec();
+    texts.push(body.to_owned());
+    let mut findings: Vec<Value> = Vec::new();
+    let mut reported: Vec<(usize, String, char)> = Vec::new();
+    for (start, end) in sentence_spans(body) {
+        let sentence = body[start..end].trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        for (ordinal, object, verb) in ordinal_actions(sentence) {
+            if reported.contains(&(ordinal, object.clone(), verb)) {
+                continue;
+            }
+            let actual = count_action_clauses(&texts, verb, &object);
+            if actual <= ordinal + 1 {
+                continue;
+            }
+            reported.push((ordinal, object.clone(), verb));
+            findings.push(rule_finding(
+                "ordinal_drift",
+                "MEDIUM",
+                sentence,
+                format!("这里写第{ordinal}回「{verb}{object}」，但前后文已经写到 {actual} 次"),
+                "按实际发生的次数改写序数，或删掉序数只写这一次动作",
+            ));
+            if findings.len() >= MAX {
+                return findings;
+            }
+        }
+    }
+    findings
+}
+
+/// Batch 40: the perception verbs a viewpoint sentence opens with. A
+/// sentence that starts with the other gender's pronoun and one of these
+/// verbs has switched into another person's head mid-paragraph.
+const VIEWPOINT_VERBS: [&str; 11] = [
+    "记得",
+    "想起",
+    "知道",
+    "看见",
+    "听见",
+    "觉得",
+    "明白",
+    "认得",
+    "猜到",
+    "感到",
+    "意识到",
+];
+
+/// Batch 40: a paragraph is in the viewpoint of the first person it names.
+/// A later sentence that opens with the other pronoun and a perception verb,
+/// and names that other person only after the pronoun ("她记得……柳穗还咳了
+/// 两声"), has slipped into that person's head without a scene change. It only
+/// feeds the rewrite.
+pub fn pov_pronoun_findings(bible: &Value, body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    let people = bible_people(bible);
+    if people.is_empty() {
+        return Vec::new();
+    }
+    let mut findings: Vec<Value> = Vec::new();
+    for paragraph in body.split('\n') {
+        let spans = sentence_spans(paragraph);
+        let Some(lead) = spans.iter().find_map(|&(start, end)| {
+            distinct_names(&outside_quotes(&paragraph[start..end]), &people)
+                .into_iter()
+                .next()
+        }) else {
+            continue;
+        };
+        for (index, &(start, end)) in spans.iter().enumerate() {
+            if index == 0 || findings.len() >= MAX {
+                continue;
+            }
+            let sentence = paragraph[start..end].trim();
+            let outside = outside_quotes(sentence);
+            let chars = outside.chars().collect::<Vec<_>>();
+            let Some(&pronoun) = chars.first() else {
+                continue;
+            };
+            if !matches!(pronoun, '他' | '她') || pronoun == lead.1 {
+                continue;
+            }
+            let tail = chars[1..].iter().collect::<String>();
+            let Some(verb) = VIEWPOINT_VERBS.iter().find(|verb| tail.starts_with(**verb)) else {
+                continue;
+            };
+            // A person of that gender already named in the paragraph is a
+            // legitimate referent; the slip is when the name only comes later.
+            let earlier = spans[..index]
+                .iter()
+                .map(|&(from, to)| outside_quotes(&paragraph[from..to]))
+                .collect::<String>();
+            if distinct_names(&earlier, &people)
+                .iter()
+                .any(|(_, gender)| *gender == pronoun)
+            {
+                continue;
+            }
+            let Some((name, _)) = distinct_names(&outside, &people)
+                .into_iter()
+                .find(|(_, gender)| *gender == pronoun)
+            else {
+                continue;
+            };
+            if findings
+                .iter()
+                .any(|finding| finding["quote"].as_str() == Some(sentence))
+            {
+                continue;
+            }
+            findings.push(rule_finding(
+                "pov_pronoun_shift",
+                "MEDIUM",
+                sentence,
+                format!(
+                    "这一段先写{}，这一句却用「{pronoun}{verb}」写{name}的感知，视角从{}跳到了{name}",
+                    lead.0, lead.0
+                ),
+                format!(
+                    "若仍是{}的视角，改成「{}{verb}」或直接写{}；若确实换视角，另起一段写清",
+                    lead.0, lead.1, lead.0
+                )
+                .as_str(),
+            ));
+        }
+    }
+    findings
+}
+
+/// The martial-school addresses that name a specific person. A book-time
+/// first use with nobody named beside it is a dangling address.
+const ADDRESS_TERMS: [&str; 10] = [
+    "师叔", "师伯", "师姑", "师祖", "师娘", "师母", "师兄", "师姐", "师弟", "师妹",
+];
+
+/// Batch 40: an address that neither the bible nor a committed chapter has
+/// introduced, in a sentence that names nobody, is sent to the rewrite so the
+/// speaker either names the person or drops the address. It only feeds the
+/// rewrite.
+pub fn dangling_address_findings(bible: &Value, prior_bodies: &[String], body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    let mut bible_texts = Vec::new();
+    collect_strings(bible, &mut bible_texts);
+    let prior_text = prior_bodies.join("\n");
+    let established = ADDRESS_TERMS
+        .iter()
+        .copied()
+        .filter(|term| {
+            bible_texts.iter().any(|text| text.contains(term)) || prior_text.contains(term)
+        })
+        .collect::<Vec<_>>();
+    let names = bible_names(bible);
+    let mut findings: Vec<Value> = Vec::new();
+    let mut offset = 0usize;
+    for paragraph in body.split('\n') {
+        let spans = sentence_spans(paragraph);
+        // A name in an earlier sentence of the same paragraph binds the
+        // address; "沈砚。守阁人，他师兄。" is bound, while a paragraph that
+        // opens with the address and no name is not.
+        let mut context = String::new();
+        for &(start, end) in &spans {
+            let sentence = paragraph[start..end].trim();
+            context.push_str(sentence);
+            if sentence.is_empty() {
+                continue;
+            }
+            for term in ADDRESS_TERMS {
+                if !sentence.contains(term) || established.contains(&term) {
+                    continue;
+                }
+                // The chapter has already used the address.
+                if body[..offset + start].contains(term) {
+                    continue;
+                }
+                if names.iter().any(|name| context.contains(name.as_str())) {
+                    continue;
+                }
+                if findings
+                    .iter()
+                    .any(|finding| finding["quote"].as_str() == Some(sentence))
+                {
+                    continue;
+                }
+                findings.push(rule_finding(
+                    "dangling_address_term",
+                    "MEDIUM",
+                    sentence,
+                    format!("本章第一次出现「{term}」，设定和前文都没有这个人，句子里也没写是谁"),
+                    format!("写出{term}的名字，或删掉这个称呼").as_str(),
+                ));
+                break;
+            }
+            if findings.len() >= MAX {
+                return findings;
+            }
+        }
+        offset += paragraph.len() + 1;
+    }
+    findings
+}
+
+/// Every name the story bible gives, regardless of whether it has a gender.
+fn bible_names(bible: &Value) -> Vec<String> {
+    std::iter::once(&bible["protagonist"])
+        .chain(std::iter::once(&bible["antagonist"]))
+        .chain(bible["cast"].as_array().into_iter().flatten())
+        .filter_map(|person| person["name"].as_str().map(ToOwned::to_owned))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Measure words a "last one" is counted with.
+const LAST_MEASURES: [char; 10] = ['块', '颗', '件', '张', '瓶', '包', '根', '枚', '支', '盒'];
+
+/// The object a sentence calls the last one ("最后一块蜜饯", "蜜饯只剩最后
+/// 一块").
+fn last_item_objects(sentence: &str) -> Vec<String> {
+    let chars = sentence.chars().collect::<Vec<_>>();
+    let mut objects = Vec::new();
+    for (at, _) in sentence.match_indices("最后") {
+        let index = sentence[..at].chars().count();
+        if chars.get(index + 2) != Some(&'一')
+            || !chars
+                .get(index + 3)
+                .is_some_and(|measure| LAST_MEASURES.contains(measure))
+        {
+            continue;
+        }
+        let object = chars[index + 4..]
+            .iter()
+            .take_while(|character| is_han(**character))
+            .take(4)
+            .collect::<String>();
+        if !object.is_empty() {
+            objects.push(object);
+        }
+    }
+    for (at, _) in sentence.match_indices("只剩") {
+        let before = sentence[..at].chars().rev().collect::<String>();
+        let object = before
+            .chars()
+            .take_while(|character| is_han(*character))
+            .take(4)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>();
+        let object = object
+            .trim_start_matches(['也', '还', '就', '都', '又', '只', '已', '早'])
+            .to_owned();
+        if !object.is_empty() {
+            objects.push(object);
+        }
+    }
+    objects
+}
+
+/// Batch 40: an object a committed chapter already gave as the last one is
+/// not given again as the last one. "最后一块蜜饯" in chapters 2 and 4, then
+/// "蜜饯只剩最后一块" in chapter 6, is one supply described three times. It
+/// only feeds the rewrite.
+pub fn last_item_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    let mut given: BTreeSet<String> = BTreeSet::new();
+    for prior in prior_bodies {
+        for sentence in sentences(prior) {
+            given.extend(last_item_objects(&sentence));
+        }
+    }
+    if given.is_empty() {
+        return Vec::new();
+    }
+    let mut findings: Vec<Value> = Vec::new();
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+    for (start, end) in sentence_spans(body) {
+        let sentence = body[start..end].trim();
+        if sentence.is_empty() || sentence.contains("不是") || sentence.contains("并非") {
+            continue;
+        }
+        for object in last_item_objects(sentence) {
+            if !given.contains(&object) || reported.contains(&object) {
+                continue;
+            }
+            reported.insert(object.clone());
+            findings.push(rule_finding(
+                "last_item_restated",
+                "MEDIUM",
+                sentence,
+                format!("前文已经给过最后一块{object}，这一章又写最后一块{object}"),
+                format!("按前文的数量改：写清是不是另拿了一块{object}、或者把这一次的“最后”去掉")
+                    .as_str(),
+            ));
+            if findings.len() >= MAX {
+                return findings;
+            }
+        }
+    }
+    findings
+}
+
+/// Batch 40: the characters compared for reuse: Han and ASCII letters or
+/// digits, with punctuation and whitespace dropped.
+fn reuse_chars(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|character| is_han(*character) || character.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// The maximal runs of `current` that also appear in `prior`, as
+/// `(start, length)` in normalized characters. A run reaches at least
+/// `window` characters.
+fn shared_runs(prior: &[char], current: &[char], window: usize) -> Vec<(usize, usize)> {
+    if prior.len() < window || current.len() < window {
+        return Vec::new();
+    }
+    let mut known = HashSet::new();
+    for start in 0..=prior.len() - window {
+        known.insert(prior[start..start + window].to_vec());
+    }
+    let mut matched = vec![false; current.len() - window + 1];
+    for (start, slot) in matched.iter_mut().enumerate() {
+        *slot = known.contains(&current[start..start + window]);
+    }
+    let mut runs = Vec::new();
+    let mut index = 0;
+    while index < matched.len() {
+        if !matched[index] {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index + 1 < matched.len() && matched[index + 1] {
+            index += 1;
+        }
+        runs.push((start, index - start + window));
+        index += 1;
+    }
+    runs
+}
+
+/// The first sentence of `body` that contains the opening of `run`, so a
+/// finding quotes a passage the rewrite can locate.
+fn quote_containing(body: &str, run: &str) -> Option<String> {
+    let needle = run.chars().take(8).collect::<String>();
+    sentence_spans(body).into_iter().find_map(|(start, end)| {
+        let sentence = body[start..end].trim();
+        (!sentence.is_empty()
+            && reuse_chars(sentence)
+                .iter()
+                .collect::<String>()
+                .contains(&needle))
+        .then(|| sentence.to_owned())
+    })
+}
+
+/// Batch 40: a clause of twelve or more characters the recent chapters
+/// already wrote word for word. The whole-sentence check misses a repeated
+/// action whose sentences differ by a word ("把自己的手腕递过来，并在他掌
+/// 边……节奏渐渐合到一处" / "……节奏合在一处"). It only feeds the rewrite.
+pub fn clause_reuse_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+    const WINDOW: usize = 12;
+    const MAX: usize = 2;
+    let current = reuse_chars(body);
+    let mut findings: Vec<Value> = Vec::new();
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+    for prior in prior_bodies.iter().take(8) {
+        let earlier = reuse_chars(prior);
+        for (start, length) in shared_runs(&earlier, &current, WINDOW) {
+            let run = current[start..start + length].iter().collect::<String>();
+            if reported.contains(&run) {
+                continue;
+            }
+            let Some(quote) = quote_containing(body, &run) else {
+                continue;
+            };
+            reported.insert(run.clone());
+            findings.push(rule_finding(
+                "clause_reuse",
+                "MEDIUM",
+                &quote,
+                format!(
+                    "这一句和最近几章里的一段话逐字相同（「{}」）",
+                    run.chars().take(40).collect::<String>()
+                ),
+                "换一种写法；若是刻意回环，写清这次和上次的区别",
+            ));
+            if findings.len() >= MAX {
+                return findings;
+            }
+        }
+    }
+    findings
+}
+
+/// Batch 40: two consecutive chapters that share at least two runs of ten
+/// characters are staging the same experiment twice — the same test, the same
+/// reaction, the same words. The chapter has to continue from the result or
+/// say what changed. It only feeds the rewrite.
+pub fn repeated_experiment_findings(previous_body: &str, body: &str) -> Vec<Value> {
+    const WINDOW: usize = 10;
+    let earlier = reuse_chars(previous_body);
+    let current = reuse_chars(body);
+    let mut runs = shared_runs(&earlier, &current, WINDOW)
+        .into_iter()
+        .filter(|(_, length)| *length >= WINDOW)
+        .collect::<Vec<_>>();
+    if runs.len() < 2 {
+        return Vec::new();
+    }
+    runs.sort_by_key(|(_, length)| std::cmp::Reverse(*length));
+    let named = runs
+        .iter()
+        .take(2)
+        .map(|&(start, length)| current[start..start + length].iter().collect::<String>())
+        .collect::<Vec<_>>();
+    let Some(quote) = quote_containing(body, &named[0]) else {
+        return Vec::new();
+    };
+    vec![rule_finding(
+        "repeated_experiment",
+        "MEDIUM",
+        &quote,
+        format!(
+            "这一章和上一章有 {} 段话近乎一字不差（「{}」等），像把同一场试验又演了一遍",
+            runs.len(),
+            named[0].chars().take(40).collect::<String>()
+        ),
+        "从上一章的结果接着写；若必须再试一次，写清这次改变了什么条件、得到什么新结果",
+    )]
+}
+
+/// The remaining years a sentence claims ("还有九年", "只剩三年").
+fn year_balance_in(sentence: &str) -> Option<usize> {
+    for marker in ["还有", "只剩", "剩"] {
+        let Some(at) = sentence.find(marker) else {
+            continue;
+        };
+        let rest = &sentence[at + marker.len()..];
+        let digits = rest
+            .chars()
+            .take_while(|character| is_numeral(*character))
+            .collect::<String>();
+        if digits.is_empty() || !rest[digits.len()..].starts_with('年') {
+            continue;
+        }
+        if let Some(number) = crate::advisory_diagnostics::parse_number(&digits) {
+            return Some(number);
+        }
+    }
+    None
+}
+
+/// Whether the story ever states how many years of life it started with.
+fn lifespan_total_stated(text: &str) -> bool {
+    sentences(text).into_iter().any(|sentence| {
+        if !sentence.contains("寿元") && !sentence.contains("阳寿") {
+            return false;
+        }
+        let chars = sentence.chars().collect::<Vec<_>>();
+        for (index, character) in chars.iter().enumerate() {
+            if *character != '寿' || chars.get(index + 1) != Some(&'元') || index < 2 {
+                continue;
+            }
+            if chars[index - 1] != '年' {
+                continue;
+            }
+            if chars[..index - 1]
+                .iter()
+                .rev()
+                .take_while(|character| is_numeral(**character))
+                .count()
+                > 0
+            {
+                return true;
+            }
+        }
+        (sentence.contains("原本")
+            || sentence.contains("本来")
+            || sentence.contains("一共")
+            || sentence.contains("共有"))
+            && chars
+                .windows(2)
+                .any(|pair| is_numeral(pair[0]) && pair[1] == '年')
+    })
+}
+
+/// Batch 40: "还有九年" needs a source. When a chapter writes a remaining
+/// lifespan but no chapter or the bible ever says how many years it started
+/// with, the balance cannot be checked; a balance that grows is wrong even
+/// when the total is known. It only feeds the rewrite.
+pub fn lifespan_balance_findings(bible: &Value, prior_bodies: &[String], body: &str) -> Vec<Value> {
+    if !body.contains("寿元") && !body.contains("阳寿") {
+        return Vec::new();
+    }
+    let Some((quote, balance)) = sentence_spans(body).into_iter().find_map(|(start, end)| {
+        let sentence = body[start..end].trim().to_owned();
+        year_balance_in(&sentence).map(|years| (sentence, years))
+    }) else {
+        return Vec::new();
+    };
+    let prior_balance = prior_bodies.iter().rev().find_map(|text| {
+        sentences(text)
+            .into_iter()
+            .find_map(|sentence| year_balance_in(&sentence))
+    });
+    if let Some(earlier) = prior_balance {
+        if balance > earlier {
+            return vec![rule_finding(
+                "lifespan_balance_unexplained",
+                "MEDIUM",
+                &quote,
+                format!("前文已经只剩{earlier}年寿元，这里却写成{balance}年"),
+                "按前文付出的年数改，或写清这一章为什么多了几年寿元",
+            )];
+        }
+        return Vec::new();
+    }
+    let mut bible_texts = Vec::new();
+    collect_strings(bible, &mut bible_texts);
+    if bible_texts.iter().any(|text| lifespan_total_stated(text))
+        || prior_bodies.iter().any(|text| lifespan_total_stated(text))
+        || lifespan_total_stated(body)
+    {
+        return Vec::new();
+    }
+    vec![rule_finding(
+        "lifespan_balance_unexplained",
+        "MEDIUM",
+        &quote,
+        format!("这里写还剩{balance}年寿元，但全书没有交代原本多少年、已经燃掉几年"),
+        "补一句原本的寿元和已经付出的年数，或改成相对说法（又少一年）",
+    )]
+}
+
+/// Batch 41: whether the prose actually reaches the plan. A planned scene
+/// whose event never lands, or a planned change the chapter never shows, is
+/// sent back to the rewrite with the missing item quoted. The check asks for
+/// the result, not the plan's wording: two distinctive character pairs are
+/// enough evidence that the event happened.
+pub fn planned_scene_findings(plan: &Value, body: &str) -> Vec<Value> {
+    let body_pairs = telling_pairs(body);
+    let mut findings = Vec::new();
+    for (index, scene) in plan["craft"]["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let events = scene["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|event| !event.is_empty())
+            .collect::<Vec<_>>();
+        if events.is_empty() {
+            continue;
+        }
+        if events.iter().any(|event| event_on_page(event, &body_pairs)) {
+            continue;
+        }
+        findings.push(rule_finding(
+            "plan_scene_unfulfilled",
+            "MEDIUM",
+            events[0],
+            format!(
+                "第 {} 场计划的事件「{}」没有在正文落地",
+                index + 1,
+                events[0]
+            ),
+            "按计划把这场的关键动作和结果写出来；若正文改成了别的事件，改写后同步更新计划",
+        ));
+    }
+    let after = plan["craft"]["situationChange"]["after"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    let change = plan["craft"]["spine"]["change"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    if !after.is_empty() && !event_on_page(after, &body_pairs) {
+        findings.push(rule_finding(
+            "plan_outcome_unfulfilled",
+            "MEDIUM",
+            after,
+            format!("计划要求本章结束时「{after}」，正文没有写出这个改变"),
+            "把这一改变落到具体动作、对话或可见结果上，让读者看到局面真的变了",
+        ));
+    }
+    if !change.is_empty() && change != after && !event_on_page(change, &body_pairs) {
+        findings.push(rule_finding(
+            "plan_change_unfulfilled",
+            "MEDIUM",
+            change,
+            format!("故事脊椎要求这一章永久改变「{change}」，正文没有写出这个改变"),
+            "把这一改变写成无法撤回的事实（失去、公开、断掉、签下、毁掉等），而不是一句判断",
+        ));
+    }
+    findings
+}
+
+fn event_on_page(event: &str, body_pairs: &BTreeSet<(char, char)>) -> bool {
+    let pairs = telling_pairs(event);
+    if pairs.len() < 3 {
+        return true;
+    }
+    let hits = pairs
+        .iter()
+        .filter(|pair| body_pairs.contains(*pair))
+        .count();
+    hits >= 3 && hits * 100 >= pairs.len() * 35
+}
+
+/// Batch 42: a stated grid must agree with the number of cells it is said to
+/// hold, and a thing old enough to be rusted through cannot have a fresh
+/// break. Both are read-only findings that go to the rewrite.
+pub fn hard_fact_findings(body: &str) -> Vec<Value> {
+    let mut findings = Vec::new();
+    for sentence in body.split(['。', '！', '？', '\n', '；', ';']) {
+        let sentence = sentence.trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        if let Some(finding) = grid_count_finding(sentence) {
+            findings.push(finding);
+        }
+        if let Some(finding) = age_freshness_finding(sentence) {
+            findings.push(finding);
+        }
+    }
+    findings
+}
+
+/// Batch 50 (ten-chapter review 2026-12-09): the finished body must be prose,
+/// not a mangled model envelope. A stray JSON brace, a markdown fence, a
+/// literal `\n` or the `}，{` splice is output corruption, not a style choice;
+/// it goes to the rewrite first and blocks the chapter if it survives.
+pub fn body_integrity_findings(body: &str) -> Vec<Value> {
+    const MAX: usize = 3;
+    const MARKERS: &[(&str, &str, &str)] = &[
+        (
+            "}，{",
+            "相邻片段被拼接",
+            "删掉多余的 JSON/结构符号，重写这一段",
+        ),
+        ("{", "左花括号", "正文不应出现花括号"),
+        ("}", "右花括号", "正文不应出现花括号"),
+        ("[", "左方括号", "正文不应出现方括号"),
+        ("]", "右方括号", "正文不应出现方括号"),
+        ("```", "代码围栏", "删掉代码围栏，只保留正文"),
+        ("`", "反引号", "删掉反引号"),
+        ("\\n", "转义换行", "改用真实换行"),
+        ("\\t", "转义制表符", "删掉转义制表符"),
+    ];
+    let mut findings = Vec::new();
+    for (marker, label, fix) in MARKERS {
+        let Some(index) = body.find(marker) else {
+            continue;
+        };
+        let start = body[..index]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| matches!(c, '。' | '！' | '？' | '\n'))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let quote: String = body[start..].chars().take(80).collect();
+        findings.push(rule_finding(
+            "body_integrity",
+            "HIGH",
+            &quote,
+            format!("正文出现{label}「{marker}」，属于输出损坏"),
+            fix,
+        ));
+        if findings.len() >= MAX {
+            break;
+        }
+    }
+    findings
+}
+
+/// Batch 43: a confirmed continuity blocker whose quoted passage is only a
+/// repeated ambient detail (a sound, onomatopoeia, a light or a smell) is not
+/// a material replay. It is recorded but does not stop the chapter: real runs
+/// held a whole chapter because a furnace went 噗 again.
+pub fn sensory_detail_only(quote: &str) -> bool {
+    const SENSORY: [&str; 10] = ["声", "响", "光", "亮", "暗", "冷", "热", "气味", "香", "臭"];
+    const SOUND: [&str; 12] = [
+        "噗", "咔", "轰", "叮", "嗡", "咚", "哗", "啪", "嗤", "咕", "嚓", "哐",
+    ];
+    quote.chars().count() <= 30
+        && SENSORY.iter().any(|word| quote.contains(word))
+        && SOUND.iter().any(|word| quote.contains(word))
+}
+
+/// Batch 42: a distinctive line belongs to one mouth. When the same quoted
+/// line is given to two named characters, the rewrite is asked to give one of
+/// them their own words.
+pub fn dialogue_reassignment_findings(
+    bible: &Value,
+    prior_bodies: &[String],
+    body: &str,
+) -> Vec<Value> {
+    let names = bible_names(bible);
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut prior_speakers = BTreeMap::new();
+    for prior in prior_bodies {
+        for (line, speaker) in quoted_lines(prior, &names) {
+            prior_speakers.entry(line).or_insert(speaker);
+        }
+    }
+    let mut findings = Vec::new();
+    let mut reported = BTreeSet::new();
+    for (line, speaker) in quoted_lines(body, &names) {
+        let Some(previous) = prior_speakers.get(&line) else {
+            continue;
+        };
+        if previous == &speaker || !reported.insert(line.clone()) {
+            continue;
+        }
+        findings.push(rule_finding(
+            "dialogue_reassigned",
+            "MEDIUM",
+            &line,
+            format!("同一句「{line}」在前文是{previous}说的，本章给了{speaker}"),
+            "保留一个人的说法，给另一个人换一句符合他自己身份和处境的话",
+        ));
+    }
+    findings
+}
+
+fn quoted_lines(text: &str, names: &[String]) -> Vec<(String, String)> {
+    let chars = text.char_indices().collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index].1 != '“' {
+            index += 1;
+            continue;
+        }
+        let start = chars[index].0;
+        let mut end = None;
+        let mut cursor = index + 1;
+        while cursor < chars.len() {
+            if chars[cursor].1 == '”' {
+                end = Some(chars[cursor].0);
+                break;
+            }
+            cursor += 1;
+        }
+        let Some(end) = end else { break };
+        let line = text[start + '“'.len_utf8()..end]
+            .chars()
+            .filter(|c| !c.is_whitespace() && !"，。、；：！？".contains(*c))
+            .collect::<String>();
+        if (8..=40).contains(&line.chars().count()) {
+            let before = &text[..start];
+            let after_start = end + '”'.len_utf8();
+            let after = text
+                .get(after_start..after_start + 40.min(text.len() - after_start))
+                .unwrap_or_default();
+            let speaker = names
+                .iter()
+                .filter_map(|name| {
+                    let at = after.find(name)?;
+                    let tag = after[at + name.len()..].chars().take(3).collect::<String>();
+                    ["说", "道", "问", "答", "笑", "喊", "低声", "嘟囔"]
+                        .iter()
+                        .any(|word| tag.contains(word))
+                        .then_some((0, name))
+                })
+                .max_by_key(|(_, name)| after.rfind(name.as_str()).unwrap_or_default())
+                .map(|(_, name)| name.clone())
+                .or_else(|| {
+                    names
+                        .iter()
+                        .filter_map(|name| before.rfind(name.as_str()).map(|at| (at, name)))
+                        .max_by_key(|(at, _)| *at)
+                        .map(|(_, name)| name.clone())
+                });
+            if let Some(speaker) = speaker {
+                lines.push((line, speaker));
+            }
+        }
+        index = cursor + 1;
+    }
+    lines
+}
+
+fn number_after_marker(text: &str, marker: &str) -> Option<usize> {
+    let start = text.find(marker)? + marker.len();
+    let digits = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || "零一二三四五六七八九十两".contains(*c))
+        .collect::<String>();
+    crate::advisory_diagnostics::parse_number(&digits)
+}
+
+fn grid_count_finding(sentence: &str) -> Option<Value> {
+    let columns = number_after_marker(sentence, "横")?;
+    let rows = number_after_marker(sentence, "竖")?;
+    let cells = number_after_marker(sentence, "隔成").or_else(|| {
+        let at = sentence.find('格')?;
+        let before = &sentence[..at];
+        let digits = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit() || "零一二三四五六七八九十两".contains(*c))
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>();
+        crate::advisory_diagnostics::parse_number(&digits)
+    })?;
+    if columns < 2 || rows < 2 || cells == columns * rows {
+        return None;
+    }
+    Some(rule_finding(
+        "grid_count_mismatch",
+        "HIGH",
+        sentence,
+        format!(
+            "写横{columns}竖{rows}，却隔成{cells}格；{columns}×{rows}={}",
+            columns * rows
+        ),
+        "把格子数改成与横竖一致的数，或改写横竖的数目",
+    ))
+}
+
+const FRESHNESS: [&str; 8] = [
+    "断口还新",
+    "断口很新",
+    "锈还没长",
+    "锈未长",
+    "血迹未干",
+    "土还松",
+    "漆还亮",
+    "新茬",
+];
+
+fn age_freshness_finding(sentence: &str) -> Option<Value> {
+    if !sentence.contains("年") {
+        return None;
+    }
+    let age_at = sentence.find('年')?;
+    let before = &sentence[..age_at];
+    let digits = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit() || "零一二三四五六七八九十两".contains(*c))
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    let age = crate::advisory_diagnostics::parse_number(&digits)?;
+    if age < 10 {
+        return None;
+    }
+    let fresh = FRESHNESS
+        .iter()
+        .find(|phrase| sentence.contains(**phrase))?;
+    Some(rule_finding(
+        "age_freshness_conflict",
+        "HIGH",
+        sentence,
+        format!("同一句里写了{age}年，又写“{fresh}”；{age}年的东西不该是新的"),
+        "把年代改小，或删掉“还新/未干/未长”这类新鲜痕迹",
+    ))
 }
 
 /// Four-digit years that appear as the last segment of a coded identifier.
@@ -2920,6 +4953,29 @@ pub(crate) fn recurring_outcome_candidates(
 /// needs a near-identical four-character run.
 pub(crate) const REPLAY_SENTENCE_PAIRS: usize = 3;
 
+/// Batch 36: the result-change cues a repeated action uses when it now ends
+/// differently. They are cues, not a content vocabulary; the acceptance's
+/// finger test ("没有回弹", "无阻力") is a progression, not the same event.
+/// Batch 38: "第一次" and "头一回" are deliberately absent. They often
+/// introduce a repeated event as if it were new, which is the defect the
+/// check exists to catch, not a new result.
+const NEW_RESULT_CUES: [&str; 8] = [
+    "没有",
+    "没摸到",
+    "没回弹",
+    "不再",
+    "却",
+    "反而",
+    "无阻力",
+    "失效",
+];
+
+fn states_a_new_result(current: &str, prior: &str) -> bool {
+    NEW_RESULT_CUES
+        .iter()
+        .any(|cue| current.contains(cue) && !prior.contains(cue))
+}
+
 /// A scene with two material beats in the same order merits a local rewrite
 /// even when they are not among the fixed physical transition verbs.
 pub(crate) fn replayed_passage_findings(prior: &[Value], body: &str) -> Vec<Value> {
@@ -2967,6 +5023,9 @@ pub(crate) fn replayed_passage_findings(prior: &[Value], body: &str) -> Vec<Valu
             };
             let first_quote = earlier_quote(first.prior_sentence);
             let last_quote = earlier_quote(second.prior_sentence);
+            if states_a_new_result(quote, &format!("{first_quote}{last_quote}")) {
+                continue;
+            }
             let mut finding = rule_finding("repeated_event", "HIGH", quote,
                 format!("第 {} 章已依次写过「{first_quote}」和「{last_quote}」。请核对这段是否重演了同一组动作或结果。", first.chapter),
                 "从已经发生的场面之后写起，保留这里新增的行动、证据或后果。只换同义词不算改：删去重演的动作，从它的结果写起。若是有意重试，写清新的触发原因。");
@@ -3075,6 +5134,27 @@ pub(crate) fn replayed_transition_findings(prior: &[Value], body: &str) -> Vec<V
         if body.matches(passage).count() != 1
             || ["回忆", "回想", "想起", "如同上次"].iter().any(|mark| context.contains(mark))
         {
+            return None;
+        }
+        // Batch 38: the same two actions landing on a new result are a
+        // progression, not a replay.
+        let earlier_chapter = prior
+            .iter()
+            .find(|chapter| chapter["chapterNo"] == first["chapter"]);
+        let earlier_text = |event: &Value| {
+            earlier_chapter
+                .and_then(|chapter| {
+                    numbered_prior_sentence(
+                        chapter,
+                        usize::try_from(event["priorSentence"].as_u64()?).ok()?,
+                    )
+                })
+                .unwrap_or("")
+        };
+        if states_a_new_result(
+            passage,
+            &format!("{}{}", earlier_text(first), earlier_text(second)),
+        ) {
             return None;
         }
         let mut finding = rule_finding("repeated_event", "HIGH", passage,
@@ -3196,6 +5276,11 @@ pub(crate) fn replayed_dialogue_findings(
             {
                 return None;
             }
+            // Batch 38: the same exchange reaching a new result is not a
+            // repeated disclosure.
+            if states_a_new_result(quote, previous) {
+                return None;
+            }
             next_offset = end;
             let mut finding = rule_finding(
                 "repeated_event",
@@ -3274,7 +5359,33 @@ pub(crate) fn numbered_passage_range(body: &str, passage: &str) -> Option<(usize
     Some((first, last))
 }
 
-pub(crate) fn has_grounded_continuity_proof(issue: &Value) -> bool {
+/// G8 (2026-12-08): a REPEATED_EVENT is only proven when the two outcomes are
+/// the same result, not merely the same action. A chapter that repeats a
+/// gesture but ends somewhere new has a new consequence, and holding it as a
+/// replay loses a good chapter. The outcomes prove a replay when one contains
+/// the other, or when they share at least three telling character pairs; a
+/// short outcome (fewer pairs) is the same result when at least two of its
+/// pairs and half of them are shared.
+pub(crate) fn same_completed_outcome(prior: &str, current: &str) -> bool {
+    if prior.is_empty() || current.is_empty() {
+        return false;
+    }
+    if prior == current || prior.contains(current) || current.contains(prior) {
+        return true;
+    }
+    let prior_pairs = telling_pairs(prior);
+    let current_pairs = telling_pairs(current);
+    let shared = prior_pairs.intersection(&current_pairs).count();
+    let shorter = prior_pairs.len().min(current_pairs.len());
+    shared >= 3 || (shared >= 2 && shared * 2 >= shorter)
+}
+
+/// `prior_is_formal_source` says the prior quote was located through the
+/// chapter's formal source (its recorded event) rather than the prose
+/// excerpt. That record already states a completed outcome, so a re-telling
+/// bound to it is a replay even when the new wording shares no phrase; the
+/// outcome comparison only guards repeats of prose.
+pub(crate) fn has_grounded_continuity_proof(issue: &Value, prior_is_formal_source: bool) -> bool {
     let evidence = &issue["hardEvidence"];
     let relation_matches = matches!(
         (issue["kind"].as_str(), evidence["relation"].as_str()),
@@ -3328,7 +5439,11 @@ pub(crate) fn has_grounded_continuity_proof(issue: &Value) -> bool {
         return false;
     }
     if issue["kind"] != "STATE_CONFLICT" {
-        return true;
+        return prior_is_formal_source
+            || same_completed_outcome(
+                evidence["priorOutcome"].as_str().unwrap_or_default(),
+                evidence["currentOutcome"].as_str().unwrap_or_default(),
+            );
     }
     let Some(subject) = evidence["subject"]
         .as_str()
@@ -3461,8 +5576,14 @@ pub(crate) fn ground_continuity_confirmation(
             issue["chapter"] = Value::Null;
         }
         let issue = &issue;
-        if has_grounded_continuity_proof(issue) {
-            let finding = bind(issue).or_else(|| {
+        // The bound finding knows where the prior quote came from: a formal
+        // chapter source (its recorded event) or the prose excerpt.
+        let bound = bind(issue);
+        let prior_is_formal_source = bound
+            .as_ref()
+            .is_some_and(|finding| finding["evidence"].get("priorSource").is_some());
+        if has_grounded_continuity_proof(issue, prior_is_formal_source) {
+            let finding = bound.or_else(|| {
                 if !uses_current_number {
                     return None;
                 }
@@ -3774,6 +5895,15 @@ pub fn narrative_continuity_findings(
                 )?;
                 (quote, format!("第 {chapter} 章原文"), entry.get("source"))
             };
+            if kind == "REPEATED_EVENT" {
+                // Batch 38: the same action landing on a new result is a
+                // progression, not a replay — the same exemption the
+                // deterministic paths use. Wording-free semantic repeats
+                // stay admissible, so this only exempts a changed result.
+                if states_a_new_result(current, &quote) {
+                    return None;
+                }
+            }
             let (code, fix) = match kind {
                 "REPEATED_EVENT" => ("repeated_event", "承接事件已经发生的结果，写出本章真正新增的行动或后果。若是再次尝试或回忆，明确写出区别。"),
                 "STATE_CONFLICT" => ("cross_chapter_state_conflict", "承接前文已经确立的状态。若本章确实有状态变化，用现有情节交代变化的过程。"),
@@ -3787,10 +5917,11 @@ pub fn narrative_continuity_findings(
                 "priorChapter":item["chapter"],"priorSentence":prior_index,"priorQuote":quote,
                 "currentSentence":index,"currentQuote":current_evidence
             });
+            let prior_is_formal_source = source.is_some();
             if let Some(source) = source {
                 finding["evidence"]["priorSource"] = source.clone();
             }
-            if has_grounded_continuity_proof(item) {
+            if has_grounded_continuity_proof(item, prior_is_formal_source) {
                 finding["evidence"]["hardEvidence"] = item["hardEvidence"].clone();
             }
             Some(finding)
@@ -3875,6 +6006,43 @@ fn repeated_coverage(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch37_a_lone_ordinal_paragraph_is_residue() {
+        let body = "他推开门。\n\n第二次。\n\n屋里没有人。";
+        let findings = ordinal_residue_findings(body);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["code"], "ordinal_residue");
+        assert_eq!(findings[0]["quote"], "第二次。");
+        assert!(ordinal_residue_findings("他第三次推开门。").is_empty());
+    }
+
+    #[test]
+    fn batch37_three_simile_endings_make_a_template() {
+        let prior = vec![
+            "他推开门。\n\n门外没有人，像有人替他把门关好了。".to_string(),
+            "她低下头。\n\n风停了，像谁把整条街按住了。".to_string(),
+            "他关上灯。\n\n黑暗落下来，像一层灰。".to_string(),
+        ];
+        let body = "他走出门。\n\n街上空着，像刚被谁扫过一遍。";
+        let findings = template_ending_findings(&prior, body);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["code"], "template_ending");
+        assert!(
+            template_ending_findings(&prior[..2], body).is_empty(),
+            "two earlier simile endings are not yet a template"
+        );
+    }
+
+    #[test]
+    fn batch37_rhythm_notes_name_excess_similes() {
+        let card = serde_json::json!({"targets":{"similePer1k":{"max":0}}});
+        let notes = rhythm_notes("他好像被钉住。她仿佛被风吹散。天宛如一块墨。", &card);
+        assert!(
+            notes.iter().any(|note| note.contains("比喻偏多")),
+            "{notes:?}"
+        );
+    }
+
     #[test]
     fn an_edit_can_introduce_a_signing_repeat_using_two_instances_from_history() {
         let phrase = "他听见自己心跳漏了整整一拍";
@@ -3997,14 +6165,61 @@ mod tests {
                 "currentOutcome":"昨夜卡进窟窿的那粒银灰还在原处"
             }
         });
-        assert!(!has_grounded_continuity_proof(&issue));
+        assert!(!has_grounded_continuity_proof(&issue, false));
         issue["hardEvidence"]["currentOutcome"] = json!("堵着‘灵脉’二字间的网洞");
-        assert!(!has_grounded_continuity_proof(&issue));
+        assert!(!has_grounded_continuity_proof(&issue, false));
         issue["currentQuote"] = json!("新落下一颗银灰，又卡进《青崖药经》同一个窟窿。");
         issue["hardEvidence"]["currentOutcome"] =
             json!("新落下一颗银灰，又卡进《青崖药经》同一个窟窿");
-        assert!(has_grounded_continuity_proof(&issue));
+        assert!(has_grounded_continuity_proof(&issue, false));
     }
+    #[test]
+    fn round70_a_repeated_action_with_a_new_consequence_is_not_a_replay() {
+        // Batch 47, chapter 8 of the xianxia acceptance: the same qi-drawing
+        // method is used again, but the outcome moves on (the blue line
+        // advances, the bell tongue is eaten through). The old proof accepted
+        // the issue because both outcomes were quoted verbatim; the chapter
+        // was then held as a replay it was not.
+        let mut issue = json!({
+            "kind":"REPEATED_EVENT",
+            "priorQuote":"他按师父教的法子，三浅一深地引气，灰丹壳上浮起一层极淡的青色。",
+            "currentQuote":"铃舌蚀穿，青线又往前爬。执事乙的右耳已经听不见了。",
+            "hardEvidence":{
+                "relation":"COMPLETED_OUTCOME_REPLAYED",
+                "priorOutcome":"他按师父教的法子，三浅一深地引气，灰丹壳上浮起一层极淡的青色。",
+                "currentOutcome":"青线又往前爬"
+            }
+        });
+        assert!(!has_grounded_continuity_proof(&issue, false));
+        // The prior quote grounded in the chapter's formal record is itself
+        // the completed outcome: re-telling it is a replay even when the new
+        // wording shares no phrase.
+        assert!(has_grounded_continuity_proof(&issue, true));
+        // The same result said again stays a replay.
+        issue["hardEvidence"]["currentOutcome"] =
+            json!("他按师父教的法子，三浅一深地引气，灰丹壳上浮起一层极淡的青色。");
+        issue["currentQuote"] =
+            json!("他按师父教的法子，三浅一深地引气，灰丹壳上浮起一层极淡的青色。");
+        assert!(has_grounded_continuity_proof(&issue, false));
+    }
+
+    #[test]
+    fn round70_a_replayed_short_operation_stays_grounded() {
+        // Round 69's shape: the operation is the same even when the two
+        // outcomes are worded from different ends.
+        let issue = json!({
+            "kind":"REPEATED_EVENT",
+            "priorQuote":"他迅速调出系统底层协议日志，发现这13秒里，有人手动执行了三次数据擦除覆盖操作。",
+            "currentQuote":"他放大底层协议日志，三次擦除覆盖操作的时间戳依次跳出来：13秒、13秒、13秒。",
+            "hardEvidence":{
+                "relation":"COMPLETED_OUTCOME_REPLAYED",
+                "priorOutcome":"有人手动执行了三次数据擦除覆盖操作",
+                "currentOutcome":"三次擦除覆盖操作的时间戳依次跳出来"
+            }
+        });
+        assert!(has_grounded_continuity_proof(&issue, false));
+    }
+
     #[test]
     fn round57_a_different_referent_requires_both_dismissal_quotes() {
         let candidates = [json!({
@@ -4218,9 +6433,9 @@ mod tests {
     #[test]
     fn a_reason_that_denies_repetition_cannot_hold_the_chapter() {
         let earlier = "他掏出手机，对着工牌背面拍了一张。";
-        let current = "他把它往里推了半寸，推到夹层最深处。";
+        let repeated = "他又掏出手机，对着工牌背面拍了一张。";
         let prior = [json!({"chapterNo":5,"sentences":numbered_body_sentences(earlier)})];
-        let issue = |reason: &str| {
+        let issue = |current: &str, reason: &str| {
             json!({
                 "sentence":0,"chapter":5,"priorSentence":0,
                 "priorQuote":earlier,"currentQuote":current,
@@ -4229,17 +6444,18 @@ mod tests {
         };
         assert!(narrative_continuity_findings(
             &[issue(
+                repeated,
                 "两处均为对关键物的主动位移操作，但对象、工具、目的均不同，无重复动作"
             )],
             &prior,
-            current,
+            repeated,
         )
         .is_empty());
         assert_eq!(
             narrative_continuity_findings(
-                &[issue("两次拍工牌背面照片的动作完全相同")],
+                &[issue(repeated, "两次拍工牌背面照片的动作完全相同")],
                 &prior,
-                current
+                repeated
             )
             .len(),
             1
@@ -4293,6 +6509,55 @@ mod tests {
     }
 
     #[test]
+    fn batch36_a_replay_with_a_new_result_is_not_flagged() {
+        // The ten-chapter acceptance's finger test repeated the action but
+        // landed on a new result ("没有回弹", "无阻力"); it is a progression,
+        // not the same event.
+        let earlier = concat!(
+            "他伸手去摸内袋里的手机，左手食指按在左键上。\n\n",
+            "按下去，回弹。\n\n",
+            "他用右手拇指去掐左手食指的指腹，掐下去，像掐一块别人的皮。",
+        );
+        let current = concat!(
+            "他伸手去摸内袋里的手机，左手食指按在锁屏键上。\n\n",
+            "按下去，没有回弹的感觉。\n\n",
+            "他低头看。手指确实按下去了，屏幕亮了。可那一下的阻力，他没摸到。",
+        );
+        let prior = [json!({"chapterNo":2,"sentences":numbered_body_sentences(earlier)})];
+        let findings = replayed_passage_findings(&prior, current);
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding["code"] == "repeated_event"),
+            "{findings:?}"
+        );
+        let static_replay = concat!(
+            "他伸手去摸内袋里的手机，左手食指按在左键上。\n\n",
+            "按下去，回弹。\n\n",
+            "他用右手拇指去掐左手食指的指腹，掐下去，像掐一块别人的皮。",
+        );
+        let findings = replayed_passage_findings(&prior, static_replay);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding["code"] == "repeated_event"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn batch36_the_opening_pressure_parses_new_and_legacy_markers() {
+        let new_plan = json!({"craft":{"scenes":[{"conflict":"开篇压力：债主三天后收走面馆（时限：三天后；呈现方式：伙计把催债单拍在柜台上）"}]}});
+        assert!(planned_threat(&new_plan)
+            .unwrap_or_default()
+            .contains("债主三天后收走面馆"));
+        let old_plan = json!({"craft":{"scenes":[{"conflict":"迫近的威胁：债主三天后收走面馆（期限：三天后；开头写法：伙计把催债单拍在柜台上）"}]}});
+        assert!(planned_threat(&old_plan)
+            .unwrap_or_default()
+            .contains("债主三天后收走面馆"));
+    }
+
+    #[test]
     fn round13_short_action_replays_are_flagged_before_confirmation() {
         // Chapter 3's short operations shared only three telling pairs a
         // sentence; the old eight/six thresholds left them to the model
@@ -4327,7 +6592,7 @@ mod tests {
                 "priorOutcome":prior,"currentOutcome":current,
                 "subject":"左手小指"}
         });
-        assert!(!has_grounded_continuity_proof(&issue));
+        assert!(!has_grounded_continuity_proof(&issue, false));
     }
 
     #[test]
@@ -4340,7 +6605,7 @@ mod tests {
                 "priorOutcome":"库门封条完整","currentOutcome":"库门封条断成两截",
                 "subject":"库门封条"}
         });
-        assert!(has_grounded_continuity_proof(&issue));
+        assert!(has_grounded_continuity_proof(&issue, false));
     }
 
     #[test]
@@ -4350,13 +6615,13 @@ mod tests {
             "priorQuote":"她指腹按下去，痕边泛出微青。",
             "currentQuote":"掌心三道浅痕末端，一道微青细线正缓缓延伸。",
         });
-        assert!(!has_grounded_continuity_proof(&issue));
+        assert!(!has_grounded_continuity_proof(&issue, false));
         issue["hardEvidence"] = json!({
             "relation":"INCOMPATIBLE_STATES",
             "priorOutcome":"痕边泛出微青",
             "currentOutcome":"第一次出现细线"
         });
-        assert!(!has_grounded_continuity_proof(&issue));
+        assert!(!has_grounded_continuity_proof(&issue, false));
     }
 
     #[test]
@@ -4888,6 +7153,16 @@ mod tests {
     }
 
     #[test]
+    fn batch38_craft_scene_types_reach_the_skill_signals() {
+        let plan = json!({"chapterRole":"重要","craft":{"scenes":[
+            {"place":"审讯室","sceneType":"对话为主","conflict":"两人对峙","events":["他逼问"],"readerQuestion":"谁在说谎"},
+            {"place":"档案室","sceneType":"设定交代","conflict":"档案缺页","events":["她翻档案"],"readerQuestion":"缺的那页写了什么"}
+        ]}});
+        let signals = plan_signals(&plan, Some(7));
+        assert_eq!(signals.scene_types, vec!["对话为主", "设定交代"]);
+    }
+
+    #[test]
     fn craft_typography_makes_punctuation_full_width_and_keeps_labels() {
         assert_eq!(
             normalize_typography("他说:走吧,别回头!真的?好...我知道了."),
@@ -4917,7 +7192,9 @@ mod tests {
             "“什么时候的事。”\n“上个月。”沈砚把袖子卷起。“好。”".to_string(),
             "陈默看着他。“记着。”他说。".to_string(),
         ];
-        assert_eq!(recent_short_lines(&history), ["上个月。", "什么时候的事。"]);
+        // Only the question that opens the exchange is avoided; the answer
+        // is often a natural reply the next chapter may still speak.
+        assert_eq!(recent_short_lines(&history), ["什么时候的事。"]);
         assert!(recent_short_lines(&[]).is_empty());
         let body = "陈伯点头。\n“什么时候的事。”\n“上个月。”\n“记着。”";
         let findings = short_line_findings(&history, body);
@@ -4942,6 +7219,37 @@ mod tests {
         let history = ["“什么时候的事。”\n“上个月。”".to_string()];
         let body = "“什么时候的事？”\n“上个月！”";
         assert_eq!(short_line_findings(&history, body).len(), 1);
+    }
+
+    #[test]
+    fn batch28_a_sentence_used_once_in_the_last_chapter_reaches_the_writer() {
+        // Batch 27 acceptance: 8 sentences were still copied word for word
+        // and rewritten afterwards, because a phrase used once was not in
+        // the avoid list.
+        let history = [
+            "沈砚把录音带翻了个面，按下播放键。“你听了。”".to_string(),
+            "他走了。".to_string(),
+        ];
+        let listed = recent_sentences(&history);
+        assert!(listed
+            .iter()
+            .any(|sentence| sentence.starts_with("沈砚把录音带翻了个面")));
+        // Too short to be a copied sentence.
+        assert!(!listed.iter().any(|sentence| sentence == "他走了。"));
+        assert!(recent_sentences(&[]).is_empty());
+    }
+
+    #[test]
+    fn batch28_a_line_spoken_in_two_recent_chapters_is_avoided() {
+        // Batch 27 acceptance: 第三个是我自己 came back two chapters later.
+        let history = [
+            "“第三个是我自己。”沈砚说。".to_string(),
+            "“笔迹对得上。”他说。".to_string(),
+            "“第三个是我自己。”".to_string(),
+        ];
+        assert_eq!(repeated_short_lines(&history), ["第三个是我自己"]);
+        // A lone natural reply is not a reuse.
+        assert!(repeated_short_lines(&["“上个月。”".to_string()]).is_empty());
     }
 
     #[test]
@@ -5067,6 +7375,84 @@ mod tests {
     }
 
     #[test]
+    fn batch47_a_long_copied_passage_is_found() {
+        let copied = "沈砚把底片放回牛皮纸袋，指尖在封口上停了一下，随后把纸袋塞进背包最里层，拉上拉链，起身把椅子推回桌下，走到门口又回头看了一眼那盏还亮着的台灯，才把外套搭在臂弯里，摸出钥匙扣在掌心转了一圈，确认门锁扣好。";
+        assert!(copied.chars().count() >= 80);
+        let history = vec![format!("前章结尾。{copied}然后他关灯离开。")];
+        let body = format!("本章开头。{copied}门在身后合上。");
+        let span = copied_prior_span(&history, &body).expect("long copy is found");
+        assert!(span.contains("沈砚把底片放回牛皮纸袋"));
+        assert_eq!(copied_span_findings(&history, &body).len(), 1);
+    }
+
+    #[test]
+    fn batch47_a_short_overlap_is_not_a_copied_passage() {
+        let history = vec!["她扣上盒盖，抱在怀里，转身走进雨里。".to_string()];
+        let body = "小满收好纽扣。她扣上盒盖，抱在怀里，转身走进雨里。";
+        assert!(copied_prior_span(&history, body).is_none());
+    }
+
+    #[test]
+    fn batch47_a_sentence_written_twice_in_one_chapter_is_found() {
+        let sentence = "沈砚把黄铜钥匙扣塞进贴身口袋，又隔着布料按了按。";
+        assert!(sentence.chars().count() >= 20);
+        let body = format!("{sentence}走廊尽头的灯灭了。{sentence}他贴着墙往前挪。{sentence}");
+        assert_eq!(repeated_sentence_span(&body).as_deref(), Some(sentence));
+    }
+
+    #[test]
+    fn batch47_a_broken_continuity_reply_keeps_its_valid_items() {
+        let good = json!({
+            "sentence":0,"chapter":1,"priorSentence":0,
+            "currentQuote":"走廊尽头的灯灭了","priorQuote":"走廊尽头的灯灭了",
+            "kind":"REPEATED_EVENT","reason":"同一句披露又出现"
+        });
+        let mut bad = good.clone();
+        bad["hardEvidence"] = json!({
+            "relation":"COMPLETED_OUTCOME_REPLAYED",
+            "priorOutcome":"她说了巡视时间"
+        });
+        let raw = json!({
+            "contradictions":[],"catchphrases":[],
+            "narrativeIssues":[good, bad]
+        });
+        let salvaged = salvage_continuity_payload("CHECK_CONTINUITY", &raw).expect("salvaged");
+        let items = salvaged["narrativeIssues"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.get("hardEvidence").is_none()));
+    }
+
+    #[test]
+    fn batch47_a_confirm_reply_with_an_extra_field_is_salvaged() {
+        let raw = json!({
+            "narrativeIssues":[{
+                "sentence":3,"chapter":2,"priorSentence":5,
+                "currentQuote":"她又把巡视时间说了一遍","priorQuote":"她把巡视时间说了一遍",
+                "kind":"REPEATED_EVENT","reason":"同一披露再次发生",
+                "hardEvidence":{
+                    "relation":"COMPLETED_OUTCOME_REPLAYED",
+                    "priorOutcome":"她说出了巡视时间","currentOutcome":"她说出了巡视时间"
+                }
+            }],
+            "dismissedCandidates":[{
+                "number":0,"relation":"SHOWN_TRANSITION",
+                "currentQuote":"他推门进去","earlierQuote":"他推门进去","reason":"不是重演"
+            }]
+        });
+        let salvaged =
+            salvage_continuity_payload("CONFIRM_NARRATIVE_CONTINUITY", &raw).expect("salvaged");
+        assert_eq!(salvaged["narrativeIssues"].as_array().unwrap().len(), 1);
+        let dismissed = &salvaged["dismissedCandidates"].as_array().unwrap()[0];
+        assert!(dismissed.get("reason").is_none());
+    }
+
+    #[test]
+    fn batch47_a_reply_without_known_fields_is_not_salvaged() {
+        let raw = json!({"text":"不是规范回复"});
+        assert!(salvage_continuity_payload("CHECK_CONTINUITY", &raw).is_none());
+    }
+
+    #[test]
     fn batch13_a_gesture_is_looked_for_in_eight_chapters() {
         let history = (0..8)
             .map(|index| {
@@ -5093,6 +7479,18 @@ mod tests {
     }
 
     #[test]
+    fn batch50_body_integrity_flags_json_splices_and_fences() {
+        let spliced = body_integrity_findings("他把玉珏放回案上。}，{他转身出门。");
+        assert_eq!(spliced[0]["code"], "body_integrity");
+        assert!(spliced.iter().any(|finding| finding["problem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("拼接")));
+        assert!(!body_integrity_findings("```\n他把玉珏放回案上。\n```").is_empty());
+        assert!(body_integrity_findings("他把玉珏放回案上，转身出门。").is_empty());
+    }
+
+    #[test]
     fn batch14_a_countdown_must_end_at_the_deadline() {
         let plan = json!({"craft":{}});
         let body = "7:03。倒计时浮窗跳着03:59:47。凌晨四点，批量覆盖。";
@@ -5104,5 +7502,380 @@ mod tests {
         assert!(!number_time_findings("", &plan, consistent)
             .iter()
             .any(|finding| finding["code"] == "countdown_deadline_mismatch"));
+    }
+
+    #[test]
+    fn batch38_a_count_a_prior_chapter_fixed_is_not_restated_differently() {
+        let prior = ["她默念八个字。".to_owned()];
+        let findings = established_count_findings(&prior, "她默念十个字，睁开眼。");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "established_count_changed");
+        assert!(established_count_findings(&prior, "她数了十遍。").is_empty());
+        // An ordinal describes a different occurrence, not a changed count.
+        assert!(
+            established_count_findings(&["他第一次来。".to_owned()], "他第二次来。").is_empty()
+        );
+    }
+
+    #[test]
+    fn batch38_a_date_a_prior_chapter_fixed_is_not_restated_differently() {
+        let prior = ["档案日期2003.04.12。".to_owned()];
+        let findings = established_date_findings(&prior, "档案日期2003.04.13，他签了字。");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "established_date_changed");
+        assert!(established_date_findings(&prior, "他出生在2004.05.20。").is_empty());
+    }
+
+    #[test]
+    fn batch39_a_permanent_feature_belongs_to_one_body() {
+        let bible = json!({
+            "protagonist":{"name":"沈砚","gender":"男"},
+            "antagonist":{"name":"陆照","gender":"男"},
+            "cast":[{"name":"哑伯","gender":"男","role":"老仆","relation":"旧人",
+                     "privateAgenda":"守","speechStyle":"哑","contrastWithProtagonist":"沉默",
+                     "firstAppears":1}]
+        });
+        let prior = ["沈砚的假腿磕在石阶上，一声，停一声。".to_owned()];
+        let findings =
+            character_prop_findings(&prior, "哑伯已经走了。假腿磕在石阶上，一声一声。", &bible);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "character_prop_mismatch");
+        assert!(findings[0]["quote"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("假腿"));
+        // The owner's own leg is fine, and a tool handed over is not a body.
+        assert!(character_prop_findings(&prior, "沈砚的假腿磕在石阶上。", &bible).is_empty());
+        assert!(character_prop_findings(&prior, "陆照把铁钳递给沈砚。", &bible).is_empty());
+    }
+
+    #[test]
+    fn batch39_a_relative_time_keeps_the_word_it_describes() {
+        let prior = ["十年前那个雨夜，师父蹲在炉边。".to_owned()];
+        let findings = relative_time_findings(&prior, "三十年前那个雨夜，他也蹲在炉边。");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "relative_time_changed");
+        assert!(relative_time_findings(&prior, "十年前那个雨夜，他又蹲在炉边。").is_empty());
+    }
+
+    #[test]
+    fn batch39_the_books_address_is_kept() {
+        let prior = [
+            "师父说，师父的字。".to_owned(),
+            "师父当年也点过。".to_owned(),
+        ];
+        let findings = honorific_variant_findings(&prior, "师傅在时，总说这炉火看着门。");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "honorific_variant");
+        assert!(honorific_variant_findings(&prior, "师父在时，总说这炉火看着门。").is_empty());
+    }
+
+    #[test]
+    fn batch39_an_ordinal_must_match_the_events_already_staged() {
+        let prior = [
+            "他烧香。".to_owned(),
+            "他烧香。".to_owned(),
+            "他烧香。".to_owned(),
+            "他烧香。".to_owned(),
+        ];
+        let findings = ordinal_drift_findings(&prior, "你等我烧第三回香。");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "ordinal_drift");
+        // A count that covers the staged events is left alone.
+        assert!(ordinal_drift_findings(&prior, "你等我烧第五回香。").is_empty());
+    }
+
+    #[test]
+    fn batch40_a_narration_stays_in_the_viewpoints_pronoun() {
+        let bible = json!({
+            "protagonist":{"name":"陆照","gender":"男"},
+            "antagonist":{"name":"赵大锤","gender":"男"},
+            "cast":[{"name":"柳穗","gender":"女","role":"药圃杂役","relation":"旧人",
+                     "privateAgenda":"查清","speechStyle":"脆","contrastWithProtagonist":"外柔",
+                     "firstAppears":2}]
+        });
+        let body = "陆照展开第一份。纸角微潮。她记得那日午后落了半刻雨，柳穗还咳了两声。";
+        let findings = pov_pronoun_findings(&bible, body);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "pov_pronoun_shift");
+        assert!(pov_pronoun_findings(
+            &bible,
+            "陆照展开第一份。纸角微潮。他记得那日午后落了半刻雨。"
+        )
+        .is_empty());
+        // A paragraph led by 柳穗 may open her perception with 她.
+        assert!(pov_pronoun_findings(
+            &bible,
+            "柳穗展开第一份。纸角微潮。她记得那日午后落了半刻雨。"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn batch40_an_address_must_name_someone() {
+        let bible = json!({
+            "protagonist":{"name":"陆照","gender":"男"},
+            "antagonist":{"name":"赵大锤","gender":"男"},
+            "cast":[{"name":"柳穗","gender":"女","role":"药圃杂役","relation":"旧人",
+                     "privateAgenda":"查清","speechStyle":"脆","contrastWithProtagonist":"外柔",
+                     "firstAppears":2}]
+        });
+        let prior = ["陆照管沈砚叫师兄。".to_owned()];
+        let findings =
+            dangling_address_findings(&bible, &prior, "“师叔今早咳了半盏血。”她接过碗。");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "dangling_address_term");
+        // 师兄 is already the book's address, and a name beside it binds it.
+        assert!(
+            dangling_address_findings(&bible, &prior, "“师兄今早咳了半盏血。”她接过碗。")
+                .is_empty()
+        );
+        assert!(dangling_address_findings(
+            &bible,
+            &prior,
+            "“师叔赵大锤今早咳了半盏血。”她接过碗。"
+        )
+        .is_empty());
+        // The bible itself may introduce the address.
+        let book_bible = json!({
+            "protagonist":{"name":"陆照","gender":"男"},
+            "antagonist":null,
+            "cast":[{"name":"沈砚","gender":"男","relation":"师兄"}]
+        });
+        assert!(dangling_address_findings(
+            &book_bible,
+            &[],
+            "“回去路上，看看你师兄。”婆婆把碗递出来。"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn batch40_the_last_item_is_not_given_twice() {
+        let prior = ["她从怀里掏出个油纸小包。“最后一块蜜饯。”她说。".to_owned()];
+        let findings = last_item_findings(
+            &prior,
+            "柳穗沉默了一阵，从怀里掏出个油纸小包。“最后一块蜜饯。”她说。",
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "last_item_restated");
+        assert!(
+            last_item_findings(&["她端来一碗药。".to_owned()], "“最后一块蜜饯。”她说。").is_empty()
+        );
+        assert!(last_item_findings(&prior, "“最后一块糕。”她说。").is_empty());
+    }
+
+    #[test]
+    fn batch40_a_reused_clause_is_rewritten() {
+        let prior = [
+            "柳穗忽然把自己的手腕递过来，并在他掌边。两处蚀纹一明一暗，节奏渐渐合到一处。"
+                .to_owned(),
+        ];
+        let body =
+            "柳穗沉默了一阵，把自己的手腕递过来，并在他掌边。两处蚀纹一明一暗，节奏合在一处。";
+        let findings = clause_reuse_findings(&prior, body);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "clause_reuse");
+        assert!(clause_reuse_findings(&prior, "柳穗把陶盒盖上，转身去灶前看火。").is_empty());
+    }
+
+    #[test]
+    fn batch40_the_same_experiment_does_not_run_twice() {
+        let previous =
+            "陆照蹲下。这坑他朝浆面抬了抬下巴。赵大锤把手缩进袖子。赵大锤盯着他看了半晌。";
+        let body = "陆照站起。这坑他朝浆面抬了抬下巴。赵大锤把布缠回去。赵大锤盯着他看了半晌。";
+        let findings = repeated_experiment_findings(previous, body);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "repeated_experiment");
+        assert!(
+            repeated_experiment_findings(previous, "赵大锤把铁钳插进土里，转身下山。").is_empty()
+        );
+    }
+
+    #[test]
+    fn batch40_a_lifespan_balance_has_a_source() {
+        let bible = json!({
+            "protagonist":{"name":"陆照","gender":"男"},
+            "antagonist":{"name":"赵大锤","gender":"男"},
+            "cast":[]
+        });
+        let body = "“寿元。”陆照说，“一年。”\n\n“还有九年。”他对着自己的手说。";
+        let findings = lifespan_balance_findings(&bible, &[], body);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "lifespan_balance_unexplained");
+        // A stated starting total, or a smaller balance than the prior one,
+        // is left alone.
+        assert!(lifespan_balance_findings(
+            &bible,
+            &[],
+            "师父说他原本有十年寿元。\n\n“寿元。”陆照说，“一年。”\n\n“还有九年。”"
+        )
+        .is_empty());
+        assert!(lifespan_balance_findings(
+            &bible,
+            &["“还有九年。”他说。".to_owned()],
+            "“寿元。”陆照说，“一年。”\n\n“还有八年。”"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn batch42_a_line_does_not_change_mouths() {
+        let bible = json!({
+            "protagonist":{"name":"柳穗","gender":"女"},
+            "antagonist":null,
+            "cast":[{"name":"阿沅","gender":"女"},{"name":"林恪","gender":"男"}]
+        });
+        let prior = "阿沅把炭条往炉里一塞：“炭条不往耳根底下长。”".to_owned();
+        let body = "林恪蹲下去，学她的样子：“炭条不往耳根底下长。”";
+        let findings = dialogue_reassignment_findings(&bible, &[prior], body);
+        assert!(findings.iter().any(|finding| {
+            finding["code"] == "dialogue_reassigned"
+                && finding["problem"]
+                    .as_str()
+                    .is_some_and(|problem| problem.contains("阿沅") && problem.contains("林恪"))
+        }));
+        let own_words = "林恪蹲下去，学她的样子：“炭条又不会往耳根底下钻。”";
+        assert!(dialogue_reassignment_findings(
+            &bible,
+            &["阿沅说：“炭条不往耳根底下长。”".to_owned()],
+            own_words
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn batch43_a_repeated_ambient_sound_is_not_a_material_replay() {
+        assert!(sensory_detail_only("数到第七下，炉膛里“噗”了一声。"));
+        assert!(sensory_detail_only("殿角铜铃“叮”地一响。"));
+        assert!(!sensory_detail_only(
+            "陆照把三枚废丹倒进炉口，咬破舌尖点燃青焰。"
+        ));
+        assert!(!sensory_detail_only(
+            "他把玉简翻过来，拇指按在裂纹上，裂纹又长了一寸。"
+        ));
+    }
+
+    #[test]
+    fn batch42_numbers_and_ages_must_agree_with_the_world() {
+        let findings = hard_fact_findings("炉台横三竖二，隔成九格，每格一只旧丹盒。");
+        assert!(findings
+            .iter()
+            .any(|finding| finding["code"] == "grid_count_mismatch"));
+        let ok = hard_fact_findings("炉台横三竖二，隔成六格，每格一只旧丹盒。");
+        assert!(ok
+            .iter()
+            .all(|finding| finding["code"] != "grid_count_mismatch"));
+        let age = hard_fact_findings("这条矿道废了二十年，断口还新。");
+        assert!(age
+            .iter()
+            .any(|finding| finding["code"] == "age_freshness_conflict"));
+        let unrelated = hard_fact_findings("二十年前的旧案，今天有了新线索。");
+        assert!(unrelated
+            .iter()
+            .all(|finding| finding["code"] != "age_freshness_conflict"));
+    }
+
+    #[test]
+    fn batch41_the_prose_must_reach_the_planned_scenes_and_change() {
+        let plan = json!({"craft":{
+            "situationChange":{"after":"林满被彭三的人盯上"},
+            "spine":{"change":"调包货单被当众揭开"},
+            "scenes":[
+                {"events":["林满在码头和老董为少了两箱货争起来"]},
+                {"events":["林满在面馆门板上发现一张借据"]}
+            ]
+        }});
+        let missing =
+            "林满在码头和老董为少了两箱货争起来，只记下几笔货号。回到面馆，只剩一张赊账单。";
+        let findings = planned_scene_findings(&plan, missing);
+        assert!(findings.iter().any(|finding| {
+            finding["code"] == "plan_scene_unfulfilled"
+                && finding["quote"]
+                    .as_str()
+                    .is_some_and(|quote| quote.contains("借据"))
+        }));
+        assert!(findings
+            .iter()
+            .any(|finding| finding["code"] == "plan_change_unfulfilled"));
+        let done = "林满在码头和老董为少了两箱货争起来，当众把调包货单揭开。回到面馆，门板上贴着一张借据，彭三的人盯上了他。";
+        let findings = planned_scene_findings(&plan, done);
+        assert!(findings
+            .iter()
+            .all(|finding| finding["code"] != "plan_scene_unfulfilled"));
+        assert!(findings
+            .iter()
+            .all(|finding| finding["code"] != "plan_change_unfulfilled"));
+    }
+
+    #[test]
+    fn batch38_a_dialogue_tag_binds_to_the_speaker_not_a_name_in_the_quote() {
+        let bible = json!({
+            "protagonist":{"name":"林晚","gender":"女"},
+            "antagonist":{"name":"周维真","gender":"男"},
+            "cast":[]
+        });
+        // The quote names 周维真, but 林晚 is speaking; the tag must be 她.
+        let body = "林晚把笔推过去。“周维真已经签了。”他说。";
+        let findings = pronoun_findings(body, &bible);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding["code"] == "gender_inconsistent"),
+            "{findings:?}"
+        );
+        assert!(pronoun_findings("林晚把笔推过去。“周维真已经签了。”她说。", &bible).is_empty());
+        // The object before the quote is not the speaker.
+        assert!(pronoun_findings("周维真把纸推给林晚。“你签。”他说。", &bible).is_empty());
+    }
+
+    #[test]
+    fn batch38_a_count_beside_a_quote_matches_its_length() {
+        let body = "他指着纸上：“九七年八月”，说这八个字要记住。";
+        let findings = quoted_count_findings(body);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "quoted_count_mismatch");
+        assert!(quoted_count_findings("他说“九七年八月”这五个字。").is_empty());
+    }
+
+    #[test]
+    fn batch38_a_count_naming_a_list_of_quotes_matches_the_list() {
+        let body =
+            "第一块：“癸未冬至”。第二块：“林守业”。第三块：“灵田东区”。\n\n九个字，墨色发青。";
+        let findings = quoted_count_findings(body);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["code"], "quoted_count_mismatch");
+        // A dialogue exchange is not an enumerated list.
+        assert!(quoted_count_findings("“走。”“不。”他说了三个字。").is_empty());
+    }
+
+    #[test]
+    fn batch38_the_first_paragraph_answers_the_previous_ending() {
+        let ending = "他把手按在锁屏键上，屏幕亮起，没有回弹。";
+        assert!(first_paragraph_findings(
+            ending,
+            "他再一次按下锁屏键，屏幕依旧没有回弹。\n\n天亮时，他出门。"
+        )
+        .is_empty());
+        assert!(first_paragraph_findings(ending, "第二天，他去了城西的旧货市场。").is_empty());
+        let ignored = first_paragraph_findings(
+            ending,
+            "旧货市场的摊主正在收摊，街上没什么人。\n\n他走到柜台前。",
+        );
+        assert_eq!(ignored.len(), 1);
+        assert_eq!(ignored[0]["code"], "first_paragraph_ignores_ending");
+    }
+
+    #[test]
+    fn batch38_a_model_replay_with_a_new_result_is_not_held() {
+        let earlier = "他伸手去摸内袋里的手机，左手食指按在左键上。按下去，回弹。";
+        let current = "他又伸手去摸内袋里的手机，左手食指按在锁屏键上。按下去，没有回弹。";
+        let prior = [json!({"chapterNo":2,"sentences":numbered_body_sentences(earlier)})];
+        let issue = json!({
+            "sentence":1,"chapter":2,"priorSentence":1,
+            "priorQuote":"按下去，回弹。","currentQuote":"按下去，没有回弹。",
+            "kind":"REPEATED_EVENT","reason":"同一动作重演"
+        });
+        assert!(narrative_continuity_findings(&[issue], &prior, current).is_empty());
     }
 }

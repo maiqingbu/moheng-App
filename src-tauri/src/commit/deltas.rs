@@ -64,6 +64,14 @@ fn in_delta(error: super::CommitError, delta: impl FnOnce() -> String) -> super:
     }
 }
 
+/// The GatePolicy predicates whose newest value replaces the previous one.
+fn is_single_valued_predicate(predicate: &str) -> bool {
+    matches!(
+        predicate,
+        "alive" | "location" | "faction" | "identity" | "realm" | "status"
+    )
+}
+
 fn apply_canon(
     connection: &Connection,
     delta: &CanonDelta,
@@ -142,6 +150,22 @@ fn apply_canon(
             return Err(invalid(format!(
                 "retcon source fact is not a current fact: {previous_fact_id}"
             )));
+        }
+    }
+    // Canonical duplicates and single-valued predicates: the newest fact is
+    // the current one. A restated value closes the earlier copy; a new value
+    // closes every older current value of the same subject and predicate.
+    if let Some(chapter) = &delta.valid_from_chapter_id {
+        if is_single_valued_predicate(&predicate) {
+            connection.execute(
+                "UPDATE canon_facts SET superseded_by=?1, valid_to_chapter_id=COALESCE(valid_to_chapter_id,?2), updated_at=?3 WHERE project_id=?4 AND subject_id=?5 AND predicate=?6 AND fact_id<>?1 AND superseded_by IS NULL",
+                libsql_rusqlite::params![delta.fact_id, chapter, now, project_id, subject_id, predicate],
+            )?;
+        } else {
+            connection.execute(
+                "UPDATE canon_facts SET superseded_by=?1, valid_to_chapter_id=COALESCE(valid_to_chapter_id,?2), updated_at=?3 WHERE project_id=?4 AND subject_id=?5 AND predicate=?6 AND object_json=?7 AND fact_id<>?1 AND superseded_by IS NULL",
+                libsql_rusqlite::params![delta.fact_id, chapter, now, project_id, subject_id, predicate, object_json],
+            )?;
         }
     }
     if let Some(relation_id) = &delta.relation_id {
@@ -241,6 +265,23 @@ fn apply_obligation(
     }
     let existed = row_exists(connection, "SELECT EXISTS(SELECT 1 FROM narrative_obligations WHERE project_id = ?1 AND obligation_id = ?2)", libsql_rusqlite::params![project_id, delta.obligation_id])?;
     connection.execute("INSERT INTO narrative_obligations(obligation_id, project_id, scope, obligation_type, authority_level, source_artifact_id, source_version, description, must_resolve_before_chapter, prerequisites_json, lifecycle, decision_ref, source_event_id, resume_condition_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, COALESCE(?14,'{}'), ?15, ?15) ON CONFLICT(obligation_id) DO UPDATE SET scope=excluded.scope, obligation_type=excluded.obligation_type, authority_level=excluded.authority_level, source_artifact_id=excluded.source_artifact_id, source_version=excluded.source_version, description=excluded.description, must_resolve_before_chapter=excluded.must_resolve_before_chapter, prerequisites_json=excluded.prerequisites_json, lifecycle=excluded.lifecycle, decision_ref=excluded.decision_ref, source_event_id=COALESCE(?13,narrative_obligations.source_event_id), resume_condition_json=COALESCE(?14,narrative_obligations.resume_condition_json), updated_at=excluded.updated_at", libsql_rusqlite::params![delta.obligation_id, project_id, delta.scope.clone().unwrap_or_else(|| "CHAPTER".into()), delta.obligation_type, delta.authority_level.clone().unwrap_or_else(|| "C".into()), artifact_id, version, delta.description.clone().unwrap_or_else(|| delta.obligation_id.clone()), delta.must_resolve_before_chapter, serde_json::to_string(&delta.prerequisites.clone().unwrap_or_default())?, delta.lifecycle.clone().unwrap_or_else(|| "PROPOSED".into()), delta.decision_ref, source_event_id, resume_condition, now])?;
+    // G7: a mystery obligation and its projected state are the same record;
+    // the endgame reads `mystery_states` and must see every production mystery.
+    if delta.obligation_type == "MYSTERY" {
+        let status = match delta.lifecycle.as_deref().unwrap_or("PROPOSED") {
+            "PROGRESSING" => "PROGRESSING",
+            "RESOLVED" | "FULFILLED" | "SATISFIED" | "DONE" => "RESOLVED",
+            "ABANDONED" | "CANCELLED" | "INVALIDATED" => "ABANDONED",
+            _ => "OPEN",
+        };
+        let mystery_type =
+            payload_string(payload, "mysteryType").unwrap_or_else(|| "MYSTERY".into());
+        let core_fact_id = payload_string(payload, "coreFactId");
+        connection.execute(
+            "INSERT INTO mystery_states(mystery_id, project_id, mystery_type, status, core_fact_id, reveal_before_chapter, aging_score, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7) ON CONFLICT(mystery_id) DO UPDATE SET mystery_type=excluded.mystery_type, status=excluded.status, core_fact_id=COALESCE(excluded.core_fact_id,mystery_states.core_fact_id), reveal_before_chapter=COALESCE(excluded.reveal_before_chapter,mystery_states.reveal_before_chapter), updated_at=excluded.updated_at",
+            libsql_rusqlite::params![delta.obligation_id, project_id, mystery_type, status, core_fact_id, delta.must_resolve_before_chapter, now],
+        )?;
+    }
     Ok(i64::from(!existed))
 }
 
@@ -657,5 +698,109 @@ mod relation_identity_tests {
             )
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    fn alive_fact(id: &str, chapter: &str) -> CanonDelta {
+        serde_json::from_value(json!({"factId":id,"subjectId":"沈砚","predicate":"alive",
+            "objectJson":{"value":true},"validFromChapterId":chapter,"authorityLevel":"C"}))
+        .unwrap()
+    }
+
+    #[test]
+    fn g2_a_restated_single_value_closes_the_earlier_current_fact() {
+        let conn = database();
+        apply_canon(&conn, &alive_fact("fact:first", "chapter:3"), "now", true).unwrap();
+        apply_canon(&conn, &alive_fact("fact:later", "chapter:5"), "later", true).unwrap();
+        let (superseded, valid_to): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT superseded_by,valid_to_chapter_id FROM canon_facts WHERE fact_id='fact:first'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(superseded.as_deref(), Some("fact:later"));
+        assert_eq!(valid_to.as_deref(), Some("chapter:5"));
+        let current: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM canon_facts WHERE subject_id='沈砚' AND superseded_by IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(current, 1);
+    }
+
+    #[test]
+    fn g2_a_restated_multi_value_closes_only_the_identical_object() {
+        let conn = database();
+        let owns = |id: &str, item: &str, chapter: &str| -> CanonDelta {
+            serde_json::from_value(
+                json!({"factId":id,"subjectId":"沈砚","predicate":"owns_item",
+                "objectJson":{"itemId":item},"validFromChapterId":chapter,"authorityLevel":"C"}),
+            )
+            .unwrap()
+        };
+        apply_canon(&conn, &owns("fact:usb-1", "U盘", "chapter:1"), "now", true).unwrap();
+        apply_canon(
+            &conn,
+            &owns("fact:knife", "折叠刀", "chapter:2"),
+            "now",
+            true,
+        )
+        .unwrap();
+        apply_canon(
+            &conn,
+            &owns("fact:usb-2", "U盘", "chapter:3"),
+            "later",
+            true,
+        )
+        .unwrap();
+        let current: Vec<String> = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT object_json FROM canon_facts WHERE subject_id='沈砚' AND predicate='owns_item' AND superseded_by IS NULL ORDER BY fact_id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            current,
+            vec![
+                r#"{"itemId":"折叠刀"}"#.to_string(),
+                r#"{"itemId":"U盘"}"#.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn g7_a_mystery_obligation_is_projected_into_mystery_states() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE project_meta(project_id TEXT); INSERT INTO project_meta VALUES ('p');
+            CREATE TABLE canon_events(event_id TEXT PRIMARY KEY, project_id TEXT);
+            CREATE TABLE narrative_obligations(obligation_id TEXT PRIMARY KEY, project_id TEXT, scope TEXT, obligation_type TEXT, authority_level TEXT, source_artifact_id TEXT, source_version INTEGER, description TEXT, must_resolve_before_chapter TEXT, prerequisites_json TEXT, lifecycle TEXT, decision_ref TEXT, source_event_id TEXT, resume_condition_json TEXT, created_at TEXT, updated_at TEXT);
+            CREATE TABLE mystery_states(mystery_id TEXT PRIMARY KEY, project_id TEXT, mystery_type TEXT, status TEXT, core_fact_id TEXT, reveal_before_chapter TEXT, aging_score REAL, created_at TEXT, updated_at TEXT);")
+            .unwrap();
+        let delta: ObligationDelta = serde_json::from_value(json!({
+            "obligationId":"obligation:mystery:1","obligationType":"MYSTERY","lifecycle":"PROGRESSING",
+            "description":"谁动过糖纸","mustResolveBeforeChapter":"chapter:9",
+            "payloadJson":{"mysteryType":"OBJECT_MYSTERY","sourceArtifactId":"artifact:1","sourceVersion":1}
+        }))
+        .unwrap();
+        apply_obligation(&conn, &delta, None, "now").unwrap();
+        let (kind, status, reveal): (String, String, String) = conn
+            .query_row(
+                "SELECT mystery_type,status,reveal_before_chapter FROM mystery_states WHERE mystery_id='obligation:mystery:1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (kind.as_str(), status.as_str(), reveal.as_str()),
+            ("OBJECT_MYSTERY", "PROGRESSING", "chapter:9")
+        );
     }
 }

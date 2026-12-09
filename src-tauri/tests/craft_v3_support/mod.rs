@@ -48,9 +48,14 @@ pub fn craft_plan(input: &Value, chapter: i64, vague: bool) -> Value {
         ["当铺后院", "渡口"],
         ["彭三的账房", "江边码头"],
     ];
+    let per_scene = input
+        .pointer("/chapterLengthRange/min")
+        .and_then(Value::as_i64)
+        .map(|min| min / 2 + 50)
+        .unwrap_or(950);
     let scene = |place: &str| {
         json!({"place":place,"people":[person("林满"),person("老董")],"conflict":"两人对一笔账各执一词",
-            "events":["林满和老董为一笔账争到各退一步"],"readerQuestion":format!("第{chapter}章这笔账到底是谁做的手脚")})
+            "events":["林满和老董为一笔账争到各退一步"],"readerQuestion":format!("第{chapter}章这笔账到底是谁做的手脚"),"estimatedCharacters":per_scene})
     };
     let mut plan = json!({
         "payloadSchema":"chapter-plan.r2",
@@ -76,6 +81,16 @@ pub fn craft_plan(input: &Value, chapter: i64, vague: bool) -> Value {
             "situationChange":{"before":format!("第{chapter}章开头只管记账"),"after":format!("第{chapter}章结尾被彭三盯上")},
             "scenes":[scene(places[(chapter - 1) as usize][0]),scene(places[(chapter - 1) as usize][1])],
             "newLosses":[format!("第{chapter}章失去一天的记忆")],
+            // Batch 41: one stable goal, one hook per chapter, prior hooks
+            // paid off, and a conflict signature that moves with the chapter.
+            "spine":{
+                "goal":"林满要查清彭三调包的两箱货",
+                "change":format!("第{chapter}章林满追回第{chapter}箱货"),
+                "cost":format!("第{chapter}章失去一段记忆")
+            },
+            "openLoops":[{"id":format!("L{chapter}"),"question":format!("第{chapter}章的账是谁做的手脚"),"openedChapter":chapter,"dueChapter":chapter + 2}],
+            "closedLoopIds":(1..chapter).map(|prior| format!("L{prior}")).collect::<Vec<_>>(),
+            "conflictSignature":{"place":places[(chapter - 1) as usize][0],"people":["林满","老董"],"action":format!("第{chapter}章为第{chapter}笔账争执")},
             // Each chapter ends on its own picture (real run round 9: the
             // same object at the end of chapter after chapter is a repeat).
             "endHook":format!("第{chapter}章{}", ["面馆门板上贴了一张新的借据", "码头栈桥下漂来半截船桨", "当铺柜台里多了一只铜秤砣", "祠堂供桌上的香灰被人划开", "渡口石阶上留着湿脚印"][((chapter - 1) % 5) as usize])

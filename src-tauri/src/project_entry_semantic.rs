@@ -187,7 +187,7 @@ fn profile_for(text: &str) -> SemanticProfile {
         },
         SemanticDomain::Generic => SemanticProfile {
             domain,
-            genre: "原创长篇 · 类型悬疑",
+            genre: "原创长篇 · 人物与选择",
             audience: "喜欢明确目标、人物选择和持续问题的中文长篇读者",
             mechanism: format!("“{}”会被一条可验证的行动规则改变", short_focus(text)),
             conflict: format!(

@@ -1,3 +1,10 @@
+/**
+ * DEMO ONLY.
+ *
+ * The browser demo port is selected only when VITE_BROWSER_DEMO === 'true';
+ * the formal Tauri path throws instead. Its sample volumes below are demo
+ * fixtures, not product defaults or canonical works.
+ */
 import type {
   ArtifactSummary,
   AssistantRepairPlan,

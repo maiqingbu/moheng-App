@@ -69,6 +69,85 @@ const RELEVANT_PAIRS: usize = 2;
 /// How many telling pairs (beside the person's name) two looks share to be
 /// the same look recorded twice.
 const SAME_LOOK_PAIRS: usize = 3;
+/// WM-G2: the same threshold for other details: "钥匙柄上刻着一只缺耳的猫"
+/// and "钥匙柄刻着缺耳的猫" are one detail, however worded.
+const SAME_DETAIL_PAIRS: usize = 3;
+
+/// WM-G3: memories of one bucket grouped by "the same detail, however worded"
+/// (WM-G2), through an index of telling pairs, so a bucket of thousands is
+/// not compared pair by pair (the scale test's 3,000 chapters). Pairs every
+/// group holds (a wording every record repeats) say nothing about which group
+/// it is; a group matches when three shared pairs in all make it.
+#[derive(Default)]
+struct SameDetails {
+    /// The pairs of each group's first wording.
+    pairs: Vec<BTreeSet<(char, char)>>,
+    /// Each wording already seen, to its group, so the same words always
+    /// find their group.
+    exact: std::collections::HashMap<String, usize>,
+    /// Telling pair to the groups whose first wording holds it.
+    index: std::collections::HashMap<(char, char), Vec<usize>>,
+}
+
+impl SameDetails {
+    /// The group `memory` belongs to, and whether it is a new one.
+    fn find_or_insert(&mut self, memory: &Memory, pairs: &BTreeSet<(char, char)>) -> (usize, bool) {
+        if let Some(&group) = self.exact.get(memory.detail.trim()) {
+            return (group, false);
+        }
+        let all = self.pairs.len();
+        let held_by_all = |pair: &(char, char)| {
+            all > 0
+                && self
+                    .index
+                    .get(pair)
+                    .is_some_and(|groups| groups.len() == all)
+        };
+        // Pairs held by every group are shared with all of them already.
+        let universal = pairs.iter().filter(|pair| held_by_all(pair)).count();
+        let needed = SAME_DETAIL_PAIRS.saturating_sub(universal);
+        let group = if all == 0 {
+            None
+        } else if needed == 0 {
+            Some(0)
+        } else {
+            let mut counts = std::collections::BTreeMap::<usize, usize>::new();
+            for pair in pairs {
+                if held_by_all(pair) {
+                    continue;
+                }
+                for &group in self.index.get(pair).into_iter().flatten() {
+                    *counts.entry(group).or_insert(0) += 1;
+                }
+            }
+            counts
+                .into_iter()
+                .find(|(_, count)| *count >= needed)
+                .map(|(group, _)| group)
+        };
+        let Some(group) = group else {
+            self.pairs.push(pairs.clone());
+            self.exact.insert(memory.detail.trim().to_string(), all);
+            for pair in pairs {
+                self.index.entry(*pair).or_default().push(all);
+            }
+            return (all, true);
+        };
+        (group, false)
+    }
+}
+
+/// WM-G2: the pairs two memories of one bucket are compared by: a person's
+/// look without their name in it (their name is in every look), otherwise
+/// the detail's own wording.
+fn compared_pairs(memory: &Memory) -> BTreeSet<(char, char)> {
+    let detail = crate::chapter_craft::telling_pairs(&memory.detail);
+    if SHOWN_KINDS.contains(&memory.kind.as_str()) {
+        &detail - &crate::chapter_craft::telling_pairs(&memory.subject)
+    } else {
+        detail
+    }
+}
 
 /// Kinds a person shows on the page: how they look and what they do.
 const SHOWN_KINDS: [&str; 2] = ["APPEARANCE", "HABIT"];
@@ -91,6 +170,27 @@ fn same_look((one, one_pairs): &Look<'_>, (other, other_pairs): &Look<'_>) -> bo
     one.subject == other.subject && one_pairs.intersection(other_pairs).count() >= SAME_LOOK_PAIRS
 }
 
+/// WM-G3: the memories of one subject and kind, in chapter order, so the
+/// grouping below compares only within a bucket instead of every pair.
+fn buckets(memories: &[Memory]) -> std::collections::BTreeMap<(&str, &str), Vec<usize>> {
+    let mut buckets: std::collections::BTreeMap<(&str, &str), Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (index, memory) in memories.iter().enumerate() {
+        // Looks and habits are one family: an appearance and the habit that
+        // shows it are the same worn look.
+        let kind = if look(memory).is_some() {
+            "LOOK"
+        } else {
+            memory.kind.as_str()
+        };
+        buckets
+            .entry((memory.subject.as_str(), kind))
+            .or_default()
+            .push(index);
+    }
+    buckets
+}
+
 /// Round 10 (real run round 10): looks and habits both the newest chapter
 /// and the one before it recorded (a red mark spreading, a sleeve sliding
 /// down), at their newest. The chapters keep writing them, so they are not
@@ -107,39 +207,45 @@ fn worn_memories(memories: &[Memory]) -> Vec<Look<'_>> {
         chapters: BTreeSet<i64>,
         newest: i64,
     }
-    let mut groups: Vec<Group<'_>> = Vec::new();
-    for memory in memories {
-        let Some(candidate) = look(memory) else {
-            continue;
-        };
-        match groups
-            .iter_mut()
-            .find(|group| same_look(&group.look, &candidate))
-        {
-            Some(group) => {
-                group.chapters.insert(memory.chapter);
-                if memory.chapter > group.newest {
-                    group.newest = memory.chapter;
-                    group.look = candidate;
-                }
+    let mut worn = Vec::new();
+    for indexes in buckets(memories).into_values() {
+        let mut same = SameDetails::default();
+        let mut groups: Vec<Group<'_>> = Vec::new();
+        for index in indexes {
+            let Some(candidate) = look(&memories[index]) else {
+                continue;
+            };
+            let pairs = compared_pairs(&memories[index]);
+            let (group, is_new) = same.find_or_insert(&memories[index], &pairs);
+            if is_new {
+                let chapter = candidate.0.chapter;
+                groups.push(Group {
+                    look: candidate,
+                    chapters: [chapter].into_iter().collect(),
+                    newest: chapter,
+                });
+                continue;
             }
-            None => groups.push(Group {
-                look: candidate,
-                chapters: [memory.chapter].into_iter().collect(),
-                newest: memory.chapter,
-            }),
+            let group = &mut groups[group];
+            group.chapters.insert(candidate.0.chapter);
+            if candidate.0.chapter > group.newest {
+                group.newest = candidate.0.chapter;
+                group.look = candidate;
+            }
         }
+        worn.extend(
+            groups
+                .into_iter()
+                .filter(|group| {
+                    group
+                        .chapters
+                        .iter()
+                        .any(|chapter| group.chapters.contains(&(chapter + 1)))
+                })
+                .map(|group| group.look),
+        );
     }
-    groups
-        .into_iter()
-        .filter(|group| {
-            group
-                .chapters
-                .iter()
-                .any(|chapter| group.chapters.contains(&(chapter + 1)))
-        })
-        .map(|group| group.look)
-        .collect()
+    worn
 }
 
 /// The worn looks and habits as `subject：detail`, for the writer's
@@ -154,64 +260,41 @@ pub fn worn(memories: &[Memory]) -> Vec<String> {
 /// WM-2b: the memories that may be recalled, one flag per input. A detail is
 /// formally remembered only once two different chapters state it; a single
 /// mention stays in the receipt (and in the table as staging) but does not
-/// reach the planner or the writer. Looks and habits are compared by their
-/// telling pairs, as elsewhere; other kinds need the same subject, kind and
-/// wording.
-fn established(memories: &[Memory]) -> Vec<bool> {
+/// reach the planner or the writer. WM-G2: looks compare by their telling
+/// pairs, and so do other details of one subject and kind now; short details
+/// still need the same wording. WM-G6: the read-only memory view shows the
+/// same flags, so the owner sees what is staging and what is remembered.
+pub fn established(memories: &[Memory]) -> Vec<bool> {
     let mut established = vec![false; memories.len()];
-    let mut groups: Vec<(Look<'_>, BTreeSet<i64>, Vec<usize>)> = Vec::new();
-    for (index, memory) in memories.iter().enumerate() {
-        let Some(candidate) = look(memory) else {
-            continue;
-        };
-        match groups
-            .iter_mut()
-            .find(|(known, _, _)| same_look(known, &candidate))
-        {
-            Some((_, chapters, members)) => {
-                chapters.insert(memory.chapter);
-                members.push(index);
+    for indexes in buckets(memories).into_values() {
+        let mut same = SameDetails::default();
+        let mut groups: Vec<(BTreeSet<i64>, Vec<usize>)> = Vec::new();
+        for index in indexes {
+            let memory = &memories[index];
+            let pairs = compared_pairs(memory);
+            let (group, is_new) = same.find_or_insert(memory, &pairs);
+            if is_new {
+                groups.push((BTreeSet::new(), Vec::new()));
             }
-            None => groups.push((
-                candidate,
-                [memory.chapter].into_iter().collect(),
-                vec![index],
-            )),
+            groups[group].0.insert(memory.chapter);
+            groups[group].1.push(index);
         }
-    }
-    for (_, chapters, members) in groups {
-        if chapters.len() >= 2 {
-            for index in members {
-                established[index] = true;
-            }
-        }
-    }
-    let mut occurrences: std::collections::BTreeMap<
-        (String, String, String),
-        (BTreeSet<i64>, Vec<usize>),
-    > = std::collections::BTreeMap::new();
-    for (index, memory) in memories.iter().enumerate() {
-        if look(memory).is_some() {
-            continue;
-        }
-        let entry = occurrences
-            .entry((
-                memory.subject.clone(),
-                memory.kind.clone(),
-                memory.detail.trim().to_string(),
-            ))
-            .or_default();
-        entry.0.insert(memory.chapter);
-        entry.1.push(index);
-    }
-    for (_, (chapters, members)) in occurrences {
-        if chapters.len() >= 2 {
-            for index in members {
-                established[index] = true;
+        for (chapters, members) in groups {
+            if chapters.len() >= 2 {
+                for index in members {
+                    established[index] = true;
+                }
             }
         }
     }
     established
+}
+
+/// WM-G5: what a chapter's recall keeps and what its context budget cut.
+pub struct RecallSelection {
+    pub items: Vec<Value>,
+    /// Established details left out because the chapter's budget was full.
+    pub omitted: usize,
 }
 
 /// At most `limit` of `memories` for the chapter `query` describes, as
@@ -222,6 +305,20 @@ fn established(memories: &[Memory]) -> Vec<bool> {
 /// details two chapters have stated are recalled (WM-2b); relations come
 /// before plain details at the same closeness (WM-2c).
 pub fn recall(memories: &[Memory], query: &RecallQuery<'_>, limit: usize) -> Vec<Value> {
+    recall_within(memories, query, limit, usize::MAX).items
+}
+
+/// WM-G5 (WORK_MEMORY_DESIGN §3.5): `recall` bounded by what the chapter's
+/// context can take, in characters of subject and detail, not only by a
+/// count; what does not fit is counted in `omitted` instead of silently
+/// dropped. The first detail always comes in, so a single long one is not
+/// lost to its own length.
+pub fn recall_within(
+    memories: &[Memory],
+    query: &RecallQuery<'_>,
+    limit: usize,
+    max_chars: usize,
+) -> RecallSelection {
     let plan_pairs = crate::chapter_craft::telling_pairs(query.text);
     let in_chapter = |subject: &str| {
         query
@@ -248,16 +345,19 @@ pub fn recall(memories: &[Memory], query: &RecallQuery<'_>, limit: usize) -> Vec
     // a look like a newer one of the same person is left out, and a worn one
     // is left out altogether.
     let worn = worn_memories(memories);
-    let mut seen = BTreeSet::new();
+    let mut kept: std::collections::HashMap<(&str, &str), SameDetails> =
+        std::collections::HashMap::new();
     let mut looks: Vec<Look<'_>> = Vec::new();
     let mut ranked = newest_first
         .into_iter()
         .filter(|memory| {
-            seen.insert((
-                memory.subject.as_str(),
-                memory.kind.as_str(),
-                memory.detail.as_str(),
-            ))
+            // WM-G2: a detail restated in other words is the same detail,
+            // so it is recalled once at its newest; WM-G3: the grouping runs
+            // through the pair index instead of every kept memory.
+            let same = kept
+                .entry((memory.subject.as_str(), memory.kind.as_str()))
+                .or_default();
+            same.find_or_insert(memory, &compared_pairs(memory)).1
         })
         .filter(|memory| {
             let Some(look) = look(memory) else {
@@ -295,13 +395,28 @@ pub fn recall(memories: &[Memory], query: &RecallQuery<'_>, limit: usize) -> Vec
     // Stable, so each tier stays newest first. WM-2c: within a tier a
     // relation weighs more than a plain detail, however old it is.
     ranked.sort_by_key(|(tier, memory)| (*tier, memory_type(&memory.kind) != "RELATION"));
-    ranked
-        .into_iter()
-        .take(limit)
-        .map(|(_, memory)| {
-            json!({"chapter":memory.chapter,"subject":memory.subject,"kind":memory.kind,"memoryType":memory_type(&memory.kind),"detail":memory.detail})
-        })
-        .collect()
+    let mut selected = Vec::new();
+    let mut used = 0usize;
+    let mut omitted = 0usize;
+    for (_, memory) in ranked {
+        if selected.len() >= limit {
+            omitted += 1;
+            continue;
+        }
+        let size = memory.subject.chars().count() + memory.detail.chars().count();
+        if !selected.is_empty() && used + size > max_chars {
+            omitted += 1;
+            continue;
+        }
+        used += size;
+        selected.push(
+            json!({"chapter":memory.chapter,"subject":memory.subject,"kind":memory.kind,"memoryType":memory_type(&memory.kind),"detail":memory.detail}),
+        );
+    }
+    RecallSelection {
+        items: selected,
+        omitted,
+    }
 }
 
 /// WM-2d: one recorded event as the story timeline reads it.
@@ -370,6 +485,73 @@ mod tests {
             kind: kind.into(),
             detail: detail.into(),
         }
+    }
+
+    #[test]
+    fn wm_g5_a_chapter_budget_cuts_the_rest_of_the_recall() {
+        let on_stage = ["沈砚".to_string()];
+        let query = RecallQuery {
+            on_stage: &on_stage,
+            people: &on_stage,
+            text: "",
+        };
+        let memories = [
+            memory(1, "OBJECT", "钥匙柄上刻着一只缺耳的猫"),
+            memory(3, "OBJECT", "钥匙柄上刻着一只缺耳的猫"),
+            memory(2, "OBJECT", "烟盒里压着半张车票"),
+            memory(4, "OBJECT", "烟盒里压着半张车票"),
+            memory(5, "OBJECT", "茶碗底有一道裂纹"),
+            memory(6, "OBJECT", "茶碗底有一道裂纹"),
+            memory(7, "OBJECT", "袖口内侧缝着一枚铜钱"),
+            memory(8, "OBJECT", "袖口内侧缝着一枚铜钱"),
+        ];
+        let all = recall_within(&memories, &query, 40, usize::MAX);
+        assert_eq!((all.items.len(), all.omitted), (4, 0));
+        // Room for one detail only: the newest comes in, the rest are counted.
+        let bounded = recall_within(&memories, &query, 40, 20);
+        assert_eq!(bounded.items.len(), 1);
+        assert_eq!(bounded.items[0]["chapter"], 8);
+        assert_eq!(bounded.omitted, 3);
+        // A budget too small even for one detail still keeps that one.
+        let tight = recall_within(&memories, &query, 40, 1);
+        assert_eq!(tight.items.len(), 1);
+        assert_eq!(tight.omitted, 3);
+    }
+
+    #[test]
+    fn wm_g2_a_reworded_detail_seen_in_two_chapters_is_established() {
+        let on_stage = ["沈砚".to_string()];
+        let query = RecallQuery {
+            on_stage: &on_stage,
+            people: &on_stage,
+            text: "",
+        };
+        let memories = [
+            memory(1, "OBJECT", "钥匙柄上刻着一只缺耳的猫"),
+            memory(4, "OBJECT", "钥匙柄刻着缺耳猫"),
+        ];
+        let recalled = recall(&memories, &query, 40);
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0]["chapter"], 4);
+    }
+
+    #[test]
+    fn wm_g3_different_habits_of_one_person_are_not_merged() {
+        let on_stage = ["沈砚".to_string()];
+        let query = RecallQuery {
+            on_stage: &on_stage,
+            people: &on_stage,
+            text: "",
+        };
+        let memories = [
+            memory(1, "HABIT", "习惯把手机扣在桌上"),
+            memory(3, "HABIT", "习惯把手机扣在桌上"),
+            memory(4, "HABIT", "习惯把铅笔别在耳后"),
+            memory(6, "HABIT", "进门先看表"),
+        ];
+        let recalled = recall(&memories, &query, 40);
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0]["detail"], "习惯把手机扣在桌上");
     }
 
     #[test]

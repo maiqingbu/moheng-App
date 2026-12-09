@@ -21,8 +21,10 @@ use tempfile::tempdir;
 
 const NOW: &str = "2026-08-26T00:00:00Z";
 
-/// The full set of project.db tables the V2.1 architecture §21.2 mandates.
-/// This is the "61 core tables" the acceptance gate counts.
+/// The project.db tables the V2.1 architecture §21.2 still mandates after the
+/// T50 cleanup. The 19 reserved tables that were never wired were dropped by
+/// additive migration 0021; `arcs` stays only because chapters.arc_id keeps a
+/// frozen foreign key to it.
 const EXPECTED_CORE_TABLES: &[&str] = &[
     // project & state
     "project_meta",
@@ -36,18 +38,13 @@ const EXPECTED_CORE_TABLES: &[&str] = &[
     "artifacts",
     "canonical_heads",
     "artifact_dependencies",
-    "artifact_schemas",
     "artifact_payloads",
     "commit_receipts",
     // long-form planning
-    "book_plan_index",
     "volume_plan_index",
-    "arc_plan_index",
-    "chapter_plan_index",
     "planning_state_ledger_index",
     // canon
     "canon_entities",
-    "canon_aliases",
     "canon_facts",
     "canon_relations",
     "canon_knowledge",
@@ -56,16 +53,10 @@ const EXPECTED_CORE_TABLES: &[&str] = &[
     "canon_timepoints",
     // long-term obligations
     "narrative_obligations",
-    "obligation_dependencies",
     "obligation_evidence",
     "foreshadows",
-    "foreshadow_windows",
-    "character_arc_states",
     "mystery_states",
     "reader_desires",
-    "reader_desire_events",
-    "reader_desire_evidence",
-    "narrative_taste_profile_index",
     // dependency & change
     "dependency_edges",
     "change_requests",
@@ -84,17 +75,34 @@ const EXPECTED_CORE_TABLES: &[&str] = &[
     "model_parse_results",
     "model_usage",
     "budget_reservations",
-    "prompt_registry",
     "chapter_production_budgets",
     "model_cost_ledger",
     // search / projection
+    "quality_trend_projection",
+];
+
+/// Tables T50 deliberately removed. None may reappear, and `arcs` must stay
+/// as the frozen chapters.arc_id FK target.
+const DROPPED_TABLES: &[&str] = &[
+    "artifact_schemas",
+    "book_plan_index",
+    "arc_plan_index",
+    "chapter_plan_index",
+    "canon_aliases",
+    "obligation_dependencies",
+    "foreshadow_windows",
+    "character_arc_states",
+    "reader_desire_events",
+    "reader_desire_evidence",
+    "narrative_taste_profile_index",
+    "prompt_registry",
     "chapter_index",
     "entity_index",
     "volume_health_projection",
     "book_health_projection",
     "production_timeline_projection",
     "reader_desire_health_projection",
-    "quality_trend_projection",
+    "retention_policies",
 ];
 
 fn table_names(conn: &libsql_rusqlite::Connection) -> HashSet<String> {
@@ -139,9 +147,19 @@ fn fresh_project_has_all_21_2_core_tables() {
         );
     }
     assert_fk_and_quickcheck(&connection);
-    let count = EXPECTED_CORE_TABLES.len();
-    // None of the 61 core tables may be absent: the acceptance gate forbids the
-    // previous 55-table gap.
+    // T50: the 19 never-wired reserved tables must be gone, while `arcs`
+    // stays because chapters.arc_id keeps a frozen foreign key to it.
+    for table in DROPPED_TABLES {
+        assert!(
+            !actual.contains(*table),
+            "T50 dropped table must be absent: {table}"
+        );
+    }
+    assert!(
+        actual.contains("arcs"),
+        "arcs must stay as the chapters.arc_id FK target"
+    );
+    // None of the remaining core tables may be absent.
     let missing: Vec<_> = EXPECTED_CORE_TABLES
         .iter()
         .filter(|t| !actual.contains(**t))
@@ -170,12 +188,6 @@ fn fresh_project_has_all_21_2_core_tables() {
         assert!(exists, "missing index {index}");
     }
     drop(connection);
-    // 61 tables are mandated by §21.2; canon_timepoints is added by the Canon
-    // data model (§11.1), taking the authoritative set to 62 in this migration.
-    assert_eq!(
-        count, 62,
-        "architecture §21.2 (61) + Canon data model (canon_timepoints)"
-    );
 }
 
 #[test]
@@ -769,8 +781,8 @@ fn repeated_open_does_not_repeat_migration_or_backup_storm() {
             })
             .unwrap();
         assert_eq!(
-            max_version, 19,
-            "schema version must settle at WM-2a v19 and not grow"
+            max_version, 21,
+            "schema version must settle at T50 v21 and not grow"
         );
         drop(conn);
     }

@@ -26,8 +26,6 @@ const PHRASE_WINDOW: usize = 12;
 const MAX_PHRASE_FINDINGS: usize = 3;
 const MAX_PROMISE_FINDINGS: usize = 3;
 
-const MAIN_NAMES: &[&str] = &["沈砚", "沈玥", "林薇", "周维钧", "陈伯", "小满", "老张"];
-
 const COMMON_PHRASES: &[&str] = &[
     "没有说话",
     "不知道",
@@ -43,17 +41,24 @@ const COMMON_PHRASES: &[&str] = &[
 /// Evaluates the read-only diagnostics for one finished chapter.
 ///
 /// `prior_bodies` is newest first, matching `ChapterHistory::bodies`.
+/// `known_phrases` are this story's people, places and objects: a window
+/// overlapping one is a story fact, not reused prose.
 pub fn evaluate(
     chapter_number: Option<u32>,
     plan: &Value,
     body: &str,
     prior_bodies: &[String],
+    known_phrases: &[String],
 ) -> Value {
     let mut findings = Vec::new();
     findings.extend(layout_findings(plan, body));
     findings.extend(prop_location_findings(prior_bodies, body));
     findings.extend(promise_findings(prior_bodies, plan));
-    findings.extend(phrase_repetition_findings(prior_bodies, body));
+    findings.extend(phrase_repetition_findings(
+        prior_bodies,
+        body,
+        known_phrases,
+    ));
     let counts = json!({
         "layout": count_code(&findings, "advisory_layout_position_out_of_range"),
         "propLocation": count_code(&findings, "advisory_prop_location_conflict"),
@@ -96,7 +101,7 @@ fn is_number_char(c: char) -> bool {
     c.is_ascii_digit() || "零一二三四五六七八九十两".contains(c)
 }
 
-fn parse_number(text: &str) -> Option<usize> {
+pub(crate) fn parse_number(text: &str) -> Option<usize> {
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -936,18 +941,556 @@ fn open_objects(prior_bodies: &[String]) -> Vec<Value> {
         .collect()
 }
 
-/// A derived cross-chapter ledger for the planner: the latest clock in the
-/// newest committed chapter and the objects still at their hiding place.
-/// It is rebuilt from committed prose, not persisted as a second authority.
-pub(crate) fn state_ledger(prior_bodies: &[String]) -> Value {
+/// A derived cross-chapter ledger for the planner: the latest clock, the
+/// objects still at their hiding place, and the state changes the newest
+/// plan already states (its losses and where the situation stands). The
+/// prose is only a fallback for marks the plan did not name, so no genre
+/// needs a fixed vocabulary. It is rebuilt from committed chapters, not
+/// persisted as a second authority.
+#[cfg(test)]
+pub(crate) fn state_ledger(prior_bodies: &[String], latest_plan: Option<&Value>) -> Value {
+    state_ledger_with_events(prior_bodies, latest_plan, &[])
+}
+
+/// Batch 38: the ledger also carries the facts the recent chapters already
+/// fixed — counts, dates, body parts, objects taken out of hiding and
+/// information already revealed — so the next chapter continues them
+/// instead of restating a different number or revealing the same fact as
+/// new. `actual_events` are the recorded canon events before this chapter.
+pub(crate) fn state_ledger_with_events(
+    prior_bodies: &[String],
+    latest_plan: Option<&Value>,
+    actual_events: &[Value],
+) -> Value {
+    let mut markers = latest_plan.map(plan_state_markers).unwrap_or_default();
+    if markers.len() < 3 {
+        if let Some(body) = prior_bodies.first() {
+            for marker in state_markers(body) {
+                if markers.len() >= 3 {
+                    break;
+                }
+                if markers
+                    .iter()
+                    .any(|existing| existing["name"] == marker["name"])
+                {
+                    continue;
+                }
+                markers.push(marker);
+            }
+        }
+    }
+    // A cost on a body part lasts past the chapter that wrote it, so the
+    // newest chapter naming the part wins even when the latest chapter did
+    // not mention it.
+    let mut body_parts: Vec<Value> = Vec::new();
+    for body in prior_bodies {
+        for part in body_part_states(body) {
+            if body_parts.iter().any(|known| known["name"] == part["name"]) {
+                continue;
+            }
+            body_parts.push(part);
+            if body_parts.len() >= 6 {
+                break;
+            }
+        }
+        if body_parts.len() >= 6 {
+            break;
+        }
+    }
     json!({
-        "version": 1,
+        "version": 2,
         "clock": prior_bodies.first().and_then(|body| latest_clock(body)),
         "openObjects": open_objects(prior_bodies),
-        "markers": prior_bodies.first().map(|body| state_markers(body)).unwrap_or_default(),
+        "heldObjects": held_objects(prior_bodies),
+        "counts": established_counts(prior_bodies),
+        "dates": established_dates(prior_bodies),
+        "relativeTimes": relative_times(prior_bodies),
+        "bodyParts": body_parts,
+        "revealedInfo": revealed_info(actual_events),
+        "markers": markers,
         "threads": [],
-        "hint": "本章从 clock 之后继续；取出 openObjects 里的物件时写清从原处取回；markers 是最近的状态变化，threads 是未收束的伏笔，必须继续推进或明确保留。"
+        "hint": "本章从 clock 之后继续；openObjects 是仍藏在原处的物件，heldObjects 是已经被取出、现在在角色手里的物件；counts、dates 是前文已经写定的数量和日期，必须沿用；relativeTimes 是前文已经用过的“N年前/N年后”，同一件事不能改说成另一个年数；bodyParts 是已经付出代价的部位，只能继续发展不能恢复原样；revealedInfo 是已经揭开的信息，不能再当成新发现重讲；markers 是最近的状态变化，threads 是未收束的伏笔，必须继续推进或明确保留。"
     })
+}
+
+/// Batch 38: the explicit counts the committed chapters state as facts
+/// ("八个字", "四遍", "第三次"), newest chapter first. A later chapter keeps
+/// the number instead of drifting to a different count.
+fn established_counts(prior_bodies: &[String]) -> Vec<Value> {
+    let mut counts: Vec<Value> = Vec::new();
+    'chapters: for body in prior_bodies {
+        for sentence in sentences(body) {
+            for (value, number, unit, context) in count_phrases(sentence) {
+                if counts
+                    .iter()
+                    .any(|item| item["value"].as_str() == Some(value.as_str()))
+                {
+                    continue;
+                }
+                counts.push(json!({
+                    "value": value,
+                    "number": number,
+                    "unit": unit,
+                    "context": context,
+                    "quote": sentence.chars().take(160).collect::<String>(),
+                }));
+                if counts.len() >= 6 {
+                    break 'chapters;
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Batch 38: the count phrases in one sentence as
+/// `(written, number, unit, context)`, where context is the two Han
+/// characters before the number. Only counts that name their unit are read,
+/// so a bare "一" is never a count.
+pub(crate) fn count_phrases(sentence: &str) -> Vec<(String, String, String, String)> {
+    let chars = sentence.chars().collect::<Vec<_>>();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '第' {
+            if let Some(end) = number_end(&chars, index + 1) {
+                if chars.get(end) == Some(&'次') {
+                    let number = chars[index + 1..end].iter().collect::<String>();
+                    found.push((
+                        format!("第{number}次"),
+                        number,
+                        "次".to_string(),
+                        context_before(&chars, index),
+                    ));
+                }
+            }
+        }
+        if !is_number_char(chars[index]) {
+            index += 1;
+            continue;
+        }
+        let Some(end) = number_end(&chars, index) else {
+            index += 1;
+            continue;
+        };
+        let number = chars[index..end].iter().collect::<String>();
+        let rest = chars[end..].iter().take(2).collect::<String>();
+        for unit in ["个字", "遍", "步", "句", "声"] {
+            if rest.starts_with(unit) {
+                found.push((
+                    format!("{number}{unit}"),
+                    number.clone(),
+                    unit.to_string(),
+                    context_before(&chars, index),
+                ));
+                break;
+            }
+        }
+        index = end;
+    }
+    found
+}
+
+fn number_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut end = start;
+    while end < chars.len() && is_number_char(chars[end]) {
+        end += 1;
+    }
+    (end > start).then_some(end)
+}
+
+/// The two Han characters immediately before `at`, which keep a count or a
+/// date tied to the thing it describes.
+fn context_before(chars: &[char], at: usize) -> String {
+    let mut end = at;
+    while end > 0 && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    let mut taken = 0;
+    while start > 0 && taken < 2 && is_han(chars[start - 1]) {
+        start -= 1;
+        taken += 1;
+    }
+    chars[start..end].iter().collect()
+}
+
+/// Batch 38: the absolute dates the committed chapters state, newest first.
+fn established_dates(prior_bodies: &[String]) -> Vec<Value> {
+    let mut dates: Vec<Value> = Vec::new();
+    'chapters: for body in prior_bodies {
+        for sentence in sentences(body) {
+            for (value, context) in date_phrases(sentence) {
+                if dates
+                    .iter()
+                    .any(|item| item["value"].as_str() == Some(value.as_str()))
+                {
+                    continue;
+                }
+                dates.push(json!({
+                    "value": value,
+                    "context": context,
+                    "quote": sentence.chars().take(160).collect::<String>(),
+                }));
+                if dates.len() >= 6 {
+                    break 'chapters;
+                }
+            }
+        }
+    }
+    dates
+}
+
+/// Batch 38: the relative times the committed chapters already used
+/// ("十年前", "三十年后"), newest first. The same event must not shift to
+/// another year count.
+fn relative_times(prior_bodies: &[String]) -> Vec<Value> {
+    const SUFFIXES: [&str; 6] = ["年前", "年后", "个月前", "个月后", "天前", "天后"];
+    let mut times: Vec<Value> = Vec::new();
+    for body in prior_bodies {
+        for sentence in sentences(body) {
+            for suffix in SUFFIXES {
+                for (at, _) in sentence.match_indices(suffix) {
+                    let digits = sentence[..at]
+                        .chars()
+                        .rev()
+                        .take_while(|c| is_number_char(*c))
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>();
+                    if digits.is_empty() {
+                        continue;
+                    }
+                    let value = format!("{digits}{suffix}");
+                    if times
+                        .iter()
+                        .any(|known| known["value"].as_str() == Some(value.as_str()))
+                    {
+                        continue;
+                    }
+                    times.push(json!({
+                        "value": value,
+                        "quote": sentence.chars().take(160).collect::<String>(),
+                    }));
+                    if times.len() >= 6 {
+                        return times;
+                    }
+                }
+            }
+        }
+    }
+    times
+}
+
+/// Batch 39: relative times in one sentence as `(written, contexts)`, where
+/// each context is the word that ties the time to what it describes — the
+/// two Han characters before the number and the run of up to four after the
+/// suffix. "十年前那个雨夜" yields "那个雨夜"; "断香十年前" yields "断香". A
+/// later chapter that restates the same event with another year count shares
+/// one of these contexts, which is what lets the deterministic check compare
+/// them without a fixed vocabulary.
+pub(crate) fn relative_time_phrases(sentence: &str) -> Vec<(String, Vec<String>)> {
+    const SUFFIXES: [&str; 6] = ["个月前", "个月后", "年前", "年后", "天前", "天后"];
+    const BREAKS: &str = "，。；：！？、…—,.!?;:\"'“”‘’（）()《》〈〉【】";
+    let chars = sentence.chars().collect::<Vec<_>>();
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let Some(suffix) = SUFFIXES.iter().find(|suffix| {
+            let mut cursor = index;
+            suffix.chars().all(|expected| {
+                let matched = chars.get(cursor) == Some(&expected);
+                cursor += 1;
+                matched
+            })
+        }) else {
+            index += 1;
+            continue;
+        };
+        let length = suffix.chars().count();
+        let mut number_start = index;
+        while number_start > 0 && is_number_char(chars[number_start - 1]) {
+            number_start -= 1;
+        }
+        if number_start == index {
+            index += length;
+            continue;
+        }
+        let number = chars[number_start..index].iter().collect::<String>();
+        let value = format!("{number}{suffix}");
+        let mut contexts = Vec::new();
+        let before = context_before(&chars, number_start);
+        if before.chars().count() >= 2 {
+            contexts.push(before);
+        }
+        let mut after = index + length;
+        while after < chars.len() && (chars[after].is_whitespace() || BREAKS.contains(chars[after]))
+        {
+            after += 1;
+        }
+        let after_text = chars[after..]
+            .iter()
+            .take_while(|character| is_han(**character))
+            .take(4)
+            .collect::<String>();
+        if after_text.chars().count() >= 2 {
+            contexts.push(after_text);
+        }
+        if !contexts.is_empty() {
+            found.push((value, contexts));
+        }
+        index += length;
+    }
+    found
+}
+
+/// Batch 39: the relative times the committed chapters already tied to a
+/// concrete word, newest chapter first. Only the newest value for a context
+/// is kept, so a later chapter that already corrected an older line is not
+/// reported again.
+pub(crate) fn relative_time_facts(prior_bodies: &[String]) -> Vec<Value> {
+    let mut facts: Vec<Value> = Vec::new();
+    for body in prior_bodies {
+        for sentence in sentences(body) {
+            for (value, contexts) in relative_time_phrases(sentence) {
+                for context in contexts {
+                    if facts
+                        .iter()
+                        .any(|fact| fact["context"].as_str() == Some(context.as_str()))
+                    {
+                        continue;
+                    }
+                    facts.push(json!({
+                        "value": value,
+                        "context": context,
+                        "quote": sentence.chars().take(160).collect::<String>(),
+                    }));
+                    if facts.len() >= 12 {
+                        return facts;
+                    }
+                }
+            }
+        }
+    }
+    facts
+}
+
+/// Batch 38: absolute dates in one sentence as `(written, context)`.
+pub(crate) fn date_phrases(sentence: &str) -> Vec<(String, String)> {
+    let chars = sentence.chars().collect::<Vec<_>>();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index + 5 <= chars.len() {
+        if chars[index..index + 4].iter().all(|c| c.is_ascii_digit()) {
+            let year = chars[index..index + 4].iter().collect::<String>();
+            if let Some((used, written)) = date_tail(&chars[index + 4..]) {
+                found.push((format!("{year}{written}"), context_before(&chars, index)));
+                index += 4 + used;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    found
+}
+
+/// A date after its four-digit year: `.04.12`, `-4-12`, `/04/12` or
+/// `年4月12日`. Returns the tail as written and how many characters it used.
+fn date_tail(chars: &[char]) -> Option<(usize, String)> {
+    let mut used = 0;
+    let separator = *chars.first()?;
+    if ".-/．".contains(separator) {
+        used += 1;
+        let month_start = used;
+        while used < chars.len() && chars[used].is_ascii_digit() && used - month_start < 2 {
+            used += 1;
+        }
+        if used == month_start || !".-/．".contains(*chars.get(used)?) {
+            return None;
+        }
+        used += 1;
+        let day_start = used;
+        while used < chars.len() && chars[used].is_ascii_digit() && used - day_start < 2 {
+            used += 1;
+        }
+        if used == day_start {
+            return None;
+        }
+    } else if separator == '年' {
+        used += 1;
+        let month_start = used;
+        while used < chars.len() && chars[used].is_ascii_digit() && used - month_start < 2 {
+            used += 1;
+        }
+        if used == month_start || chars.get(used) != Some(&'月') {
+            return None;
+        }
+        used += 1;
+        let day_start = used;
+        while used < chars.len() && chars[used].is_ascii_digit() && used - day_start < 2 {
+            used += 1;
+        }
+        if used == day_start {
+            return None;
+        }
+        if chars.get(used) == Some(&'日') {
+            used += 1;
+        }
+    } else {
+        return None;
+    }
+    Some((used, chars[..used].iter().collect::<String>()))
+}
+
+/// Batch 38: objects a committed chapter took out of their hiding place and
+/// no later chapter put back. The writer starts from the protagonist
+/// already holding them instead of finding them again.
+fn held_objects(prior_bodies: &[String]) -> Vec<Value> {
+    let mut hidden: Vec<ObjectEvent> = Vec::new();
+    let mut held: Vec<ObjectEvent> = Vec::new();
+    for prior in prior_bodies.iter().rev() {
+        for event in object_events(prior) {
+            match event.kind {
+                ObjectEventKind::Placed => {
+                    held.retain(|known| !same_object(&known.object, &event.object));
+                    apply_object_event(&mut hidden, event);
+                }
+                ObjectEventKind::Retrieved => {
+                    if let Some(index) = hidden.iter().position(|known| {
+                        same_object(&known.object, &event.object)
+                            && locations_match(&known.location, &event.location)
+                    }) {
+                        let mut taken = hidden.remove(index);
+                        taken.location = String::new();
+                        held.retain(|known| !same_object(&known.object, &taken.object));
+                        held.push(taken);
+                    }
+                }
+            }
+        }
+    }
+    held.into_iter()
+        .take(6)
+        .map(|event| {
+            json!({
+                "name": event.object,
+                "quote": event.quote.chars().take(160).collect::<String>()
+            })
+        })
+        .collect()
+}
+
+/// Batch 38: what the committed chapters already revealed or obtained, from
+/// the recorded canon events, so the next chapter does not present it as a
+/// new discovery.
+fn revealed_info(actual_events: &[Value]) -> Vec<Value> {
+    let mut info: Vec<Value> = Vec::new();
+    for event in actual_events {
+        let kind = event["eventType"].as_str().unwrap_or_default();
+        if !matches!(kind, "REVEAL" | "DISCOVERY" | "GAIN" | "MYSTERY_RESOLVED") {
+            continue;
+        }
+        let quote = event["quote"].as_str().unwrap_or_default();
+        if quote.is_empty() || info.iter().any(|item| item["quote"] == quote) {
+            continue;
+        }
+        info.push(json!({
+            "kind": kind,
+            "chapterNo": event["chapterNo"],
+            "quote": quote.chars().take(160).collect::<String>(),
+        }));
+        if info.len() >= 6 {
+            break;
+        }
+    }
+    info
+}
+
+/// Batch 38: a body part that a committed chapter already made carry a
+/// lasting change, so the next chapter continues it as a cost.
+fn body_part_states(body: &str) -> Vec<Value> {
+    let mut parts: Vec<Value> = Vec::new();
+    for sentence in sentences(body) {
+        for clause in sentence.split(|c| "，,；;：:。！？!?—".contains(c)) {
+            let clause = clause.trim();
+            if clause.is_empty() {
+                continue;
+            }
+            let Some(name) = COST_BODY_PARTS
+                .iter()
+                .find(|part| clause.contains(**part))
+                .copied()
+            else {
+                continue;
+            };
+            if !BODY_CHANGES.iter().any(|token| clause.contains(*token)) {
+                continue;
+            }
+            if parts.iter().any(|known| known["name"] == name) {
+                continue;
+            }
+            parts.push(json!({
+                "name": name,
+                "value": clause.chars().take(120).collect::<String>(),
+            }));
+            if parts.len() >= 6 {
+                return parts;
+            }
+        }
+    }
+    parts
+}
+
+/// Batch 38: the established count facts, for the deterministic rewrite
+/// check that reads the same list.
+pub(crate) fn established_count_facts(prior_bodies: &[String]) -> Vec<Value> {
+    established_counts(prior_bodies)
+}
+
+/// Batch 38: the established date facts, for the deterministic rewrite
+/// check that reads the same list.
+pub(crate) fn established_date_facts(prior_bodies: &[String]) -> Vec<Value> {
+    established_dates(prior_bodies)
+}
+
+/// Batch 35: the lasting state the newest plan already states. `newLosses`
+/// is what the chapter took away; `situationChange.after` is where the
+/// protagonist stands at its end. Neither depends on a fixed noun list, so
+/// a relationship, a debt or a science-fiction body state is a marker too.
+fn plan_state_markers(plan: &Value) -> Vec<Value> {
+    let craft = &plan["craft"];
+    if !craft.is_object() {
+        return Vec::new();
+    }
+    let mut markers: Vec<Value> = Vec::new();
+    for loss in craft["newLosses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let loss = loss.trim();
+        if loss.is_empty() {
+            continue;
+        }
+        let name = loss.chars().take(20).collect::<String>();
+        if markers.iter().any(|marker| marker["name"] == name) {
+            continue;
+        }
+        markers.push(json!({"name": name, "value": loss, "quote": ""}));
+        if markers.len() >= 3 {
+            return markers;
+        }
+    }
+    let after = craft["situationChange"]["after"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
+    if !after.is_empty() && markers.len() < 3 {
+        markers.push(json!({"name": "处境", "value": after, "quote": ""}));
+    }
+    markers
 }
 
 /// Batch 23: the lasting marks the next chapter must not reset — the original
@@ -958,9 +1501,29 @@ const STATE_NOUNS: [&str; 15] = [
 ];
 /// The body parts this story writes its cost on; a part with a change is a
 /// marker even when the prose names no separate mark.
-const COST_BODY_PARTS: [&str; 15] = [
-    "指甲", "小指", "指根", "指节", "指尖", "掌心", "虎口", "手腕", "手背", "后颈", "左耳", "右耳",
-    "耳朵", "耳廓", "耳垂",
+const COST_BODY_PARTS: [&str; 22] = [
+    "指甲",
+    "指甲盖",
+    "小指",
+    "食指",
+    "中指",
+    "无名指",
+    "拇指",
+    "指根",
+    "指节",
+    "指腹",
+    "指背",
+    "指尖",
+    "掌心",
+    "虎口",
+    "手腕",
+    "手背",
+    "后颈",
+    "左耳",
+    "右耳",
+    "耳朵",
+    "耳廓",
+    "耳垂",
 ];
 /// How the mark or part changes: reaching, spreading, deepening, fading, or
 /// being produced.  A bare mention of the noun is not a change.
@@ -997,7 +1560,7 @@ const STATE_CHANGES: [&str; 29] = [
 ];
 /// A body part needs a change of its own state; a position word such as
 /// "停在" describes a momentary action and is not a lasting change.
-const BODY_CHANGES: [&str; 27] = [
+const BODY_CHANGES: [&str; 29] = [
     "蔓延",
     "扩大",
     "加深",
@@ -1025,6 +1588,11 @@ const BODY_CHANGES: [&str; 27] = [
     "震颤",
     "没了",
     "漫",
+    // Batch 29: the cost this story writes on the ear is ringing, which the
+    // mark vocabulary did not recognize, so the accepted chapters carried no
+    // marker at all.
+    "响",
+    "鸣",
 ];
 
 /// The newest chapter's explicit state changes, such as where the crack has
@@ -1125,12 +1693,31 @@ fn quote_for_window(body: &str, window: &str) -> String {
         .unwrap_or_else(|| window.to_owned())
 }
 
-fn phrase_repetition_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+fn phrase_repetition_findings(
+    prior_bodies: &[String],
+    body: &str,
+    known_phrases: &[String],
+) -> Vec<Value> {
     let prior = prior_bodies
         .iter()
         .map(|text| normalize(text))
         .collect::<Vec<_>>();
     let normalized = normalize(body).chars().collect::<Vec<_>>();
+    // Batch 36: mark every character that belongs to a story name, place or
+    // object. A window overlapping one is a fact, not reused prose; this
+    // also stops a window that cuts a name in half from being reported.
+    let mut known_mask = vec![false; normalized.len()];
+    for phrase in known_phrases {
+        let phrase = normalize(phrase).chars().collect::<Vec<_>>();
+        if phrase.len() < 2 || phrase.len() > normalized.len() {
+            continue;
+        }
+        for start in 0..=normalized.len() - phrase.len() {
+            if normalized[start..start + phrase.len()] == phrase[..] {
+                known_mask[start..start + phrase.len()].fill(true);
+            }
+        }
+    }
     let mut findings = Vec::new();
     let mut quotes = Vec::new();
     let mut index = 0;
@@ -1139,11 +1726,11 @@ fn phrase_repetition_findings(prior_bodies: &[String], body: &str) -> Vec<Value>
             .iter()
             .collect::<String>();
         let han = window.chars().filter(|c| is_han(*c)).count();
-        let common = MAIN_NAMES
+        let known = known_mask[index..index + PHRASE_WINDOW]
             .iter()
-            .chain(COMMON_PHRASES.iter())
-            .any(|phrase| window.contains(*phrase));
-        if han >= 8 && !common && prior.iter().any(|chapter| chapter.contains(&window)) {
+            .any(|known| *known);
+        let common = COMMON_PHRASES.iter().any(|phrase| window.contains(phrase));
+        if han >= 8 && !known && !common && prior.iter().any(|chapter| chapter.contains(&window)) {
             let quote = quote_for_window(body, &window);
             if !quotes.contains(&quote) {
                 quotes.push(quote.clone());
@@ -1164,10 +1751,18 @@ fn phrase_repetition_findings(prior_bodies: &[String], body: &str) -> Vec<Value>
 /// The deterministic prop-location and phrase-repetition findings in the
 /// rewrite review's rule-finding shape, so the writer fixes them in this
 /// chapter instead of the audit only recording them.
-pub(crate) fn rewrite_findings(prior_bodies: &[String], body: &str) -> Vec<Value> {
+pub(crate) fn rewrite_findings(
+    prior_bodies: &[String],
+    body: &str,
+    known_phrases: &[String],
+) -> Vec<Value> {
     prop_location_findings(prior_bodies, body)
         .into_iter()
-        .chain(phrase_repetition_findings(prior_bodies, body))
+        .chain(phrase_repetition_findings(
+            prior_bodies,
+            body,
+            known_phrases,
+        ))
         .map(|finding| {
             let prop =
                 finding["code"].as_str() == Some("advisory_prop_location_conflict");
@@ -1196,7 +1791,7 @@ mod tests {
             .iter()
             .map(|text| (*text).to_owned())
             .collect::<Vec<_>>();
-        evaluate(Some(7), plan, body, &prior)
+        evaluate(Some(7), plan, body, &prior, &[])
     }
 
     #[test]
@@ -1296,10 +1891,27 @@ mod tests {
     }
 
     #[test]
+    fn batch30_a_current_story_name_is_not_a_reused_phrase() {
+        // The check used to carry a fixed list of one sample's names, so any
+        // other story's cast could be reported as a copied phrase.
+        let prior = ["沈砚把门推开屋里空无一人。".to_owned()];
+        let body = "沈砚把门推开屋里空无一人。";
+        let with_names = evaluate(Some(7), &json!({}), body, &prior, &["沈砚".to_owned()]);
+        assert_eq!(with_names["counts"]["phraseRepetition"], 0);
+        let without_names = evaluate(Some(7), &json!({}), body, &prior, &[]);
+        assert!(
+            without_names["counts"]["phraseRepetition"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+    }
+
+    #[test]
     fn rewrite_findings_carry_a_prop_location_conflict() {
         let prior = ["他把U盘塞进恒温箱的散热格栅。".to_owned()];
         let body = "他把U盘从贴身口袋摸出来。";
-        let findings = rewrite_findings(&prior, body);
+        let findings = rewrite_findings(&prior, body, &[]);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0]["code"], "prop_location_conflict");
         assert!(findings[0]["problem"]
@@ -1312,39 +1924,106 @@ mod tests {
     fn rewrite_findings_carry_a_repeated_phrase() {
         let prior = ["格栅里渗出一滴蓝灰色的冷凝液，比锈淡，比水稠。".to_owned()];
         let body = "恒温箱的缝隙里渗出一滴蓝灰色的冷凝液，比锈淡，比水稠。";
-        let findings = rewrite_findings(&prior, body);
+        let findings = rewrite_findings(&prior, body, &[]);
         assert!(findings
             .iter()
             .any(|finding| finding["code"] == "cross_chapter_phrase_repetition"));
     }
 
     #[test]
+    fn batch36_a_scene_place_is_not_a_repeated_phrase() {
+        let prior = ["他走进一楼技术安全部的办公室，把门带上。".to_owned()];
+        let body = "他走进一楼技术安全部的办公室，灯还亮着。";
+        let findings = rewrite_findings(&prior, body, &["一楼技术安全部".to_owned()]);
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding["code"] == "cross_chapter_phrase_repetition"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn batch36_a_partial_name_is_not_a_repeated_phrase() {
+        let prior = ["沈砚走进库房的门口，灯还亮着。".to_owned()];
+        let body = "沈砚走进库房的门口，风从窗缝里进来。";
+        let findings = rewrite_findings(&prior, body, &["沈砚".to_owned()]);
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding["code"] == "cross_chapter_phrase_repetition"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn batch36_a_gesture_is_still_a_repeated_phrase() {
+        let prior = ["他把抹布在手里绞了一绞，水顺着指缝往下滴。".to_owned()];
+        let body = "抹布在手里绞了一绞，水顺着指缝往下滴，落在案板上。";
+        let findings = rewrite_findings(&prior, body, &["一楼技术安全部".to_owned()]);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding["code"] == "cross_chapter_phrase_repetition"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
     fn state_ledger_reports_the_latest_clock_and_open_object() {
         let prior = ["15:40，他把U盘塞进恒温箱的散热格栅。16:02，他锁上门。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["clock"], "16:02");
         assert_eq!(ledger["openObjects"][0]["name"], "U盘");
         assert_eq!(ledger["openObjects"][0]["location"], "恒温箱散热格栅");
     }
 
     #[test]
+    fn batch35_a_loss_from_the_plan_is_a_marker_without_a_fixed_word() {
+        let plan = json!({
+            "craft": {
+                "newLosses": ["失去两周的缓冲期"],
+                "situationChange": {"after": "书店暂时保住，但她欠下顾行舟一个人情"}
+            }
+        });
+        let ledger = state_ledger(&["雨停了。".to_string()], Some(&plan));
+        let markers = ledger["markers"].as_array().unwrap();
+        assert_eq!(markers[0]["name"], json!("失去两周的缓冲期"));
+        assert_eq!(markers[1]["name"], json!("处境"));
+        assert_eq!(
+            markers[1]["value"],
+            json!("书店暂时保住，但她欠下顾行舟一个人情")
+        );
+    }
+
+    #[test]
+    fn batch35_the_plan_marker_comes_before_the_prose_fallback() {
+        let plan = json!({"craft": {"newLosses": ["欠下一个人情"]}});
+        let ledger = state_ledger(&["左耳的耳鸣又响了一阵。".to_string()], Some(&plan));
+        let markers = ledger["markers"].as_array().unwrap();
+        assert_eq!(markers[0]["name"], json!("欠下一个人情"));
+        assert!(markers.len() >= 2, "{ledger}");
+        assert!(markers.len() <= 3, "{ledger}");
+    }
+
+    #[test]
     fn state_ledger_reads_a_chinese_numeral_clock() {
         let prior = ["九点四十七，他到了。晚上十点整，灯灭了。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["clock"], "22:00");
     }
 
     #[test]
     fn state_ledger_does_not_read_the_adverb_yi_dian_as_a_clock() {
         let prior = ["纸和塑料碰出一点轻响，红灯一点一点地闪。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["clock"].is_null());
     }
 
     #[test]
     fn state_ledger_tracks_objects_placed_with_put_down_verbs() {
         let prior = ["沈砚把工牌放在桌沿。他把存储盘搁在抽屉里。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         let names = ledger["openObjects"]
             .as_array()
             .unwrap()
@@ -1358,7 +2037,7 @@ mod tests {
     #[test]
     fn state_ledger_does_not_track_light_or_a_simile_as_an_object() {
         let prior = ["光压在纸上。像压在门缝里压久了。他把光盘收进抽屉。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         let names = ledger["openObjects"]
             .as_array()
             .unwrap()
@@ -1373,7 +2052,7 @@ mod tests {
     #[test]
     fn state_ledger_tracks_an_object_in_another_genre() {
         let prior = ["他把残玉放进青囊里。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["openObjects"][0]["name"], "残玉");
         assert_eq!(ledger["openObjects"][0]["location"], "青囊");
     }
@@ -1384,7 +2063,7 @@ mod tests {
             "他从青囊里摸出残玉。".to_owned(),
             "他把残玉放进青囊里。".to_owned(),
         ];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
@@ -1394,14 +2073,14 @@ mod tests {
             "他从卡槽里拔下芯片。".to_owned(),
             "他把芯片插进卡槽。".to_owned(),
         ];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
     fn state_ledger_tracks_a_subject_initial_placement() {
         let prior = ["芯片插进卡槽。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["openObjects"][0]["name"], "芯片");
         assert_eq!(ledger["openObjects"][0]["location"], "卡槽");
     }
@@ -1409,21 +2088,21 @@ mod tests {
     #[test]
     fn state_ledger_ignores_an_adverbial_subject() {
         let prior = ["一条主街斜着插进坡里。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
     fn state_ledger_ignores_a_conjunction_object() {
         let prior = ["地址抄在纸上，折好，塞进外套内袋，和相机贴在一起。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
     fn state_ledger_trims_the_filler_in_a_put_down_frame() {
         let prior = ["男人把匣子往桌上一放。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["openObjects"][0]["name"], "匣子");
         assert_eq!(ledger["openObjects"][0]["location"], "桌上");
     }
@@ -1431,7 +2110,7 @@ mod tests {
     #[test]
     fn state_ledger_keeps_a_noun_that_starts_with_a_measure() {
         let prior = ["他把本子塞进口袋。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["openObjects"][0]["name"], "本子");
         assert_eq!(ledger["openObjects"][0]["location"], "口袋");
     }
@@ -1439,14 +2118,14 @@ mod tests {
     #[test]
     fn state_ledger_ignores_an_adverb_subject() {
         let prior = ["她数出几张钞票，硬塞进他手里。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
     fn state_ledger_carries_an_object_across_clauses() {
         let prior = ["他把硬盘拔下来，塞进外套内袋。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["openObjects"][0]["name"], "硬盘");
         assert_eq!(ledger["openObjects"][0]["location"], "外套袋");
     }
@@ -1454,7 +2133,7 @@ mod tests {
     #[test]
     fn state_ledger_places_a_prepared_object_from_the_previous_clause() {
         let prior = ["他把纸折好，收进内袋。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["openObjects"][0]["name"], "纸");
         assert_eq!(ledger["openObjects"][0]["location"], "袋");
     }
@@ -1462,21 +2141,21 @@ mod tests {
     #[test]
     fn state_ledger_ignores_a_pushed_door_as_a_stored_object() {
         let prior = ["他把门推开，塞进一把钥匙。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
     fn state_ledger_ignores_a_body_part_placement() {
         let prior = ["他把手放在桌沿。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
     fn state_ledger_ignores_a_directional_insertion() {
         let prior = ["他把密钥插进去，红框抖了抖。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
@@ -1486,14 +2165,14 @@ mod tests {
             "他从散热格栅里取出U盘。".to_owned(),
             "他把U盘塞进恒温箱的散热格栅。".to_owned(),
         ];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["openObjects"].as_array().is_some_and(Vec::is_empty));
     }
 
     #[test]
     fn state_ledger_reports_a_crack_marker() {
         let prior = ["左手小指指甲盖的灰白裂纹正缓慢蔓延至指节。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["markers"][0]["name"], "裂纹");
     }
 
@@ -1503,7 +2182,7 @@ mod tests {
             "动作很熟，闭着眼都能做，可今天他拖到第三遍时，指尖停在了半空——那批标注为“损坏”的旧记忆档案里，有一份的损坏纹路不对"
                 .to_owned(),
         ];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["markers"].as_array().is_some_and(Vec::is_empty));
     }
 
@@ -1512,7 +2191,7 @@ mod tests {
         // Batch 23: the story's cost is written as a mark, not only as a crack.
         let prior =
             ["掌心有一圈秤盘压出的红印。铁皮发红，靠近柜底的地方又添了一道刮痕。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["markers"][0]["name"], "红印");
         assert_eq!(ledger["markers"][1]["name"], "刮痕");
     }
@@ -1520,7 +2199,7 @@ mod tests {
     #[test]
     fn state_ledger_reports_a_body_part_that_changed() {
         let prior = ["他的左耳轮廓显出来，右耳还埋在阴影里。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert_eq!(ledger["markers"][0]["name"], "左耳");
     }
 
@@ -1532,7 +2211,7 @@ mod tests {
             "起初只是发麻，从指根往掌心漫。他的右手小指不听使唤。签名栏干干净净，刮痕没了。"
                 .to_owned(),
         ];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         let names: Vec<&str> = ledger["markers"]
             .as_array()
             .unwrap()
@@ -1543,9 +2222,19 @@ mod tests {
     }
 
     #[test]
+    fn batch29_a_ringing_ear_is_a_cost_marker() {
+        // The batch 27 acceptance wrote the left ear ringing in eight of ten
+        // chapters, but the change vocabulary only knew marks and numbness,
+        // so the marker list stayed empty.
+        let prior = ["左耳里又响了一下，动静比清早那阵轻。".to_owned()];
+        let ledger = state_ledger(&prior, None);
+        assert_eq!(ledger["markers"][0]["name"], "左耳");
+    }
+
+    #[test]
     fn state_markers_do_not_read_a_momentary_action_as_a_lasting_state() {
         let prior = ["他用指节敲了敲门。指尖停在了半空。她把橡皮筋从手腕上褪下来。".to_owned()];
-        let ledger = state_ledger(&prior);
+        let ledger = state_ledger(&prior, None);
         assert!(ledger["markers"].as_array().is_some_and(Vec::is_empty));
     }
 
@@ -1601,5 +2290,52 @@ mod tests {
         let prior = ["凌晨一点，他把神经接口的贴片按在太阳穴上。系统弹出红色预警：非授权深层接入，十秒后锁定。"];
         let report = evaluate_body(&json!({}), "", &prior);
         assert_eq!(report["counts"]["promise"], 0);
+    }
+
+    #[test]
+    fn batch38_the_ledger_carries_counts_dates_and_a_cost_the_chapter_fixed() {
+        let prior = [
+            "他从青囊里摸出残玉。".to_owned(),
+            "他把残玉放进青囊里。".to_owned(),
+            "档案日期2003.04.12。".to_owned(),
+            "她默念八个字。".to_owned(),
+            "右手的食指一阵发麻。".to_owned(),
+        ];
+        let ledger = state_ledger_with_events(&prior, None, &[]);
+        assert!(
+            ledger["heldObjects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|object| object["name"] == "残玉"),
+            "{ledger}"
+        );
+        assert_eq!(ledger["dates"][0]["value"], "2003.04.12");
+        assert_eq!(ledger["counts"][0]["value"], "八个字");
+        assert_eq!(ledger["bodyParts"][0]["name"], "食指");
+    }
+
+    #[test]
+    fn batch38_the_ledger_records_the_relative_times_already_used() {
+        let prior = [
+            "三十年前，他把这截香塞给我。".to_owned(),
+            "十年前那个雨夜，师父掰了半块饼。".to_owned(),
+        ];
+        let ledger = state_ledger_with_events(&prior, None, &[]);
+        let times = ledger["relativeTimes"].as_array().unwrap();
+        assert!(times.iter().any(|time| time["value"] == "三十年前"));
+        assert!(times.iter().any(|time| time["value"] == "十年前"));
+    }
+
+    #[test]
+    fn batch38_the_ledger_records_what_was_already_revealed() {
+        let events = vec![
+            json!({"chapterNo":3,"eventType":"REVEAL","quote":"盒底压着一张旧照片。"}),
+            json!({"chapterNo":3,"eventType":"CONFRONTATION","quote":"两人在走廊争执。"}),
+        ];
+        let ledger = state_ledger_with_events(&[], None, &events);
+        let revealed = ledger["revealedInfo"].as_array().unwrap();
+        assert_eq!(revealed.len(), 1);
+        assert_eq!(revealed[0]["kind"], "REVEAL");
     }
 }

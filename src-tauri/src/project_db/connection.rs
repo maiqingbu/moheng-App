@@ -42,6 +42,9 @@ const CRAFT_STYLE_SAMPLE_MIGRATION: &str =
 const WM1_WORK_MEMORY_MIGRATION: &str = include_str!("../../migrations/0018_wm1_work_memory.sql");
 const WM2_OWNER_CORRECTIONS_MIGRATION: &str =
     include_str!("../../migrations/0019_wm2_owner_corrections.sql");
+const WM3_SYNC_STATE_MIGRATION: &str = include_str!("../../migrations/0020_wm3_sync_state.sql");
+const T50_DROP_RESERVED_TABLES_MIGRATION: &str =
+    include_str!("../../migrations/0021_t50_drop_reserved_tables.sql");
 
 pub fn open_connection(path: &Path, read_only: bool) -> Result<Connection, DatabaseError> {
     let existed = path.is_file();
@@ -231,6 +234,27 @@ pub fn project_needs_migration(connection: &Connection) -> Result<bool, Database
             |row| row.get(0),
         )
         .optional()?;
+    let applied_v19: Option<i64> = connection
+        .query_row(
+            "SELECT version FROM migration_history WHERE version = 19",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let applied_v20: Option<i64> = connection
+        .query_row(
+            "SELECT version FROM migration_history WHERE version = 20",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let applied_v21: Option<i64> = connection
+        .query_row(
+            "SELECT version FROM migration_history WHERE version = 21",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
     Ok(applied.is_none()
         || applied_v3.is_none()
         || applied_v4.is_none()
@@ -246,7 +270,10 @@ pub fn project_needs_migration(connection: &Connection) -> Result<bool, Database
         || applied_v15.is_none()
         || applied_v16.is_none()
         || applied_v17.is_none()
-        || applied_v18.is_none())
+        || applied_v18.is_none()
+        || applied_v19.is_none()
+        || applied_v20.is_none()
+        || applied_v21.is_none())
 }
 
 fn migration_recorded(connection: &Connection, version: i64) -> Result<bool, DatabaseError> {
@@ -365,6 +392,8 @@ pub fn migrate_project(
         apply_numbered_migration(connection, 17, CRAFT_STYLE_SAMPLE_MIGRATION, now)?;
         apply_numbered_migration(connection, 18, WM1_WORK_MEMORY_MIGRATION, now)?;
         apply_numbered_migration(connection, 19, WM2_OWNER_CORRECTIONS_MIGRATION, now)?;
+        apply_numbered_migration(connection, 20, WM3_SYNC_STATE_MIGRATION, now)?;
+        apply_numbered_migration(connection, 21, T50_DROP_RESERVED_TABLES_MIGRATION, now)?;
         connection.execute("INSERT OR IGNORE INTO project_meta(project_id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)", [project_id, title, now])?;
         Ok::<_, DatabaseError>(())
     })();

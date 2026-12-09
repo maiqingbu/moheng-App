@@ -158,6 +158,25 @@ fn wm2a_the_planner_and_the_writer_are_given_the_corrections() {
 }
 
 #[test]
+fn wm2a_a_correction_about_a_name_the_work_never_states_is_refused() {
+    let (_temp, state, project_id) = project();
+    let error = ai_novel_production_system_core::commands::execute_command_impl(
+        &state,
+        json!({
+            "type":"memory_correction_add","commandId":"wm2:unknown",
+            "idempotencyKey":"wm2:unknown:key","projectId":project_id,
+            "expectedRevision":state.manager.project_revision(&project_id).unwrap(),
+            "requestedAt":NOW,"payload":{"content":"别再写他会飞","subject":"从未出现的人"}
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("WM2_CORRECTION_SUBJECT_UNKNOWN"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn wm2a_a_retried_command_records_its_correction_once() {
     let (_temp, state, project_id) = project();
     for _ in 0..2 {

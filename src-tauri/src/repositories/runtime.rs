@@ -664,6 +664,29 @@ impl DurableJobService {
             "UPDATE jobs SET current_stage=?1, updated_at=?2 WHERE project_id=?3 AND job_id=?4",
             libsql_rusqlite::params![stage, now, project_id, job_id],
         )?;
+        // G5: the plan row and the execution row are the same step. Every
+        // finished stage closes and the current stage starts, so a completed
+        // job never shows queued steps.
+        connection.execute(
+            "UPDATE job_steps SET status='COMPLETED', finished_at=COALESCE(finished_at,?1), \
+             started_at=COALESCE(started_at,?1) \
+             WHERE project_id=?2 AND job_id=?3 AND status<>'COMPLETED' AND step_no < \
+             (SELECT step_no FROM job_steps WHERE project_id=?2 AND job_id=?3 AND step_type=?4 LIMIT 1)",
+            libsql_rusqlite::params![now, project_id, job_id, stage],
+        )?;
+        if stage == "COMPLETED" {
+            connection.execute(
+                "UPDATE job_steps SET status='COMPLETED', finished_at=COALESCE(finished_at,?1), \
+                 started_at=COALESCE(started_at,?1) WHERE project_id=?2 AND job_id=?3 AND status<>'COMPLETED'",
+                libsql_rusqlite::params![now, project_id, job_id],
+            )?;
+        }
+        connection.execute(
+            "UPDATE job_steps SET status=CASE WHEN status='QUEUED' THEN 'RUNNING' ELSE status END, \
+             started_at=COALESCE(started_at,?1) \
+             WHERE project_id=?2 AND job_id=?3 AND step_type=?4",
+            libsql_rusqlite::params![now, project_id, job_id, stage],
+        )?;
         Ok(())
     }
 
@@ -2296,7 +2319,7 @@ fn persist_before_send(
         connection.query_row("SELECT project_id FROM project_meta LIMIT 1", [], |row| {
             row.get(0)
         })?;
-    let step_id = spec.step_id.as_ref().filter(|step_id| {
+    let step_id = match spec.step_id.as_ref().filter(|step_id| {
         connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM job_steps WHERE project_id=?1 AND job_step_id=?2)",
@@ -2304,7 +2327,23 @@ fn persist_before_send(
                 |row| row.get(0),
             )
             .unwrap_or(false)
-    });
+    }) {
+        Some(step_id) => Some(step_id.clone()),
+        // G5: a call made with no explicit step runs in the job's current
+        // stage; recording that step makes every model run traceable to it.
+        None => spec.job_id.as_ref().and_then(|job_id| {
+            connection
+                .query_row(
+                    "SELECT s.job_step_id FROM job_steps s JOIN jobs j ON j.project_id=s.project_id AND j.job_id=s.job_id \
+                     WHERE s.project_id=?1 AND s.job_id=?2 AND s.step_type=j.current_stage LIMIT 1",
+                    [&project_id, job_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+        }),
+    };
     connection.execute(
             "INSERT INTO model_runs(model_run_id, project_id, step_id, job_id, prompt_ref, context_manifest_ref, provider, model, idempotency_key, capability, attempt_no, repair_round, predicted_cost_cents, reserved_cost_cents, budget_reservation_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, 'PREPARED', ?15, ?15)",
             libsql_rusqlite::params![spec.model_run_id, project_id, step_id, spec.job_id, spec.prompt_ref, spec.context_manifest_ref, spec.provider, spec.model, spec.idempotency_key, spec.capability, spec.attempt_no, spec.repair_round, spec.predicted_cost_cents, format!("reservation:{}", spec.model_run_id), now],
@@ -2773,12 +2812,15 @@ fn finish_parse(
             "UPDATE model_runs SET status='COMPLETED', updated_at=?1 WHERE model_run_id=?2",
             libsql_rusqlite::params![now, spec.model_run_id],
         )?;
-        if let Some(step_id) = &spec.step_id {
-            connection.execute(
-                "UPDATE job_steps SET status='COMPLETED', finished_at=?1, model_run_id=?2 WHERE job_step_id=?3",
-                libsql_rusqlite::params![now, spec.model_run_id, step_id],
-            )?;
-        }
+        // G5: the run keeps the step it executed; the step stays running until
+        // its stage closes.
+        connection.execute(
+            "UPDATE job_steps SET status=CASE WHEN status IN ('QUEUED','WAITING_MODEL') THEN 'RUNNING' ELSE status END, \
+             started_at=COALESCE(started_at,?1), model_run_id=?2 \
+             WHERE project_id=(SELECT project_id FROM project_meta LIMIT 1) AND job_step_id=\
+             (SELECT step_id FROM model_runs WHERE model_run_id=?2 AND step_id IS NOT NULL)",
+            libsql_rusqlite::params![now, spec.model_run_id],
+        )?;
         Ok::<_, RuntimeError>(())
     })();
     match result {

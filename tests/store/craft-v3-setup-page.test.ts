@@ -83,7 +83,7 @@ describe('故事底稿与风格卡页面', () => {
   it('Given 3 版底稿候选 When 选第 2 版并改对手姓名 Then 确认命令带候选编号与修改后的内容', async () => {
     const root = await mountPage()
     expect(root.textContent).toContain('侧重角度1')
-    expect(root.textContent).toContain('第 3 章赢：赢3')
+    expect(root.textContent).toContain('第 3 章变化：赢3')
     expect(root.textContent).not.toMatch(/story-bible:|MODEL_/)
 
     button(root, '选这一版并编辑', 1).click()

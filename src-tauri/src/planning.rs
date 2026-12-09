@@ -53,6 +53,7 @@ pub fn normalize_chapter_plan_model_output(
 ) -> Value {
     crate::craft_plan::fold_opening_threat(&mut plan);
     crate::craft_plan::drop_unchosen_beats(&mut plan);
+    crate::craft_plan::drop_closed_loops(&mut plan);
     if let Some(object) = plan.as_object_mut() {
         object.retain(|key, _| {
             matches!(
@@ -86,6 +87,16 @@ pub fn normalize_chapter_plan_model_output(
             object.remove("chapterRole");
         }
     }
+    // Batch 34: a plan may name the chapter's concrete change instead of a
+    // win. The contract field stays `protagonistWin` so r2 plans and every
+    // reader keep working; a non-empty change replaces it.
+    if let Some(craft) = plan.get_mut("craft").and_then(Value::as_object_mut) {
+        if let Some(change) = craft.remove("protagonistChange") {
+            if change.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                craft.insert("protagonistWin".into(), change);
+            }
+        }
+    }
     // Batch 17 acceptance: a craft object may carry fields the r2 contract
     // does not define (the planner nested `openingThreat` there), which
     // rejects the whole plan after two wasted attempts. Keep only the
@@ -104,6 +115,10 @@ pub fn normalize_chapter_plan_model_output(
                     | "scenes"
                     | "newLosses"
                     | "endHook"
+                    | "spine"
+                    | "openLoops"
+                    | "closedLoopIds"
+                    | "conflictSignature"
             )
         });
         if let Some(change) = craft
@@ -141,6 +156,29 @@ pub fn normalize_chapter_plan_model_output(
                     }
                 }
             }
+        }
+        // Batch 41: keep only the contract fields of the story spine, the
+        // hook ledger and the conflict signature.
+        if let Some(spine) = craft.get_mut("spine").and_then(Value::as_object_mut) {
+            spine.retain(|key, _| matches!(key.as_str(), "goal" | "change" | "cost"));
+        }
+        if let Some(loops) = craft.get_mut("openLoops").and_then(Value::as_array_mut) {
+            for item in loops {
+                if let Some(item) = item.as_object_mut() {
+                    item.retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "id" | "question" | "openedChapter" | "dueChapter"
+                        )
+                    });
+                }
+            }
+        }
+        if let Some(signature) = craft
+            .get_mut("conflictSignature")
+            .and_then(Value::as_object_mut)
+        {
+            signature.retain(|key, _| matches!(key.as_str(), "place" | "people" | "action"));
         }
     }
     // A plan carrying the CRAFT v3 decisions is r2, which replaces the

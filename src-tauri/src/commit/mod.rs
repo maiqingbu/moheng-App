@@ -937,6 +937,46 @@ fn materialize_b08_evidence(
     Ok(narrative_events)
 }
 
+/// G1: maps the name the selection used to the entity the work already knows,
+/// either from this bundle's new entities or the committed entity table.
+fn event_subject_entity(
+    connection: &Connection,
+    bundle: &CommitBundle,
+    name: Option<&str>,
+) -> Option<String> {
+    let name = name?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(subject) = bundle
+        .canon_delta
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find_map(|delta| {
+            let canonical = delta
+                .payload_json
+                .as_ref()
+                .and_then(|payload| payload.get("canonicalName"))
+                .and_then(serde_json::Value::as_str);
+            (canonical == Some(name) || delta.subject_id.as_deref() == Some(name))
+                .then(|| delta.subject_id.clone())
+                .flatten()
+        })
+    {
+        return Some(subject);
+    }
+    connection
+        .query_row(
+            "SELECT entity_id FROM canon_entities WHERE project_id=?1 AND (entity_id=?2 OR canonical_name=?2) LIMIT 1",
+            libsql_rusqlite::params![bundle.project_id, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+}
+
 fn materialize_main_event(
     connection: &Connection,
     bundle: &CommitBundle,
@@ -1008,7 +1048,9 @@ fn materialize_main_event(
         return Err(invalid());
     }
     let mut selected = json!({"eventId":event_id,"eventType":event_type,"modelRunId":run_id,
-        "outcomeQuote":outcome,"evidence":{"start":start,"end":end,"quote":quote}});
+        "outcomeQuote":outcome,"evidence":{"start":start,"end":end,"quote":quote},
+        "subject":record.get("subject").cloned().unwrap_or(serde_json::Value::Null),
+        "storyTime":record.get("storyTime").cloned().unwrap_or(serde_json::Value::Null)});
     if let Some(delta) = binding {
         selected["factId"] = json!(delta.fact_id);
     }
@@ -1021,7 +1063,19 @@ fn materialize_main_event(
             && audit
                 .payload
                 .pointer("/audit/normalization/mainEventSelection")
-                == Some(&selected)
+                .is_some_and(|recorded| {
+                    // G1 keys were added later; a bundle staged before them
+                    // still matches on the original selection fields.
+                    let strip = |value: &serde_json::Value| {
+                        let mut value = value.clone();
+                        if let Some(map) = value.as_object_mut() {
+                            map.remove("subject");
+                            map.remove("storyTime");
+                        }
+                        value
+                    };
+                    strip(recorded) == strip(&selected)
+                })
     });
     let run_recorded: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM model_runs WHERE project_id=?1 AND model_run_id=?2 AND job_id=?3 AND capability='SELECT_MAIN_EVENT' AND status='COMPLETED')",
@@ -1048,10 +1102,22 @@ fn materialize_main_event(
         .map(serde_json::to_string)
         .transpose()?
         .unwrap_or_else(|| "{}".into());
-    let subject = binding.and_then(|delta| delta.subject_id.as_deref());
-    let story_time = staged_payload
-        .and_then(|payload| payload.get("storyTime"))
-        .and_then(serde_json::Value::as_str);
+    // G1: the selected sentence's subject becomes the event's entity when the
+    // work knows it; a fact-bound event keeps its fact's subject.
+    let subject = event_subject_entity(
+        connection,
+        bundle,
+        record.get("subject").and_then(serde_json::Value::as_str),
+    )
+    .or_else(|| binding.and_then(|delta| delta.subject_id.clone()));
+    let story_time = record
+        .get("storyTime")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            staged_payload
+                .and_then(|payload| payload.get("storyTime"))
+                .and_then(serde_json::Value::as_str)
+        });
     let story_time_end = staged_payload
         .and_then(|payload| payload.get("storyTimeEnd"))
         .and_then(serde_json::Value::as_str)

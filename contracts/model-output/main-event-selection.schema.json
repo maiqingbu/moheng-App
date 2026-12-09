@@ -35,6 +35,20 @@
             "DEATH",
             "SITUATION_CHANGE"
           ]
+        },
+        "subject": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 80
+        },
+        "storyTime": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 40
         }
       },
       "required": [
@@ -113,6 +127,20 @@
           ],
           "minLength": 4,
           "maxLength": 160
+        },
+        "subject": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 80
+        },
+        "storyTime": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 40
         }
       },
       "required": [
