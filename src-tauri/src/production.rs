@@ -2903,6 +2903,16 @@ fn run_chapter_production_inner(
     if requested_execution_mode != execution_mode {
         return Err("B08_EXECUTION_MODE_MISMATCH".into());
     }
+    // Owner decision 2026-12-10: a configured writer must not silently fall
+    // back to the legacy planner/renderer when the work has no confirmed
+    // StoryBible. That fallback let three chapters be written without the
+    // craft plan, the selected methods or the style card, and the prose showed
+    // it. Refuse before a job or context artifact exists.
+    if gateway.enforces_chapter_length()
+        && crate::craft_plan::confirmed_bible(connection, &project_id)?.is_none()
+    {
+        return Err("B08_STORY_BIBLE_REQUIRED: 请先在故事设定里确认故事圣经，再开始写正文".into());
+    }
     if execution_mode == "LONG_FORM" {
         if crate::signing::approved_book_plan_ref(connection, &project_id)?.is_some() {
             crate::signing::require_current_signing_for_long_form_if_present(
@@ -6869,12 +6879,9 @@ fn run_chapter_production_inner(
         held.push(json!({"field":"events","item":{"chapterId":chapter_id},"reason":"QC1_MAIN_EVENT_MISSING"}));
     }
     if !held.is_empty() {
-        decision_updates.push(audit_reminder(
-            &final_id,
-            &chapter_id,
-            chapter_number,
-            &held,
-        )?);
+        if let Some(reminder) = audit_reminder(&final_id, &chapter_id, chapter_number, &held)? {
+            decision_updates.push(reminder);
+        }
     }
     // Only a relation whose object is a known entity can be committed and
     // bound to chapter evidence. The audit identity check has already run.
@@ -10248,38 +10255,63 @@ pub(crate) fn plan_reminder_decision(
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(vec![audit_reminder(
-        command_id,
-        chapter_id,
-        chapter_number,
-        &items,
-    )?])
+    Ok(
+        audit_reminder(command_id, chapter_id, chapter_number, &items)?
+            .into_iter()
+            .collect(),
+    )
 }
 
-/// The chapter's one reminder about audit items that were not recorded.
+/// The chapter's one reminder about plan or goal problems the author can act
+/// on. Internal audit bookkeeping (an unbound fact, knowledge item or an
+/// evidence quote the extractor could not place) is not a decision: it is
+/// repaired or skipped by the runtime and tells the author nothing.
 fn audit_reminder(
     final_id: &str,
     chapter_id: &str,
     chapter_number: Option<u32>,
     held: &[Value],
-) -> Result<Value, String> {
+) -> Result<Option<Value>, String> {
     let field_label = |field: &str| match field {
         "canonCandidates" => "事实",
         "knowledgeCandidates" => "人物认知",
+        "continuity" => "连续性",
         "continuityCandidates" => "剧情线索",
         "taskProgressCandidates" => "任务进度",
         "revealedReservationRefs" => "后续预留",
         _ => "审计",
     };
-    let lines = held
+    let actionable = held
+        .iter()
+        .filter(|entry| match entry["field"].as_str() {
+            Some("plan") | Some("continuity") => true,
+            Some("chapterGoalReview") => entry["missing"]
+                .as_str()
+                .is_some_and(|missing| !missing.trim().is_empty()),
+            _ => false,
+        })
+        .collect::<Vec<_>>();
+    if actionable.is_empty() {
+        return Ok(None);
+    }
+    let lines = actionable
         .iter()
         .map(|entry| {
             if entry["field"] == "plan" {
                 return format!("计划：{}", entry["item"].as_str().unwrap_or(""));
             }
-            let quote = entry
-                .pointer("/item/evidence/quote")
-                .and_then(Value::as_str)
+            if entry["field"] == "chapterGoalReview" {
+                let missing = entry["missing"].as_str().unwrap_or("").trim();
+                return format!("本章目标里的「{missing}」在正文里没有出现");
+            }
+            let quote = entry["item"]
+                .as_str()
+                .or_else(|| entry.pointer("/item/quote").and_then(Value::as_str))
+                .or_else(|| {
+                    entry
+                        .pointer("/item/evidence/quote")
+                        .and_then(Value::as_str)
+                })
                 .map(|quote| format!("「{quote}」"))
                 .unwrap_or_default();
             format!(
@@ -10295,20 +10327,49 @@ fn audit_reminder(
         &format!("ld2-audit-reminder:{final_id}"),
     )
     .map_err(|error| error.to_string())?;
-    Ok(json!({
+    Ok(Some(json!({
         "decisionId":decision_id,
         "decisionType":"AUDIT_REMINDER",
         "outcome":"OPEN",
         "reason":lines.join("；"),
         "sourceRef":chapter_id,
         "payloadJson":{
-            "category":if held.iter().all(|entry| entry["field"] == "plan") { "计划提醒" } else { "审计提醒" },
-            "title":format!("{chapter}有 {} 条内容需要你留意", held.len()),
+            "category":if actionable.iter().all(|entry| entry["field"] == "plan") { "计划提醒" } else { "审计提醒" },
+            "title":format!("{chapter}有 {} 条内容需要你留意", actionable.len()),
             "chapterId":chapter_id,
-            "heldBack":held,
+            "heldBack":actionable,
             "allowedActions":["ACKNOWLEDGE"]
         }
-    }))
+    })))
+}
+
+#[cfg(test)]
+mod audit_reminder_tests {
+    use super::audit_reminder;
+    use serde_json::json;
+
+    #[test]
+    fn internal_audit_bookkeeping_is_not_an_author_reminder() {
+        let held = vec![
+            json!({"field":"canonCandidates","item":{"droppedCandidates":{"canonCandidates":5}},"reason":"B08_AUDIT_INCOMPLETE_EVIDENCE"}),
+            json!({"field":"knowledgeCandidates","item":[{"factId":"canon:x:1","reason":"KNOWLEDGE_UNBOUND"}],"reason":"B08_KNOWLEDGE_UNBOUND"}),
+            json!({"field":"chapterGoalReview","missing":null,"reason":"B08_CHAPTER_GOAL_NOT_VERIFIED","status":"UNVERIFIED"}),
+        ];
+        assert!(audit_reminder("cmd:1", "chap:1", Some(1), &held)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_concrete_plan_or_goal_problem_stays() {
+        let held = vec![
+            json!({"field":"chapterGoalReview","missing":"把牌子藏好","reason":"B08_CHAPTER_GOAL_NOT_VERIFIED"}),
+        ];
+        let reminder = audit_reminder("cmd:2", "chap:2", Some(2), &held)
+            .unwrap()
+            .unwrap();
+        assert!(reminder["reason"].as_str().unwrap().contains("把牌子藏好"));
+    }
 }
 
 /// LD-1.2: the system names everything new an audit reports, so a model's

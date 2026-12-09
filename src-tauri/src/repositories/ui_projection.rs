@@ -202,6 +202,14 @@ pub fn decisions(
     let limit = bound(limit, 50);
     let pending_only = status == Some("pending");
     let resolved_only = status == Some("resolved");
+    // Owner decision 2026-12-10: an already-handled reminder about internal
+    // audit bookkeeping (an unbound fact, knowledge item or evidence quote)
+    // tells the author nothing, so it stays out of the resolved list.
+    let internal_filter = if pending_only {
+        ""
+    } else {
+        " AND NOT (decision_type='AUDIT_REMINDER' AND outcome NOT IN ('OPEN','PENDING') AND NOT EXISTS (SELECT 1 FROM json_each(decisions.payload_json,'$.heldBack') held WHERE json_extract(held.value,'$.field') IN ('plan','continuity') OR (json_extract(held.value,'$.field')='chapterGoalReview' AND COALESCE(json_extract(held.value,'$.missing'),'')<>'')))"
+    };
     let total: i64 = if pending_only {
         connection.query_row(
             "SELECT COUNT(*) FROM decisions WHERE project_id=?1 AND outcome IN ('OPEN','PENDING')",
@@ -209,10 +217,14 @@ pub fn decisions(
             |row| row.get(0),
         )?
     } else if resolved_only {
-        connection.query_row("SELECT COUNT(*) FROM decisions WHERE project_id=?1 AND outcome NOT IN ('OPEN','PENDING')", [project_id], |row| row.get(0))?
+        connection.query_row(
+            &format!("SELECT COUNT(*) FROM decisions WHERE project_id=?1 AND outcome NOT IN ('OPEN','PENDING'){internal_filter}"),
+            [project_id],
+            |row| row.get(0),
+        )?
     } else {
         connection.query_row(
-            "SELECT COUNT(*) FROM decisions WHERE project_id=?1",
+            &format!("SELECT COUNT(*) FROM decisions WHERE project_id=?1{internal_filter}"),
             [project_id],
             |row| row.get(0),
         )?
@@ -224,6 +236,7 @@ pub fn decisions(
     if resolved_only {
         sql.push_str(" AND outcome NOT IN ('OPEN','PENDING')");
     }
+    sql.push_str(internal_filter);
     sql.push_str(" ORDER BY created_at DESC, decision_id DESC LIMIT ?3 OFFSET ?4");
     let mut statement = connection.prepare(&sql)?;
     let rows = statement.query_map(

@@ -2550,7 +2550,10 @@ mod paragraph_tests {
     #[test]
     fn a_body_is_rendered_as_one_paragraph_per_line() {
         let body = "第一段。\r\n\r\n第二段。\n第三段。\n\n";
-        assert_eq!(chapter_paragraphs(body), vec!["第一段。", "第二段。", "第三段。"]);
+        assert_eq!(
+            chapter_paragraphs(body),
+            vec!["第一段。", "第二段。", "第三段。"]
+        );
     }
 
     #[test]

@@ -934,15 +934,6 @@ fn core_status(items: &[Value]) -> &'static str {
     }
 }
 
-fn profile_compatibility(profile: &Value) -> &'static str {
-    match profile.get("compatibility").and_then(Value::as_str) {
-        Some("PASS_IF_CORE_PASS") => "PASS",
-        Some("FAIL") => "FAIL",
-        Some("NOT_VERIFIED") => "NOT_VERIFIED",
-        _ => "NOT_VERIFIED",
-    }
-}
-
 fn platform_matrix(
     items: &[Value],
     profiles: &[Value],
@@ -955,10 +946,11 @@ fn platform_matrix(
             .map(|profile| {
                 let platform_id = profile.get("platformId").and_then(Value::as_str).unwrap_or("");
                 let mainstream = profile.get("mainstream").and_then(Value::as_bool).unwrap_or(false);
-                let c01 = profile_compatibility(profile);
                 let c02 = result_for(items, "C0-2");
                 let e310 = result_for(items, &format!("E3-10:{platform_id}"));
-                let combined = combine_statuses([core_status, c01, c02, e310]);
+                // Owner decision 2026-12-10: the "AI-generated body" platform
+                // compatibility item is not part of the signing evaluation.
+                let combined = combine_statuses([core_status, c02, e310]);
                 let minimum_words = profile
                     .get("rules")
                     .and_then(Value::as_array)
@@ -971,7 +963,6 @@ fn platform_matrix(
                     "mainstream":mainstream,
                     "status":combined,
                     "items":[
-                        {"itemId":"C0-1","result":c01,"reason":if c01=="PASS" {"当前创作方式与平台规则兼容性允许评估。"} else if c01=="FAIL" {"平台规则不允许正文由模型生成。"} else {"没有足够的平台规则证据确认兼容性。"}},
                         {"itemId":"C0-2","result":c02,"reason":"采用通用内容禁区逐字引用核验结果。"},
                         {"itemId":format!("E3-10:{platform_id}"),"result":e310,"reason":"逐项评估读者定位与平台档案的匹配度。"}
                     ],
@@ -2761,7 +2752,7 @@ mod tests {
     }
 
     #[test]
-    fn core_pass_without_a_passing_mainstream_platform_is_not_a_signing_pass() {
+    fn ai_body_platform_compatibility_no_longer_gates_the_signing_pass() {
         let body = "林舟找到证据并决定继续调查。".repeat(2);
         let chapters = (1..=crate::repositories::project_entry::OPENING_CHAPTER_COUNT)
             .map(|chapter_no| fixture_chapter(chapter_no, &body))
@@ -2776,11 +2767,18 @@ mod tests {
         ];
         items.extend(all_pass_model_items(&chapters));
         let mut profiles = platform_profiles().unwrap();
-        profiles[0]["compatibility"] = json!("NOT_VERIFIED");
+        // Owner decision 2026-12-10: even an explicit FAIL on the "AI body"
+        // compatibility profile must not block the signing evaluation.
+        profiles[0]["compatibility"] = json!("FAIL");
         let core = core_status(&items);
         assert_eq!(core, "PASS");
         let matrix = platform_matrix(&items, &profiles, core, 6_000);
-        assert_eq!(overall_status(core, &matrix), "NOT_VERIFIED");
+        assert_eq!(overall_status(core, &matrix), "PASS");
+        assert!(matrix[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["itemId"] != "C0-1"));
     }
 
     #[test]

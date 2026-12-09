@@ -201,7 +201,7 @@
 | 表 | 作用 | 写入 | 读取 | 状态 |
 | --- | --- | --- | --- | --- |
 | `state_deltas` | 每次提交的状态增量（权威运行现实） | `commit/deltas.rs` | 多处 | ACTIVE |
-| `decisions` | 决策记录 | `commit/deltas.rs`、`production.rs`、`change_retcon.rs`、`runtime.rs` | 多处 | ACTIVE |
+| `decisions` | 决策记录 | `commit/deltas.rs`、`production.rs`、`change_retcon.rs`、`runtime.rs` | 多处 | ACTIVE；自批次 54 起 `repositories/ui_projection::decisions` 对已处理的内部审计提醒（`heldBack` 无 plan/continuity/具体 missing）做投影过滤，表内记录不删 |
 | `gate_certificates` | FinalGate 证书 | `commit/mod.rs` | `commit/*` | ACTIVE |
 | `domain_receipts` | 领域回执 | `commit/mod.rs` | 多处 | ACTIVE |
 

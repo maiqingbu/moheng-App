@@ -94,7 +94,9 @@ fn full_signing_items(input: &Value) -> Value {
     ]);
     let signing_items = ids.into_iter().map(|item_id| json!({
         "itemId":item_id,
-        "result":"PASS",
+        // A mainstream platform that does not match this book, for the
+        // confirmation refusal below (the other three still pass).
+        "result":if item_id == "E3-10:QIMAO" { "FAIL" } else { "PASS" },
         "reason":"确定性测试评估器返回有据结论。",
         "evidence":[{"chapterNo":chapter["chapterNo"],"rangeStart":0,"rangeEnd":range_end,"exactQuote":quote}]
     })).collect::<Vec<_>>();
@@ -2073,15 +2075,23 @@ fn b02_real_opening_evaluation_and_book_plan_approval_are_authoritative() {
     let matrix = evaluation["result"]["platformMatrix"].as_array().unwrap();
     for (platform_id, expected) in [
         ("FANQIE", "PASS"),
-        ("QIDIAN", "FAIL"),
-        ("QIMAO", "NOT_VERIFIED"),
-        ("ZONGHENG", "NOT_VERIFIED"),
+        // Owner decision 2026-12-10: the "AI body" platform compatibility
+        // item (C0-1) no longer takes part in the signing evaluation, so a
+        // profile's compatibility status cannot lower this platform's status.
+        ("QIDIAN", "PASS"),
+        ("QIMAO", "FAIL"),
+        ("ZONGHENG", "PASS"),
     ] {
         let platform = matrix
             .iter()
             .find(|item| item["platformId"] == platform_id)
             .unwrap();
         assert_eq!(platform["status"], expected);
+        assert!(platform["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["itemId"] != "C0-1"));
     }
     assert_eq!(evaluation["result"]["confirmation"]["confirmed"], false);
     let core_items = evaluation["result"]["itemResults"].as_array().unwrap();
@@ -2189,7 +2199,7 @@ fn b02_real_opening_evaluation_and_book_plan_approval_are_authoritative() {
             "projectId":project_id,
             "expectedRevision":before_wrong_platform,
             "requestedAt":NOW,
-            "payload":{"platformId":"QIDIAN"}
+            "payload":{"platformId":"QIMAO"}
         }),
     );
     assert_eq!(

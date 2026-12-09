@@ -784,8 +784,9 @@ pub fn rule_findings(plan: &Value, body: &str) -> Vec<Value> {
             );
         }
     }
-    // Similes beyond three per chapter, or three per thousand characters.
-    let allowed = (body.chars().count() * 3 / 1000).max(3);
+    // Similes: one per thousand characters, at least two per chapter (owner
+    // decision 2026-12-10: earlier chapters were leaning on them).
+    let allowed = (body.chars().count() / 1000).max(2);
     let mut similes = 0;
     for sentence in &sentences {
         let count = simile_count(sentence);
@@ -797,6 +798,33 @@ pub fn rule_findings(plan: &Value, body: &str) -> Vec<Value> {
                 "MEDIUM",
                 "比喻过密".into(),
                 "删去这个比喻，或换成直接的动作或细节",
+            );
+        }
+    }
+    // The narrator explaining why instead of showing cause through action or
+    // dialogue (owner decision 2026-12-10).
+    for sentence in &sentences {
+        if sentence.contains('“') || sentence.contains('”') {
+            continue;
+        }
+        if let Some(marker) = [
+            "之所以",
+            "是因为",
+            "这意味着",
+            "这说明",
+            "也就是说",
+            "换句话说",
+            "原因很简单",
+        ]
+        .into_iter()
+        .find(|marker| sentence.contains(marker))
+        {
+            flag(
+                sentence,
+                "telling_not_showing",
+                "MEDIUM",
+                "叙述者替读者解释因果".into(),
+                &format!("删掉「{marker}」这类解释，把原因写成可见的动作、物件或对白"),
             );
         }
     }
@@ -7003,7 +7031,18 @@ mod tests {
             .map(|(n, s)| format!("{n}{s}"))
             .collect::<String>();
         let findings = rule_findings(&json!({}), &similes);
-        assert_eq!(codes(&findings), vec!["prose_wordy"; 2]);
+        assert_eq!(codes(&findings), vec!["prose_wordy"; 3]);
+    }
+
+    #[test]
+    fn craft_rule_findings_flag_narrator_causal_explanation() {
+        let body = "他把碗放下，之所以不喝，是因为水已经凉了。他站起来。";
+        let findings = rule_findings(&json!({}), body);
+        assert!(findings
+            .iter()
+            .any(|finding| finding["code"] == "telling_not_showing"));
+        // A character's own line is not the narrator explaining.
+        assert!(rule_findings(&json!({}), "“我之所以来，是因为你。”").is_empty());
     }
 
     #[test]
