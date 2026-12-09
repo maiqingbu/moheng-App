@@ -571,8 +571,10 @@ npm run dev                 # 前端热更新 :1450
 cd src-tauri && cargo run   # 开发模式启动桌面端（加载 devUrl）
 
 npm run build               # 类型检查 + 前端产物 dist/
-cd src-tauri && cargo build --release   # 发布版二进制（内嵌 dist）
+cd src-tauri && cargo build --release --features custom-protocol   # 发布版（内嵌 dist）
 ```
+
+> 必须带 `--features custom-protocol`。只跑 `cargo build --release` 会保留 `devUrl`，产物会去连 `http://localhost:1450`，Vite 未开时表现为白屏（批次 52 实踩）。正式打包入口仍是 `tauri build`，它自动启用该 feature。
 
 发布版二进制：`src-tauri/target/release/ai-novel-production-system`。真实模型测试需要钥匙串中的 Provider 密钥，沙箱内会报 `SecretUnavailable`，应在系统终端运行。
 
