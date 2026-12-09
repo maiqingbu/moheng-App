@@ -1,7 +1,7 @@
 # 墨衡代码地图与排查手册（Living Doc）
 
-最后更新：2026-12-09（批次 50：表治理）
-维护规则：每个批次结束前更新本文件；新增模型能力、闸门、错误码、数据表时必须补表。行号会漂移，优先按“文件 + 函数名/符号”定位；本文中的行号以 2026-12-08 为准。
+最后更新：2026-12-09（批次 52：全仓模块地图细化 + 段落渲染修复）
+维护规则：每个批次结束前更新本文件；新增文件、模块、模型能力、闸门、错误码、数据表时必须补表。行号会漂移，优先按“文件 + 函数名/符号”定位；本文行号仅作参考，以符号为准。
 
 相关文档：
 - 数据表地图与死表台账：`docs/development/TABLE_MAP.md`（所有表的作用/读写/状态）
@@ -27,6 +27,9 @@
 | 想知道作品到底记住了什么 | `query_memory_view`（只读），见第 10 节 |
 | 记忆没生效 / 细节没召回 | `work_memory` 的两章门槛与写腻，见第 10 节 |
 | 真实链路第一次调用就失败 | 钥匙串/接口配置，`provider-settings.json` 的 `secretStatus` |
+| 想找某个模块/函数在哪 | 第 12 节（后端）、第 13 节（前端）、第 14 节（测试与脚本） |
+| 正文平铺、没有段落 | `repositories/ops.rs::single_chapter` 的 `chapter_paragraphs`（批次 52） |
+| 新项目建不出来 / 项目打不开 / 删除 | `catalog/mod.rs` + `project_db/mod.rs`（第 12.4 节） |
 
 ---
 
@@ -266,6 +269,7 @@ round68（同结果原句重演）与 round69（同一擦除操作换说法）�
 - T50 代码收口（2026-12-09）：新增迁移 `0021_t50_drop_reserved_tables.sql`，删除 19 张从未接线的 §21.2 预留表（保留 `arcs` 作 `chapters.arc_id` 外键占位），并清理 `copy_policy_registry` 与治理目录中的对应行；`m0b_longterm_migration.rs`、`b08_h03.rs`、`b01_query_plans.rs`、`b13_health.rs` 同步。十章硬伤修复：`chapter_craft::body_integrity_findings`（新）+ 改写后仍存在的跨章数量/日期/寿元冲突，改为阻断（`B08_BODY_INTEGRITY` / `B08_ESTABLISHED_FACT_CONFLICT`）。
 - T50 十章验收（2026-12-09）：4 次真模迭代后，第 4 次 10 章全部提交、签约 FANQIE PASS、回执绑定 10/10；唯一失败是第 6 章“没有新增细节”被 `memories > 0` 误判。核对该章 `work_memory_sources.receipt_hash` 与回执 `payload_hash` 一致后，验收改为“投影已与回执同步即可读”，零模型调用复核 `overallStatus=PASS`（`failedChapters=[]`）。同批：`repeated_event` 降为提醒 `QC1_REPEATED_EVENT`；章契约新增 `priorExit`（上一章结尾状态 + 转场规则）修复签约 R2-3/E3-3；补长闭环在一轮无增长时改整章扩写并接受插入格式，修复第 8 章 1667<1800。
 - 批次 51（2026-12-09，十章数据面审计）：逐表核对十章节目的 90 张表（59 有数、31 空），修写入路径而非改历史数据。①`canon_facts` 按谓词规范对象键并在写入时关闭同主体旧 current/相同对象重复事实（`commit/deltas.rs`、`production.rs`）；②`work_memory` 重建剥离审计注解与未确认引文，并把记忆主体登记进 `canon_entities`（`repositories/work_memory.rs`，含污染自愈重投影）；③`job_steps` 回写阶段 RUNNING/COMPLETED、`model_runs.step_id` 由当前阶段派生（`repositories/runtime.rs`）；④B03 `VolumePlan` 提交事务内更新 `volume_plan_index`（`commands.rs`）；⑤`MYSTERY` 义务同步 `mystery_states`；⑥无法在章生产内执行的重规划动作记 `DEFERRED_CLOSED` + owner；⑦事件选择可带 `subject`/`storyTime`，映射实体并只接受可解析世界时间（schema + 提示词 + `commit/mod.rs`）。验证：634 lib、45 craft（1 ignored）、clippy 干净；十章复核因本机钥匙串不可用未能在沙箱内重跑，DB 证据（10/10 COMMITTED、回执/门证书齐全）未受写入路径改动影响。
+- 批次 52（2026-12-09）：阅读器正文段落修复——`repositories/ops.rs::single_chapter` 原先把整章 `body` 包成单元素数组，前端只渲染一个 `<p>`，HTML 折叠换行导致全文平铺；现按换行拆为段落数组（`chapter_paragraphs`），导出 TXT 仍保留原始 `\n\n`。同批：清空本机全部测试项目；`feature/work-memory-complete` 提交并与 `main` 合并；发布版重新编译；本文件新增 §12–§15 全仓文件级模块地图、前端地图、测试/脚本地图、影响范围与维护指南。
 
 ## 10. 作品长期记忆（WM-1 / WM-2，2026-12-08 审查）
 
@@ -340,6 +344,7 @@ round68（同结果原句重演）与 round69（同一擦除操作换说法）�
 ## 11. 维护清单
 
 新增或修改以下内容时，必须更新本文件：
+- 新增/删除/改名任何源文件、目录或模块（同时更新第 12–14 节对应表）
 - 模型能力（`provider.rs` capability、提示词分段、温度、输出规范）
 - 生产阶段与控制流（`production.rs`）
 - 闸门与错误码（第 4 节表）
@@ -348,3 +353,226 @@ round68（同结果原句重演）与 round69（同一擦除操作换说法）�
 - 验收脚本与环境变量（`tests/real_provider_three_chapters.rs`）
 
 数据表相关改动（新增表、死表转活、改复制策略、改健康/记忆投影）以 `TABLE_MAP.md` 为准，必须同批更新；本文只记录“表所有者变了”这一层。
+
+---
+
+## 12. 后端全仓模块地图（文件级）
+
+> 位置：`src-tauri/src/`。共约 70 个 `.rs`、10.5 万行。下表按“入口与基础设施 / 生产链 / 规划与治理 / 数据层”分组；每个文件给出职责、关键符号、影响范围（谁受影响）与错误前缀。
+
+### 12.1 顶层模块
+
+| 文件 | 职责 | 关键符号 | 影响范围 / 错误前缀 |
+| --- | --- | --- | --- |
+| `lib.rs` | 模块注册表 + 全仓唯一规范化哈希 | `hash::sha256_canonical`、`normalize_json_newlines` | 所有 `payloadHash/requestDigest`；禁止各模块自算摘要 |
+| `main.rs` | Tauri 启动壳 | `KernelState`、`recover_interrupted_restores`、`commands::handler` | 启动、技能包装载、恢复中断恢复 |
+| `commands.rs` | 前端唯一 IPC 入口（约 1.18 万行） | `execute_command_impl`（约 40 个写命令）、`query_*`（约 58 个命令）、`handler` | 所有前端写/读；`IPC_INVALID:*`、`IPC_UNSUPPORTED:*`、`B08_CHAPTER_REQUIRED` |
+| `production.rs` | B08 章节生产组合根（约 1.44 万行） | `run_chapter_production`、`run_chapter_production_inner`、`STAGES`、`execute_production_model`、`normalize_audit_model_output` | 一章从 CONTEXT 到 COMMIT/RECONCILE；`B08_*` |
+| `craft_plan.rs` | CRAFT v3 章纲校验与写手上下文 | `ChapterPlanner`、`WritingContext`、`plan_problems`、`check_craft_plan`、`continuity_details` | PLAN/RENDER 输入与章纲；`B08_PLAN_CRAFT`、`B08_PLAN_STRUCTURE` |
+| `craft_setup.rs` | 开篇工作台：故事底稿/风格卡候选与确认 | `GENERATE_STORY_BIBLE`、`save_style_sample`、候选→确认流程 | 开篇设定；`B11_ARTIFACT/B11_HEAD/B11_STORY_BIBLE_*` |
+| `book_direction.rs` | 书/卷方向生成与确认 | `PLAN_BOOK_DIRECTION`、`PLAN_VOLUME_DIRECTION`、`plan()`、`plan_volume_for()`、`apply()` | B07 方向、卷阶段；`B07_DIRECTION` |
+| `planning.rs` | B07 确定性规划权威（约 4580 行） | BookPlan/VolumePlan/ChapterPlan 校验、`compile_volume_*`、`task_ready`、`draft_plan_change` | 规划与卷路线；只组装 CommitBundle，不写 Canon |
+| `chapter_contract.rs` | 章契约视图（r1） | `derive`、`with_prior_exit`、`review_verdicts`、`completeness_problems` | 写手五项契约、审计核对 |
+| `chapter_length.rs` | 字数区间与平台目标 | `ChapterLengthRange`、`character_count`、`work_platform` | 长度闸门；番茄 2000–2300、付费 2500–3500 |
+| `chapter_quality.rs` | 质量五维评分与通过判定 | `evaluate`、`chapter_passes`、`work_acceptance` | GATE/验收；`CHAPTER_NOT_COMMITTED/HARD_FACT/CONTINUITY_BLOCKER/...` |
+| `chapter_craft.rs` | 规则与 finding 库（约 7880 行） | `guidance`、`plan_signals`、`copied_*_findings`、`hard_fact_findings`、`body_integrity_findings`、`normalize_typography` | PLAN/RENDER/复核；只产 finding，阻断由 `production.rs` 决定 |
+| `advisory_diagnostics.rs` | 只读散文诊断（站位/物件/承诺/短语） | `evaluate`、`state_ledger_with_events`、`rewrite_findings` | 检查点 `craft_skills.advisoryDiagnostics`，不阻断 |
+| `canon_semantics.rs` | 确定性 Canon 语义冲突 | `SemanticOutcome`、`CanonSemanticPolicy`、`parse_world_time` | 审计冲突判定；`B08_CANON_CONFLICT_CHANGE_REQUEST_REQUIRED` |
+| `gate_policy.rs` | 版本化门策略资源 | `ensure_default_policy`、`require_long_form_policy_supported`、`execute_update` | 所有提交前置；`B08_GATE_POLICY_REQUIRED/STALE/INVALID`、`GATE_POLICY_UPGRADE_REQUIRED` |
+| `model_output.rs` | 每能力输出规范 | `P01_MODEL_OUTPUT_SPEC`、`check`、`prompt_section` | 所有模型输出校验与一次回送 |
+| `model_cost.rs` | 价格目录与成本快照 | `ModelPricingCatalog`、`ModelCostSnapshot`、`validate_entries` | 成本估算、预算 |
+| `provider.rs` | 模型传输与提示词集中地 | `ProviderAdapter`、`OpenAiCompatibleProvider`、`structured_prompt`（约 25 个能力） | 所有模型调用；改能力必须同步 §3 |
+| `skills_v2.rs` | CRAFT v2 方法库 | `catalog`、`select_for_step`、`stage_budget` | 写手技能注入 |
+| `style_card.rs` | 风格卡测量与原型库 | `measure`、`recommend_archetypes`、`archetype_candidates` | 风格卡生成；范文不出本机 |
+| `creative_skills.rs` | B10 创意技能边界 | `SkillRegistry`、`build_skill_task_context`、`normalize_skill_output` | 技能注入；不写权威、不开库 |
+| `skill_deployment.rs` | 技能包部署校验 | `verify_source_package`、`read_verified_file`、包哈希 | 启动期资源安全 |
+| `market_source.rs` | 有界真实市场素材 | `FanqieWriterZoneAdapter`、`parse_fanqie_writer_zone` | 市场页；标题/正文不进模型 |
+| `project_entry.rs` | B11 入口提交/查询 | `EntryKind`、`commit_initial`、`commit_story_setup`、`commit_opening_ready` | 建项、设定、开篇；`B11_*` |
+| `project_entry_semantic.rs` | 入口确定性语义编译 | `compile_pitch`、`compile_market_opportunity`、`merge_candidates` | 意图/市场候选 |
+| `change_retcon.rs` | B12 变更/追溯所有者 | `bootstrap_dependency_summary`、`apply_approved_on_connection`、`apply_retcon_on_connection` | 变更历史；`B12_*` |
+| `volume_lifecycle.rs` | B09 跨卷边界 | `RouteReplanRequest`、`VolumeLifecycleOwner`、关卷/交接 | 卷关闭/下一卷；`B09_*` |
+| `signing.rs` | 开篇签约评估 | `OPENING_SIGNING_EVALUATION`、平台档案、`confirm_signing_platform` | 签约结论；`B02_*` |
+| `repair.rs` | H03 授权修复 | `RepairPlan`、`issue_authorization`、`execute` | 修复工作流；`H03_*` |
+| `endgame.rs` | B14 完本判定 | `CompletionStatus`、`evaluate_completion`、`relevant_state_digest` | 完结页；六种状态 |
+| `export.rs` | 完结章导出 | `create_export`、`stream_final_chapter_body`、回执 | TXT 导出；`EXPORT_*` |
+| `stable_id.rs` | 不透明稳定 ID | `StableIdentityFactory`、`mint`、`validate_scope_binding` | 所有实体/工件；标题/章号永不作为 ID |
+| `assistant_intent.rs` | 助手意图与草稿 | `CLASSIFY_ASSISTANT_INTENT`、`draft_setup_change` | 助手入口 |
+| `assistant_answer.rs` | 助手先查后答 | `PLANNER_MENU`、`checked_plan`、`grounded_answer` | 助手问答；模型不写 SQL |
+| `work_memory.rs` | 长期记忆纯逻辑 | `Memory/Correction`、`established`、`worn`、`recall_within`、`timeline` | 写手记忆；派生可重建 |
+
+### 12.2 `repositories/`（数据访问层）
+
+| 文件 | 负责的表 | 关键函数 | 影响范围 |
+| --- | --- | --- | --- |
+| `artifacts.rs` | artifacts/artifact_payloads/artifact_dependencies/canonical_heads/gc_receipts | `insert_candidate`、`promote_head`、`commit_candidate`、`collect_expired_candidates` | 所有工件版本与 head |
+| `narrative.rs` | canon_*、obligations、foreshadows、mystery_states、chapters/volumes、planning ledger、task states、receipts | `canonical_final_bodies`、`current_canon(_bounded)`、`active_obligations_for_relevance`、`task_states_by_ids` | 规划、审计、助手、完结（最大只读原语库） |
+| `ops.rs` | search_documents(_fts)、backup/integrity/wal/vacuum、分页投影、`chapters` | `SearchService`、`BackupService`、`deep_integrity_check`、`single_chapter`、`chapter_paragraphs` | 搜索、备份恢复、阅读器正文（批次 52 段落） |
+| `runtime.rs` | jobs/job_steps/job_leases/job_checkpoints、model_runs/usage/cost、budget、production_events | `DurableJobService`、`update_stage`、检查点/租约/暂停恢复 | 所有长任务与模型调用 |
+| `production.rs` | jobs、model_*、budget、chapters、production_events、repair_* | `center_projection`、`chapter_quota` | 制作中心 |
+| `project_entry.rs` | artifacts/heads、books/volumes/chapters、budgets | `latest_generation`、`canonical_head`、`opening_progress` | 建项/开篇 |
+| `provider.rs` | project_settings + 全局 JSON | `read/write_global`、`read/write_project`、`chapter_length_range` | 模型配置、脱敏 |
+| `support.rs` | support_checkpoints、domain_receipts、repair_* | `save/load_repair_plan`、`claim_repair_authorization` | H01/H03 |
+| `ui_projection.rs` | volume_plan_index、planning_state_ledger_index、canon_*、history | `volume_detail`、`decisions`、`chapter_versions`、`canon`、`history` | 只读 UI |
+| `volume_lifecycle.rs` | volumes、volume_plan_index、planning projection、replans、close/handoff | `with_planning_health_refresh`、`update_plan_index`、`record_route_replan` | B09 卷边界 |
+| `work_memory.rs` | work_memory、sources、sync_state、owner_corrections、canon_entities | `refresh`、`earlier_memories`、`add/revoke_correction`、`sync_memory_entities` | 记忆视图/写手召回 |
+| `health.rs` | health_projection_*、issue_projection、route_scope、model/budget 源 | `ensure_current`、`flush_dirty`、`issue_page`、`load` | 健康投影 |
+| `endgame.rs` | volumes/chapters/books、canon_*、obligations、foreshadows、mystery、receipts | `read_completion_input_with_contract_and_threads`、`domain_digests` | 完结判定 |
+| `export.rs` | artifacts/payloads/heads、chapters | `with_current_final_chapters`、`stream_final_chapter_body` | TXT 导出 |
+| `change_retcon.rs` | change_requests/impact_*/retcon/stale_queue/dependency_edges | `expand_impact_batch`、`insert_decision`、`activate_stale_queue` | B12 持久化 |
+| `craft.rs` | style_samples、artifact_payloads、canon_events/evidence | `save_style_sample`、`prior_plan_crafts` | 风格样本（本机私有） |
+| `mod.rs` | - | 仅模块导出 | - |
+
+### 12.3 子目录
+
+| 目录 | 文件与职责 | 关键约束 |
+| --- | --- | --- |
+| `commit/` | `mod.rs`：`CommitService`（唯一提交/回执权威）；`deltas.rs`：`apply_all` 写 canon/obligation/foreshadow/knowledge/state/dependency/job/decision；`final_gate.rs`：提交前校验 | 事务内完成、回执摘要二次复算、B08 额外物化证据/事件 |
+| `narrative/` | `mod.rs`：线程升级规则；`runtime.rs`：上下文编译器（8192 token/64KB 硬预算、`relevant_state_digest`）；`responsibility.rs`：责任调整/变更请求 | 上下文只读、预算裁剪顺序固定、线程状态未知即报错 |
+| `health/` | `mod.rs`：8 因子健康投影与分页 | 只读、可重建、无模型调用；revision 前后复核 |
+| `catalog/` | `mod.rs`：项目注册表、库级命令回执 | 项目生命周期唯一入口 |
+| `harness/` | `mod.rs`：H01/H02/H03 只读诊断与授权修复执行器 | 能力白名单、输入摘要、结果上限 |
+| `generated/` | `contracts/{types,validators,schema_versions}` | `// DO NOT EDIT`，由 contracts 生成 |
+| `search/ jobs/ export/ integrity/ backup/ telemetry/ model_transport/` | 空占位（`.gitkeep`） | 真实实现分别在 `repositories::ops`、`repositories::runtime`、`src/export.rs` 等；新增模块前先确认是否应归入现有 owner |
+
+### 12.4 `project_db/` 与迁移
+
+- `paths.rs`：`AppPaths`（catalog.db、projects/、trash/、.staging/）；拒绝空/`..`/分隔符/越界项目 ID。
+- `connection.rs`：只读连接 `query_only`；可写连接 `foreign_keys=ON`、`busy_timeout=5000`、WAL、`synchronous=FULL`；`migrate_catalog/migrate_project` 逐版本 `BEGIN IMMEDIATE`，失败回滚；迁移 SQL 用 `include_str!` 编译。
+- `read_pool.rs`：全局 16、每项目 4 的只读连接池，LRU 驱逐与失效。
+- `mod.rs`：`ProjectManager` 是项目读写仲裁层——单写者 + 3s 等待、维护门禁、读租约、创建（staging→迁移→健康→搜索→quick_check→原子 rename→注册）、打开（迁移前备份、失败标 RECOVERY）、备份/恢复（校验+`.pre-restore` 回退+崩溃恢复）、复制/删除/重命名/reconcile。
+- 迁移 0001–0021：目录库、项目权威、命令幂等、长篇主干、提交增量、运维、B05 叙事、H01 检查点、H03 修复、B09 卷生命周期、B12 变更、B13 健康索引/投影、FX7/FX11 索引、风格样本、WM1/WM2/WM3 记忆、T50 删 19 张预留表。运行时核心表清单见 `TABLE_MAP.md`。
+
+---
+
+## 13. 前端地图（Vue 3 + Tauri）
+
+### 13.1 入口与路由
+
+`index.html → src/main.ts → src/App.vue → AppShell + RouterView`。路由在 `src/app/router.ts`，`meta.scope` 决定库级/项目级；左侧导航唯一真源是 `ui/presentation/workspaceAreas.ts`（五区：首页/写作/故事/稿件/资料库）。
+
+| 路由 | 页面 | 后端主查询 |
+| --- | --- | --- |
+| `/projects`、`/projects/new` | ProjectLibrary、CreationLaunch | `query_project_library`、`query_market_opportunities` |
+| `:id` | ProjectOverview | `query_project_overview` |
+| `:id/market`、`directions`、`setup`、`craft`、`opening` | 市场/方向/设定/风格/开篇 | 对应 `query_*` |
+| `:id/production` | ProductionCenter（核心台） | `query_production_center` + 轮询 |
+| `:id/volumes[/:volumeId]` | VolumeManager / VolumeWorkspace | `query_volume_*`、`query_plan_route` |
+| `:id/decisions` | DecisionInbox | `query_decisions` |
+| `:id/read` | ManuscriptReader | `query_reader_volumes/chapter_*`、导出 |
+| `:id/graph`、`health`、`completion`、`history`、`settings` | 图谱/健康/完结/历史/设置 | 对应只读投影 |
+| `/real-llm-gate` | RealLlmGate（验收） | 全链路命令 |
+
+### 13.2 Store → Port 架构
+
+```
+页面/组件 → Pinia store（projectStore / projectLibraryStore）
+          → FrontendPort（src/application/contracts.ts）
+          → app/providers/runtimePort（Tauri / R4 bridge / browser-demo）
+          → __TAURI__.core.invoke('query_*' | 'execute_command')
+```
+
+- 读：`projectId + scope + cursor + pageSize` 只读投影；Pinia 不是权威，事件只触发重查。
+- 写：`CommandRequest{type,commandId,projectId,expectedRevision,idempotencyKey,requestedAt,payload}`；`accepted ≠ committed`；写锁、revision、`commandId/projectId` 绑定、未知结果只重查不重提。
+- 仅 `Completion.vue`、`RealLlmGate.vue` 直接拿 port；其余页面只经 store。
+
+### 13.3 页面职责
+
+| 文件 | 职责 |
+| --- | --- |
+| `ProjectLibrary.vue` / `CreationLaunch.vue` | 库列表与新建（念头/市场） |
+| `ProjectOverview.vue` | 首页阶段/进度/成本/健康/下一步 |
+| `MarketStrategy.vue` / `PitchReview.vue` / `StorySetup.vue` / `CraftSetup.vue` / `OpeningReady.vue` | 开篇五步工作台 |
+| `ProductionCenter.vue` | 运行态、阻塞、闸门策略、线程责任、修复授权、签约、暂停恢复、章配额 |
+| `VolumeManager.vue` / `VolumeWorkspace.vue` | 分卷列表、卷意图/计划编排、章准备、关卷/交接 |
+| `DecisionInbox.vue` | 待决定收件箱 |
+| `ManuscriptReader.vue` | 卷→章→正文/版本、搜索、TXT 导出、读者修订 |
+| `CanonGraph.vue` / `LongFormHealth.vue` / `Completion.vue` / `HistoryCenter.vue` | 图谱、健康、完结、变更/Retcon |
+| `SettingsPage.vue` | 项目/全局设置、Provider、备份/恢复、完整性、定价 |
+| `ProjectAssistant.vue` / `UnavailableFeature.vue` | 未被路由引用（助手由 Dock 承担）；保留但不要新增依赖 |
+
+### 13.4 组件、展示、流程、运行时
+
+- 壳与通用件：`AppShell`、`ProjectAssistantDock`、`CommandFeedback`、`RuntimeBanner`、`ContinuityPanel`、`NarrativeValidation`、`ChapterLengthPicker`、`ResumeConditionFields`、`WriteLockBanner`、`LoadingBlock`、`MetricCard`、`PageHeader`、`BaseModal`、`BaseDrawer`、`VolumePlanningProgress`、`ProjectSwitcher`。
+- 展示层：`productLanguage`（用户文案/内部 token 清洗/错误码映射）、`projectLabels`、`homeNextStep`、`assistantPresentation`、`healthLanguage`、`chapterLength/chapterQuota`、`continuity`、`productionRunState`、`progress`、`decisionWorkspaces`、`providerPresets`、`canonGraphLayout`、`workspaceAreas`。
+- 流程：`flows/b12RetconFlow`、`readerRevision`、`backupRestore`、`resumeCondition`。
+- 运行时：`runtime/productionRuntimeSync`（750ms 轮询）、`volumePlanningRuntimeSync/orchestration`。
+- 创意技能：`production/skills/runtime.ts`（注册表、选择、加载、64KB/64refs 预算、输出规范化、10 维启发式质量）。
+
+### 13.5 `contracts/`
+
+- `schemas/`：TS/Rust/持久化/IPC 唯一 JSON Schema 真源（artifact/commit/command/query/project/production/narrative/health/shared）。
+- `model-output/`：每个模型步骤的输出形状，用于提示与一次重试校验。
+- `resources/`：门策略、签约评估、风格原型（带清单与摘要）。
+- `rules/`：`chapter-quality-r1.json`（75 分通过、维度 floor 70、五项权重）。
+- `manifests/`：schema 清单、前端↔Tauri↔Rust 命令绑定。
+- `fixtures/` 与 `tools/`：valid/invalid/golden 样例、合同生成与哈希校验。
+
+---
+
+## 14. 测试与校验脚本
+
+### 14.1 `src-tauri/tests/`（77 个顶层测试）
+
+| 组 | 覆盖 |
+| --- | --- |
+| `b01_*` | 证据、库 revision、开篇生命周期、查询走索引、Stable ID、时间线 |
+| `b02_*` | CommitBundle/回执/门证书、开篇评估与书级重规划 |
+| `b03_*` / `b04_*` / `b08_h03/` | 运行时与卷规划、运维/市场/导出、B04 细则、修复边界 |
+| `b05` / `b06_h01` / `b07_h02` / `b09_h04` | 叙事合同、上下文编译、语义闸门、任务真实性 |
+| `b10_*` | 创意技能、质量分离、负例矩阵 |
+| `b11` / `b12_*` / `b13_*` / `b14_*` | 入口、变更/Retcon、健康、终局 |
+| `craft_v3_*` + `craft_v3_support/` | 底稿/风格卡/事实/计划检查/写作全链 |
+| `fx2/fx10/fx17/fx21` | 卷容量、真实写作、离线 replay、助手意图 |
+| `real_provider_*` / `real_ipc_e2e` / `tauri_ipc_smoke` | 真实模型与 IPC 端到端（需钥匙串/环境变量） |
+| `wm1/wm2/wm3` / `qc1` / `rp1` / `plan_reminder_replay` | 记忆、纠错、连续性、重复、提醒回放 |
+| `project_*` / `commit_integration` | 项目生命周期、复制重映射、命令恢复、提交集成 |
+
+### 14.2 `scripts/`
+
+| 组 | 作用 |
+| --- | --- |
+| `verify-architecture` / `verify-module-boundaries` / `architecture-rules` | 分层导入矩阵、Demo ID 泄漏、临时目录泄漏 |
+| `verify-b0x/b1x-*`、`verify-b13-*`、`verify-b14-*` | 各批次架构/证据真实性/冻结输入/路径约束 |
+| `run-b*-evidence-gates` | 跑 cargo/契约/UX/架构门，产出证据目录 |
+| `generate-b*-acceptance` / `assemble-b*-package` | 生成验收结论、组装唯一交付 zip 到桌面 `交付包` |
+| `capture-*` | Playwright 截图证据 |
+| 辅助 | 包一致性、技能部署清单、签约资源、能力对齐、密钥扫描等 |
+
+---
+
+## 15. 影响范围与维护指南
+
+### 15.1 改哪里，影响什么
+
+| 改动位置 | 直接影响 | 必须同步 |
+| --- | --- | --- |
+| `provider.rs` 提示词/能力 | 所有模型步骤输出 | §3、`contracts/model-output/*`、`model_output.rs` |
+| `production.rs` 阶段/重试 | 全部章节生产、预算、检查点 | §1、§4、`tests/craft_v3_*`、`real_provider_*` |
+| `commit/deltas.rs` / `final_gate.rs` | 权威数据与回执 | `TABLE_MAP.md`、迁移、`b02/commit_integration` |
+| `repositories/*` SQL | UI 投影/健康/记忆/导出 | `TABLE_MAP.md` 读写归属、对应单测 |
+| `contracts/schemas/*` | TS/Rust 类型/IPC/持久化 | `npm run contracts:generate`、drift-check、golden |
+| 前端 store/port | 页面数据与写命令 | `manifests/chapter_query_binding.json`、store 测试 |
+| 迁移/表 | 项目打开与恢复 | `TABLE_MAP.md`、迁移测试、备份恢复测试 |
+
+### 15.2 新增代码的放置规则
+
+- 新的权威写入：只能进 `CommitService` + CommitBundle；不允许页面/技能/助手直写。
+- 新的只读投影：放 `repositories/ui_projection.rs` 或对应 owner（健康→`repositories/health.rs`，记忆→`repositories/work_memory.rs`）。
+- 新的 B09/B12/H0x 流程：生命周期在顶层 owner 文件，SQL 原语进对应 `repositories/*`。
+- 新的长任务：走 `repositories/runtime.rs` 的 durable job；阶段名与 `STAGES` 对齐。
+- 新的前端页面：路由 + `workspaceAreas` + store 方法 + port 查询 + `query_*` 命令 + 合同绑定，五处缺一不可。
+- 新的表/迁移：先改 `TABLE_MAP.md` 与架构文档，再写迁移；禁止新增未接线预留表。
+
+### 15.3 本地构建与运行
+
+```bash
+cd /Users/mac/Desktop/moheng-App
+npm run dev                 # 前端热更新 :1450
+cd src-tauri && cargo run   # 开发模式启动桌面端（加载 devUrl）
+
+npm run build               # 类型检查 + 前端产物 dist/
+cd src-tauri && cargo build --release   # 发布版二进制（内嵌 dist）
+```
+
+发布版二进制：`src-tauri/target/release/ai-novel-production-system`。真实模型测试需要钥匙串中的 Provider 密钥，沙箱内会报 `SecretUnavailable`，应在系统终端运行。
+
