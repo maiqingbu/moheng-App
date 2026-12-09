@@ -1,0 +1,8 @@
+{
+  "resourceId": "gate-policy-default.r1",
+  "version": 1,
+  "digestAlgorithm": "sha256-raw",
+  "files": {
+    "policy.json": "97816ed0e968042d18370c42329abe73f53faa071e0ca2af07a3f7cdcbb230d6"
+  }
+}

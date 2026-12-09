@@ -1,0 +1,211 @@
+{
+  "manifestVersion": "m0a.v1",
+  "dialect": "https://json-schema.org/draft/2020-12/schema",
+  "schemas": [
+    {
+      "name": "narrative-definitions",
+      "path": "schemas/narrative/narrative-definitions.schema.json",
+      "version": "r1.narrative-definitions.v1"
+    },
+    {
+      "name": "book-plan-r1",
+      "path": "schemas/narrative/book-plan-r1.schema.json",
+      "version": "r1.book-plan.v1"
+    },
+    {
+      "name": "volume-intent-r1",
+      "path": "schemas/narrative/volume-intent-r1.schema.json",
+      "version": "r1.volume-intent.v1"
+    },
+    {
+      "name": "volume-plan-r1",
+      "path": "schemas/narrative/volume-plan-r1.schema.json",
+      "version": "r1.volume-plan.v1"
+    },
+    {
+      "name": "context-manifest-r1",
+      "path": "schemas/narrative/context-manifest-r1.schema.json",
+      "version": "r1.context-manifest.v1"
+    },
+    {
+      "name": "chapter-plan-r1",
+      "path": "schemas/narrative/chapter-plan-r1.schema.json",
+      "version": "r1.chapter-plan.v1"
+    },
+    {
+      "name": "chapter-plan-r2",
+      "path": "schemas/narrative/chapter-plan-r2.schema.json",
+      "version": "r2.chapter-plan.v1"
+    },
+    {
+      "name": "story-bible-r1",
+      "path": "schemas/narrative/story-bible-r1.schema.json",
+      "version": "r1.story-bible.v1"
+    },
+    {
+      "name": "style-card-r1",
+      "path": "schemas/narrative/style-card-r1.schema.json",
+      "version": "r1.style-card.v1"
+    },
+    {
+      "name": "chapter-exit-state-r1",
+      "path": "schemas/narrative/chapter-exit-state-r1.schema.json",
+      "version": "r1.chapter-exit-state.v1"
+    },
+    {
+      "name": "volume-exit-state-r1",
+      "path": "schemas/narrative/volume-exit-state-r1.schema.json",
+      "version": "r1.volume-exit-state.v1"
+    },
+    {
+      "name": "task-progress",
+      "path": "schemas/narrative/task-progress.schema.json",
+      "version": "r1.task-progress.v1"
+    },
+    {
+      "name": "continuity-thread-projection",
+      "path": "schemas/narrative/continuity-thread-projection.schema.json",
+      "version": "r1.continuity-thread-projection.v1"
+    },
+    {
+      "name": "volume-progress-projection",
+      "path": "schemas/narrative/volume-progress-projection.schema.json",
+      "version": "r1.volume-progress-projection.v1"
+    },
+    {
+      "name": "shared-definitions",
+      "path": "schemas/shared/definitions.schema.json",
+      "version": "m0a.shared.v1"
+    },
+    {
+      "name": "artifact-ref",
+      "path": "schemas/artifact/artifact-ref.schema.json",
+      "version": "m0a.artifact-ref.v1"
+    },
+    {
+      "name": "artifact-scope",
+      "path": "schemas/artifact/artifact-scope.schema.json",
+      "version": "m0a.artifact-scope.v1"
+    },
+    {
+      "name": "artifact-envelope",
+      "path": "schemas/artifact/artifact-envelope.schema.json",
+      "version": "m0a.artifact.v1"
+    },
+    {
+      "name": "command-envelope",
+      "path": "schemas/command/command-envelope.schema.json",
+      "version": "m0a.command.v1"
+    },
+    {
+      "name": "project-command-receipt",
+      "path": "schemas/command/project-command-receipt.schema.json",
+      "version": "m0a.project-command-receipt.v2"
+    },
+    {
+      "name": "commit-bundle",
+      "path": "schemas/commit/commit-bundle.schema.json",
+      "version": "m0a.commit-bundle.v1"
+    },
+    {
+      "name": "commit-deltas",
+      "path": "schemas/commit/deltas.schema.json",
+      "version": "m0a.commit-deltas.v1"
+    },
+    {
+      "name": "commit-receipt",
+      "path": "schemas/commit/commit-receipt.schema.json",
+      "version": "m0a.commit-receipt.v1"
+    },
+    {
+      "name": "domain-receipt",
+      "path": "schemas/commit/domain-receipt.schema.json",
+      "version": "m0a.domain-receipt.v1"
+    },
+    {
+      "name": "gate-certificate",
+      "path": "schemas/commit/gate-certificate.schema.json",
+      "version": "m0a.gate-certificate.v1"
+    },
+    {
+      "name": "receipt-draft",
+      "path": "schemas/commit/receipt-draft.schema.json",
+      "version": "m0a.receipt-draft.v1"
+    },
+    {
+      "name": "query-envelope",
+      "path": "schemas/query/query-envelope.schema.json",
+      "version": "m0a.query.v1"
+    },
+    {
+      "name": "project-record",
+      "path": "schemas/project/project-record.schema.json",
+      "version": "m0a.project.v1"
+    },
+    {
+      "name": "budget",
+      "path": "schemas/production/budget.schema.json",
+      "version": "m0a.budget.v1"
+    },
+    {
+      "name": "long-form-health-projection-r1",
+      "path": "schemas/health/long-form-health-projection-r1.schema.json",
+      "version": "r1.long-form-health-projection.v1"
+    },
+    {
+      "name": "endgame-contract-r1",
+      "path": "schemas/narrative/endgame-contract-r1.schema.json",
+      "version": "r1.endgame-contract.v1"
+    },
+    {
+      "name": "endgame-constraint-snapshot-r1",
+      "path": "schemas/narrative/endgame-constraint-snapshot-r1.schema.json",
+      "version": "r1.endgame-constraint-snapshot.v1"
+    },
+    {
+      "name": "completion-snapshot-r1",
+      "path": "schemas/narrative/completion-snapshot-r1.schema.json",
+      "version": "r1.completion-snapshot.v1"
+    },
+    {
+      "name": "book-exit-state-r1",
+      "path": "schemas/narrative/book-exit-state-r1.schema.json",
+      "version": "r1.book-exit-state.v1"
+    },
+    {
+      "name": "book-completion-report-r1",
+      "path": "schemas/narrative/book-completion-report-r1.schema.json",
+      "version": "r1.book-completion-report.v1"
+    }
+  ],
+  "artifactStatus": [
+    "CANDIDATE",
+    "VALIDATED",
+    "COMMITTED",
+    "STALE",
+    "REJECTED",
+    "SUPERSEDED"
+  ],
+  "jobStateReserved": [
+    "QUEUED",
+    "RUNNING",
+    "PAUSING",
+    "PAUSED",
+    "WAITING_MODEL",
+    "WAITING_DECISION",
+    "WAITING_BUDGET",
+    "BLOCKED",
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED"
+  ],
+  "receiptTaxonomy": {
+    "commit": "CommitReceipt",
+    "domain": "DomainReceipt",
+    "gate": "GateCertificate"
+  },
+  "dependencyBoundary": {
+    "artifact_dependencies": "immutable Artifact-to-Artifact lineage/provenance",
+    "dependency_edges": "typed impact graph reserved for M0B"
+  }
+}

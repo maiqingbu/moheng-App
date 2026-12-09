@@ -1,0 +1,32 @@
+{
+  "ruleVersion": "chapter-quality.r1",
+  "passScore": 75,
+  "dimensionFloor": 70,
+  "dimensions": [
+    {
+      "name": "plan_fulfilled",
+      "weight": 35,
+      "penaltyPerItem": 34
+    },
+    {
+      "name": "continuity",
+      "weight": 25,
+      "penaltyPerItem": 50,
+      "penaltyPerBlocker": 30
+    },
+    {
+      "name": "repetition",
+      "weight": 15,
+      "penaltyPerItem": 20
+    },
+    {
+      "name": "style",
+      "weight": 15,
+      "penaltyPerItem": 25
+    },
+    {
+      "name": "pacing",
+      "weight": 10
+    }
+  ]
+}

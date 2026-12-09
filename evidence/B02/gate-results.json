@@ -1,0 +1,178 @@
+{
+  "generatedAt": "2026-08-26T18:29:38.059Z",
+  "sourceCommit": "82172418fbae09d8856e35f6aad19c7514444e6c",
+  "sourceCommitAfter": "82172418fbae09d8856e35f6aad19c7514444e6c",
+  "workingTreeDirtyBefore": false,
+  "workingTreeDirtyAfter": false,
+  "gitBinding": {
+    "status": "PASS",
+    "reason": "commit and clean-tree state remained unchanged"
+  },
+  "finalStatus": "PASS",
+  "runnerExitCode": 0,
+  "metrics": {
+    "b02TargetedRustTests": 20,
+    "allRustTests": 110,
+    "nodeTests": 17,
+    "vitestTests": 17,
+    "contractValid": 6,
+    "contractInvalid": 24
+  },
+  "gates": [
+    {
+      "name": "b02_targeted_rust",
+      "command": "cargo test --manifest-path src-tauri/Cargo.toml --test b02_commit_bundle -- --nocapture",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:27:03.830Z",
+      "finishedAt": "2026-08-26T18:27:23.359Z",
+      "log": "evidence/B02/b02_targeted_test.log"
+    },
+    {
+      "name": "cargo_all_targets",
+      "command": "cargo test --manifest-path src-tauri/Cargo.toml --all-targets -- --nocapture",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:27:23.359Z",
+      "finishedAt": "2026-08-26T18:28:53.241Z",
+      "log": "evidence/B02/cargo_all_targets.log"
+    },
+    {
+      "name": "node_tests",
+      "command": "npm test",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:28:53.241Z",
+      "finishedAt": "2026-08-26T18:28:56.291Z",
+      "log": "evidence/B02/npm_test.log"
+    },
+    {
+      "name": "typecheck",
+      "command": "npm run typecheck",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:28:56.291Z",
+      "finishedAt": "2026-08-26T18:29:00.458Z",
+      "log": "evidence/B02/typecheck.log"
+    },
+    {
+      "name": "build",
+      "command": "npm run build",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:29:00.458Z",
+      "finishedAt": "2026-08-26T18:29:07.323Z",
+      "log": "evidence/B02/build.log"
+    },
+    {
+      "name": "contracts",
+      "command": "npm run verify:contracts",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:29:07.323Z",
+      "finishedAt": "2026-08-26T18:29:09.533Z",
+      "log": "evidence/B02/contracts_gate.log"
+    },
+    {
+      "name": "architecture",
+      "command": "npm run verify",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:29:09.533Z",
+      "finishedAt": "2026-08-26T18:29:10.039Z",
+      "log": "evidence/B02/architecture_gate.log"
+    },
+    {
+      "name": "m0a",
+      "command": "npm run verify:m0a",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:29:10.039Z",
+      "finishedAt": "2026-08-26T18:29:10.360Z",
+      "log": "evidence/B02/m0a_gate.log"
+    },
+    {
+      "name": "cargo_fmt",
+      "command": "cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:29:10.360Z",
+      "finishedAt": "2026-08-26T18:29:10.656Z",
+      "log": "evidence/B02/cargo_fmt.log"
+    },
+    {
+      "name": "cargo_check",
+      "command": "cargo check --manifest-path src-tauri/Cargo.toml --all-targets",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:29:10.656Z",
+      "finishedAt": "2026-08-26T18:29:22.649Z",
+      "log": "evidence/B02/cargo_check.log"
+    },
+    {
+      "name": "cargo_clippy",
+      "command": "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "startedAt": "2026-08-26T18:29:22.649Z",
+      "finishedAt": "2026-08-26T18:29:37.881Z",
+      "log": "evidence/B02/cargo_clippy.log"
+    },
+    {
+      "name": "git_binding",
+      "command": "git rev-parse HEAD && git status --porcelain=v1",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "log": "evidence/B02/gate-results.json",
+      "note": "commit and clean-tree state remained unchanged"
+    },
+    {
+      "name": "frontend_vitest",
+      "command": "npm test",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "log": "evidence/B02/npm_test.log",
+      "note": "frontend Vitest is part of npm test"
+    },
+    {
+      "name": "module_boundary",
+      "command": "npm run verify",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "log": "evidence/B02/architecture_gate.log",
+      "note": "module boundary is part of npm run verify"
+    },
+    {
+      "name": "b01_regression",
+      "command": "cargo test --manifest-path src-tauri/Cargo.toml --all-targets -- --nocapture",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "log": "evidence/B02/cargo_all_targets.log",
+      "note": "B01 regression is included in Rust all-targets"
+    },
+    {
+      "name": "sqlite_integrity",
+      "command": "cargo test --manifest-path src-tauri/Cargo.toml --all-targets -- --nocapture",
+      "exitCode": 0,
+      "status": "PASS",
+      "blocking": true,
+      "log": "evidence/B02/cargo_all_targets.log",
+      "note": "SQLite quick_check/foreign_key_check are asserted by migration regression"
+    }
+  ]
+}
