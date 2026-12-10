@@ -191,6 +191,23 @@ pub fn volume_detail(
     }))
 }
 
+/// A plan reminder written before 2026-12-11 named the planner's own fields
+/// (`openingThreat`, `deadline`, `onPage`). Rewrite that sentence for the
+/// author while keeping any other reminder in the same record.
+fn author_reminder_text(reason: &str) -> String {
+    reason
+        .split('；')
+        .map(|part| {
+            if part.contains("openingThreat") || part.contains("onPage") {
+                "计划：第一章开头还没交代主角即将遇到的麻烦：谁会对他做什么、什么时候发生、开头怎么让读者知道".to_string()
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
 pub fn decisions(
     connection: &Connection,
     project_id: &str,
@@ -245,6 +262,8 @@ pub fn decisions(
             let payload: String = row.get(4)?;
             let payload: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
             let outcome: String = row.get(2)?;
+            let decision_type: String = row.get(1)?;
+            let summary: String = row.get(3)?;
             let category = payload.get("category").and_then(Value::as_str).unwrap_or("项目事项");
             let priority = payload.get("priority").and_then(Value::as_str).unwrap_or("normal");
             // WM-2a (owner decision 2026-11-02): plan and continuity reminders
@@ -257,8 +276,8 @@ pub fn decisions(
                         .any(|item| matches!(item["field"].as_str(), Some("plan" | "continuity")))
                 });
             Ok(json!({"rememberable":rememberable,
-                "id":row.get::<_,String>(0)?,"decisionType":row.get::<_,String>(1)?,"title":payload.get("title").and_then(Value::as_str).unwrap_or(category),
-                "summary":row.get::<_,String>(3)?,"category":category,"priority":priority,
+                "id":row.get::<_,String>(0)?,"decisionType":&decision_type,"title":payload.get("title").and_then(Value::as_str).unwrap_or(category),
+                "summary":if decision_type == "AUDIT_REMINDER" { author_reminder_text(&summary) } else { summary },"category":category,"priority":priority,
                 "status":if outcome == "OPEN" || outcome == "PENDING" { "pending" } else { "resolved" },
                 "createdAt":row.get::<_,String>(5)?,"recommendation":payload.get("recommendation"),"evidence":payload.get("evidence"),"allowedActions":payload.get("allowedActions")
             }))
@@ -428,4 +447,18 @@ pub fn history(
     Ok(
         json!({"entries":page(entries,total,start,limit),"stats":{"versions":versions,"changes":changes,"retcons":retcons,"pending":pending}}),
     )
+}
+
+#[cfg(test)]
+mod reminder_text_tests {
+    use super::author_reminder_text;
+
+    #[test]
+    fn historical_plan_reminders_speak_to_the_author() {
+        let text = author_reminder_text("计划：第一章需要开篇压力：openingThreat 写明 event（外面发生）、deadline（今晚十二点前）、onPage（一则通知）；计划：第 1 场的事件写成了细节（53 字）");
+        assert!(!text.contains("openingThreat"));
+        assert!(!text.contains("onPage"));
+        assert!(text.contains("第一章开头还没交代"));
+        assert!(text.contains("第 1 场的事件写成了细节"));
+    }
 }

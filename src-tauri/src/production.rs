@@ -10300,7 +10300,10 @@ fn audit_reminder(
         .iter()
         .map(|entry| {
             if entry["field"] == "plan" {
-                return format!("计划：{}", author_plan_reminder(entry["item"].as_str().unwrap_or("")));
+                return format!(
+                    "计划：{}",
+                    author_plan_reminder(entry["item"].as_str().unwrap_or(""))
+                );
             }
             if entry["field"] == "chapterGoalReview" {
                 let missing = entry["missing"].as_str().unwrap_or("").trim();
