@@ -344,6 +344,30 @@ fn event_type_label(raw: &str) -> &'static str {
     }
 }
 
+fn relation_label(raw: &str) -> String {
+    match raw {
+        "KNOWS" => "认识".into(),
+        "OWNS" | "POSSESSES" => "拥有".into(),
+        "LOCATED_AT" | "LOCATION" => "所在".into(),
+        "ALLY_OF" | "ALLY" => "盟友".into(),
+        "MEMBER_OF" => "属于".into(),
+        "FAMILY" | "RELATIVE" => "亲属".into(),
+        "FRIEND" => "朋友".into(),
+        "ENEMY" | "RIVAL" => "敌对".into(),
+        "MENTOR" | "TEACHER" => "师徒".into(),
+        "SUBORDINATE" => "上下级".into(),
+        "LOVES" => "爱慕".into(),
+        "SERVES" => "效忠".into(),
+        _ => {
+            if raw.chars().all(|character| character.is_ascii()) {
+                "关系".into()
+            } else {
+                raw.to_string()
+            }
+        }
+    }
+}
+
 pub fn canon(
     connection: &Connection,
     project_id: &str,
@@ -360,7 +384,10 @@ pub fn canon(
     };
     let relations = {
         let mut statement = connection.prepare("SELECT subject_id,object_id,predicate FROM canon_relations WHERE project_id=?1 AND superseded_by IS NULL ORDER BY relation_id LIMIT ?2")?;
-        let rows = statement.query_map(libsql_rusqlite::params![project_id,limit], |row| Ok(json!({"from":row.get::<_,String>(0)?,"to":row.get::<_,String>(1)?,"label":row.get::<_,String>(2)?,"tone":"neutral"})))?;
+        let rows = statement.query_map(libsql_rusqlite::params![project_id,limit], |row| {
+            let predicate: String = row.get(2)?;
+            Ok(json!({"from":row.get::<_,String>(0)?,"to":row.get::<_,String>(1)?,"label":relation_label(&predicate),"tone":"neutral"}))
+        })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     let timeline = {
@@ -495,5 +522,20 @@ mod reminder_text_tests {
         assert!(!text.contains("onPage"));
         assert!(text.contains("第一章开头还没交代"));
         assert!(text.contains("第 1 场的事件写成了细节"));
+    }
+}
+
+#[cfg(test)]
+mod canon_label_tests {
+    use super::{entity_type_label, event_type_label, relation_label};
+
+    #[test]
+    fn canon_codes_never_reach_the_author() {
+        assert_eq!(entity_type_label("PERSON"), "人物");
+        assert_eq!(entity_type_label("LOCATION"), "地点");
+        assert_eq!(event_type_label("DISCOVERY"), "发现");
+        assert_eq!(event_type_label("SITUATION_CHANGE"), "局势变化");
+        assert_eq!(relation_label("KNOWS"), "认识");
+        assert_eq!(relation_label("SOMETHING_NEW"), "关系");
     }
 }
