@@ -7,8 +7,8 @@ const FACTOR_LABELS: Record<Factor['factorCode'], string> = {
   FORESHADOW_AGING: '伏笔节奏',
   ROUTE_DRIFT: '规划路线',
   TASK_BLOCKAGE: '任务推进',
-  CONTEXT_GROWTH: '上下文规模',
-  MODEL_COST_DRIFT: '模型与成本',
+  CONTEXT_GROWTH: '前文信息量',
+  MODEL_COST_DRIFT: '写作成本',
   READER_DESIRE: '读者期待',
   QUALITY_DRIFT: '质量趋势',
 }

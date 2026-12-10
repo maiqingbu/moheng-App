@@ -31,6 +31,13 @@ const factorOptions = computed(() => ['全部因素', ...(health.value?.factors 
 const scoreText = computed(() => health.value?.score == null
   ? health.value?.level === 'source_unavailable' ? '暂不可用' : '数据积累中'
   : `${health.value.score} 分`)
+const checkedAtText = computed(() => {
+  const raw = health.value?.checkedAt ?? ''
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed)
+    ? new Date(parsed).toLocaleString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : raw || '刚刚'
+})
 
 function factorSourceCount(factor: NonNullable<typeof health.value>['factors'][number]) {
   return factor.sourceRefsTotal ?? factor.sourceRefs.length
@@ -120,7 +127,7 @@ function openDestination(destination: string) {
     </div>
     <template v-else-if="health">
       <div class="metric-grid section">
-        <MetricCard label="总体状态" :value="healthLevelLabel(health.level)" :note="`检查于 ${health.checkedAt}`" />
+        <MetricCard label="总体状态" :value="healthLevelLabel(health.level)" :note="`检查于 ${checkedAtText}`" />
         <MetricCard label="健康参考分" :value="scoreText" note="仅用于了解趋势，不替代创作决定" />
         <MetricCard label="正式状态检查" :value="`${health.coverage.evaluatedFactors}/8`" note="已完成的因素检查" />
         <MetricCard label="需要关注" :value="health.issues.total" note="按风险优先级排列" />
@@ -149,7 +156,7 @@ function openDestination(destination: string) {
                 <summary>查看来源</summary>
                 <ul>
                   <li v-for="item in factor.sourceRefs" :key="`${item.kind}:${item.ref}`">
-                    <span>{{ sourceKindLabel(item.kind) }}</span><code>{{ item.ref }}</code>
+                    <span>{{ sourceKindLabel(item.kind) }}</span><code v-if="store.advancedMode">{{ item.ref }}</code>
                   </li>
                 </ul>
               </details>
@@ -157,7 +164,7 @@ function openDestination(destination: string) {
               <div v-if="factorSourcePages[factor.factorCode]" class="health-source-page">
                 <ul>
                   <li v-for="item in factorSourcePages[factor.factorCode].items" :key="`${item.kind}:${item.ref}`">
-                    <span>{{ sourceKindLabel(item.kind) }}</span><code>{{ item.ref }}</code>
+                    <span>{{ sourceKindLabel(item.kind) }}</span><code v-if="store.advancedMode">{{ item.ref }}</code>
                   </li>
                 </ul>
                 <div class="health-factor-foot">
@@ -175,7 +182,7 @@ function openDestination(destination: string) {
       </section>
 
       <section class="section">
-        <div class="section-head"><div><h2>需要关注</h2><div class="muted" style="font-size:12px">只显示当前页；数据来源位置已转换为创作语言。</div></div></div>
+        <div class="section-head"><div><h2>需要关注</h2><div class="muted" style="font-size:12px">按风险优先级排列。</div></div></div>
         <div class="filter-row">
           <label>因素<select v-model="factorFilter"><option v-for="option in factorOptions" :key="option">{{ option }}</option></select></label>
           <label>状态<select v-model="severityFilter"><option>全部状态</option><option>优先处理</option><option>需要关注</option><option>稳定</option></select></label>
