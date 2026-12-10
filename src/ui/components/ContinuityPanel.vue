@@ -13,8 +13,16 @@ const visibleThreads = computed(() => props.threads.filter(thread => ['OPEN', 'S
 
 function readableSource(thread: ContinuityThreadViewProjection): string {
   const evidence = thread.evidenceRefs.find(item => item.quote?.trim())
-  if (evidence?.quote) return `来源章节正文（版本 ${evidence.version}）：“${evidence.quote}”`
-  return thread.sourceEventRef ? '来源事件已记录，暂无可展示的引文。' : '来源记录已登记，暂无可展示的引文。'
+  if (evidence?.quote) return `第 ${evidence.version} 版正文：“${evidence.quote}”`
+  return thread.sourceEventRef ? '来源已记录，暂无可展示的引文。' : '来源已登记，暂无可展示的引文。'
+}
+
+function threadStatusLabel(status: string): string {
+  return ({ OPEN: '进行中', SUSPENDED: '暂缓' } as Record<string, string>)[status] ?? '进行中'
+}
+
+function responsibilityLevelLabel(level: string): string {
+  return ({ A: '全书必须交代', B: '后面必须接着写', C: '先记下' } as Record<string, string>)[level] ?? '待确认'
 }
 
 function rawSourceRefs(thread: ContinuityThreadViewProjection): string {
@@ -34,22 +42,22 @@ function rangeLabel(evidence: ContinuityThreadViewProjection['evidenceRefs'][num
         <h2 class="card-title">未完成剧情线</h2>
         <p class="card-subtitle">只读呈现已记录的剧情责任、来源和当前处置。</p>
       </div>
-      <span class="badge">REALITY · 投影</span>
+      <span class="badge">当前记录</span>
     </div>
     <p v-if="truncated" class="banner warning" role="status">仅显示部分，已截断</p>
-    <p v-if="!visibleThreads.length" class="muted">当前没有 OPEN 或 SUSPENDED 的剧情线。</p>
+    <p v-if="!visibleThreads.length" class="muted">当前没有未完成的剧情线。</p>
     <article v-for="thread in visibleThreads" :key="thread.threadId" class="continuity-thread">
       <div class="card-head">
         <div>
-          <strong>{{ continuityClassLabel(thread.threadClass) }} · {{ thread.logicalStatus }}</strong>
+          <strong>{{ continuityClassLabel(thread.threadClass) }} · {{ threadStatusLabel(thread.logicalStatus) }}</strong>
           <p class="muted continuity-description">{{ thread.description || '暂无说明。' }}</p>
         </div>
-        <span class="badge">{{ thread.authorityLevel }} 级</span>
+        <span class="badge">{{ responsibilityLevelLabel(thread.authorityLevel) }}</span>
       </div>
       <dl class="pitch-kv">
-        <div><dt>来源事件</dt><dd>{{ readableSource(thread) }}</dd></div>
-        <div><dt>兑现条件</dt><dd>{{ resumeConditionLabel(thread.resumeCondition) }}</dd></div>
-        <div><dt>当前处置</dt><dd>{{ continuityDispositionLabel(thread.currentDisposition) }}</dd></div>
+        <div><dt>来源</dt><dd>{{ readableSource(thread) }}</dd></div>
+        <div><dt>什么时候接着写</dt><dd>{{ resumeConditionLabel(thread.resumeCondition) }}</dd></div>
+        <div><dt>当前安排</dt><dd>{{ continuityDispositionLabel(thread.currentDisposition) }}</dd></div>
       </dl>
       <details class="continuity-evidence">
         <summary>证据引文（{{ thread.evidenceRefs.filter(item => item.quote).length }}）</summary>

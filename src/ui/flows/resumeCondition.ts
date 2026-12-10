@@ -15,7 +15,7 @@ export interface ResumeConditionDraft {
 
 export const resumeConditionKinds: Array<{ value: ResumeConditionKind; label: string }> = [
   { value: 'NEXT_MEETING', label: '两人再次相遇' },
-  { value: 'ENTITY_PRESENT', label: '人物或实体出现' },
+  { value: 'ENTITY_PRESENT', label: '人物或物件再次出现' },
   { value: 'KNOWLEDGE_ACQUIRED', label: '获得相关知识' },
   { value: 'TASK_SATISFIED', label: '任务完成' },
   { value: 'AFTER_CHAPTER', label: '某章之后' },

@@ -24,15 +24,34 @@ function statusLabel(status: MarketSourceStatus | 'INDEXED') {
     NOT_CONFIGURED: '尚未配置',
     USER_DATA_ONLY: '仅有用户资料',
     DEMO_ONLY: '仅供演示',
-    INDEXED: '规则来源已索引'
+    INDEXED: '已收录官方规则入口'
   }
   return labels[status]
 }
 
+function sourceLabel(sourceId: string) {
+  const id = sourceId.toLowerCase()
+  if (id.includes('fanqie')) return '番茄小说'
+  if (id.includes('qidian')) return '起点中文网'
+  if (id.includes('qimao')) return '七猫小说'
+  if (id.includes('zongheng')) return '纵横中文网'
+  if (id.includes('jjwxc') || id.includes('jinjiang')) return '晋江文学城'
+  return '官方'
+}
+
 function observedTime(epochMs: number | null) {
   return epochMs !== null && Number.isFinite(epochMs) && epochMs > 0
-    ? new Date(epochMs).toLocaleString('zh-CN')
+    ? new Date(epochMs).toLocaleString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
     : '时间未知'
+}
+
+function humanDate(value: string | null | undefined) {
+  const raw = (value ?? '').trim()
+  if (!raw) return ''
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed)
+    ? new Date(parsed).toLocaleDateString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric' })
+    : raw
 }
 
 function metric(value: number | null) {
@@ -81,15 +100,14 @@ async function selectOpportunity(marketOpportunityId: string) {
         <div class="section-head">
           <div>
             <div class="card-head"><h2 class="card-title">来源状态</h2><span class="badge" :class="strategy.status === 'READY' ? 'pine' : 'info'">{{ statusLabel(strategy.status) }}</span></div>
-            <p class="card-subtitle">市场：{{ statusLabel(strategy.sourceStatus) }} · 规则索引：{{ statusLabel(strategy.policyStatus) }}</p>
+            <p class="card-subtitle">市场资料：{{ statusLabel(strategy.sourceStatus) }}<template v-if="strategy.policyStatus !== 'INDEXED'"> · 平台规则：{{ statusLabel(strategy.policyStatus) }}</template></p>
           </div>
           <button class="btn small" :disabled="busy" @click="refreshMarket">{{ busy ? '正在处理…' : '刷新官方来源' }}</button>
         </div>
         <div v-if="strategy.source" class="muted" style="font-size:12px">
-          <a :href="strategy.source.sourceUrl" target="_blank" rel="noreferrer">{{ strategy.source.sourceId }} 官方来源</a>
-          · 观察于 {{ observedTime(strategy.source.observedAtEpochMs) }}
-          · 页面展示 {{ strategy.source.sampleCount }} 个样本
-          <span v-if="strategy.source.digest"> · 摘要 {{ strategy.source.digest }}</span>
+          <a :href="strategy.source.sourceUrl" target="_blank" rel="noreferrer">{{ sourceLabel(strategy.source.sourceId) }}官方页面</a>
+          · {{ observedTime(strategy.source.observedAtEpochMs) }}查看
+          · 收录 {{ strategy.source.sampleCount }} 个作品样本
         </div>
         <div v-else class="muted" style="font-size:12px">本项目还没有可引用的官方来源快照。</div>
         <CommandFeedback :state="refreshState" />
@@ -110,9 +128,9 @@ async function selectOpportunity(marketOpportunityId: string) {
       </div>
 
       <div class="metric-grid section">
-        <article class="metric-card"><span class="muted">目标平台</span><strong>{{ strategy.targetPlatform || '未指定' }}</strong><small>{{ strategy.platformPolicyVersion ? `规则摘要 ${strategy.platformPolicyVersion}` : '未取得规则版本' }}</small></article>
+        <article class="metric-card"><span class="muted">目标平台</span><strong>{{ strategy.targetPlatform || '未指定' }}</strong><small>以平台官方规则为准</small></article>
         <article class="metric-card"><span class="muted">策略摘要</span><strong>{{ strategy.strategyTitle }}</strong><small>{{ strategy.readerPromise }}</small></article>
-        <article class="metric-card"><span class="muted">最近观察</span><strong>{{ observedTime(strategy.snapshotCollectedAtEpochMs) }}</strong><small>下次复核：{{ strategy.nextReview }}</small></article>
+        <article class="metric-card"><span class="muted">最近观察</span><strong>{{ observedTime(strategy.snapshotCollectedAtEpochMs) }}</strong><small v-if="strategy.nextReview">下次复核：{{ humanDate(strategy.nextReview) }}</small></article>
       </div>
 
       <section class="section">
@@ -128,7 +146,7 @@ async function selectOpportunity(marketOpportunityId: string) {
               <div class="score"><b>{{ metric(item.originalitySpace) }}</b><span>原创空间</span></div>
             </div>
             <p>{{ item.recommendWhy }}</p>
-            <small class="muted">{{ item.source }} · {{ item.collectedAt }}</small>
+            <small class="muted">{{ item.source }} · {{ humanDate(item.collectedAt) }}</small>
             <div v-if="item.stale || strategy.sourceStatus !== 'READY'" class="banner warning" style="margin-top:12px">来源过期或不可用，当前不可选择。</div>
             <div v-else-if="strategy.selectedOpportunityId === (item.topicId ?? item.id)" class="banner info" style="margin-top:12px">已记录为本作品的市场参考；故事方向未更改。</div>
             <button

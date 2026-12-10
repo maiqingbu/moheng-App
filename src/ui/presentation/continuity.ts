@@ -1,17 +1,21 @@
 export function resumeConditionLabel(condition: Record<string, unknown> | null | undefined): string {
-  if (!condition) return '未提供明确兑现条件'
+  if (!condition) return '未提供明确条件'
   const kind = String(condition.kind ?? '')
   const value = condition.value
-  if (kind === 'ENTITY_PRESENT') return `当人物或实体出现（${String(value ?? '未知')}）`
+  const isInternalRef = (raw: unknown) => /^(?:entity|artifact|event|fact|task|thread|volume|chapter):/i.test(String(raw ?? '').trim())
+  if (kind === 'ENTITY_PRESENT') {
+    return isInternalRef(value) ? '当相关人物再次出现' : `当「${String(value || '相关人物')}」再次出现`
+  }
   if (kind === 'NEXT_MEETING' && value && typeof value === 'object') {
     const meeting = value as Record<string, unknown>
-    return `当 ${String(meeting.entityA ?? '人物 A')} 与 ${String(meeting.entityB ?? '人物 B')} 再次相遇`
+    if (isInternalRef(meeting.entityA) || isInternalRef(meeting.entityB)) return '当相关人物再次相遇'
+    return `当 ${String(meeting.entityA || '人物 A')} 与 ${String(meeting.entityB || '人物 B')} 再次相遇`
   }
-  if (kind === 'KNOWLEDGE_ACQUIRED') return `当相关知识获得（${String(value ?? '未知')}）`
-  if (kind === 'TASK_SATISFIED') return `当任务完成（${String(value ?? '未知')}）`
-  if (kind === 'AFTER_CHAPTER') return `第 ${String(value ?? '未知')} 章之后`
-  if (kind === 'IN_VOLUME') return `进入卷（${String(value ?? '未知')}）`
-  return kind ? `${kind} · ${JSON.stringify(value)}` : '未提供明确兑现条件'
+  if (kind === 'KNOWLEDGE_ACQUIRED') return '当相关认知出现'
+  if (kind === 'TASK_SATISFIED') return '当相关任务完成'
+  if (kind === 'AFTER_CHAPTER') return `第 ${String(value || '—')} 章之后`
+  if (kind === 'IN_VOLUME') return '进入这一卷之后'
+  return '按你设定的条件'
 }
 
 export function continuityClassLabel(value: string): string {

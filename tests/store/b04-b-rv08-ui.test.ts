@@ -6,7 +6,7 @@ describe('B4-B RV-08 GatePolicy feedback', () => {
     expect(commandMessage({
       status: 'failed',
       message: 'GATE_POLICY_UPGRADE_REQUIRED',
-    })).toContain('采用默认规则集')
+    })).toContain('更新检查规则')
   })
 
   it('explains that malformed rules need correction', () => {

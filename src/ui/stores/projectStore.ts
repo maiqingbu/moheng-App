@@ -743,7 +743,7 @@ export const useProjectStore = defineStore('project-projection', () => {
       commandStates.value[key] = {
         status: pending.receipt.finalStatus, commandId: pending.receipt.commandId,
         receiptId: pending.receipt.receiptId, confirmation: 'confirmed',
-        message: '正式回执已返回，当前作品展示已重新读取。',
+        message: '已完成，页面已更新。',
       }
       pendingConfirmations.delete(key)
     } catch {

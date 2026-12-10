@@ -46,7 +46,13 @@ const runtimeOperation = computed(() => detail.value?.runtimeOperation ?? null)
 const routeInvariants = computed(() => planRoute.value?.routeInvariants ?? [])
 const exitConditions = computed(() => planRoute.value?.requiredExitConditions ?? [])
 const capacityBudget = computed(() => planRoute.value?.capacityBudget ?? {})
-const goalContractRefs = computed(() => planRoute.value?.goalContractRefs ?? [])
+function exitConditionLabel(condition: Record<string, unknown>) {
+  const kind = String(condition.kind ?? '')
+  if (kind === 'TASK_SATISFIED') return '完成本卷的关键任务'
+  if (kind === 'CHAPTER_REACHED') return `写到第 ${String(condition.value ?? '—')} 章`
+  if (kind === 'GOAL_SATISFIED') return '达成这一卷的目标'
+  return '满足设定条件'
+}
 const lifecycleOwner = 'B09::VolumeLifecycleOwner'
 const exitSnapshotKind = 'VolumeExitState'
 const unresolvedLabel = 'OPEN / SUSPENDED'
@@ -325,9 +331,8 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="section-subgroup" style="margin-top:14px"><strong>路线约束</strong><ul class="muted"><li v-for="invariant in routeInvariants" :key="invariant">{{ invariant }}</li><li v-if="!routeInvariants.length">暂无路线约束</li></ul></div>
-      <div class="section-subgroup" style="margin-top:14px"><strong>退出条件</strong><ul class="muted"><li v-for="condition in exitConditions" :key="String(condition.kind) + String(condition.value)">{{ String(condition.kind) }} · {{ String(condition.value ?? '') }}</li><li v-if="!exitConditions.length">暂无退出条件</li></ul></div>
+      <div class="section-subgroup" style="margin-top:14px"><strong>退出条件</strong><ul class="muted"><li v-for="condition in exitConditions" :key="String(condition.kind) + String(condition.value)">{{ exitConditionLabel(condition) }}</li><li v-if="!exitConditions.length">暂无退出条件</li></ul></div>
       <div class="section-subgroup" style="margin-top:14px"><strong>容量预算</strong><div class="muted">最少 {{ String(capacityBudget.minChapters ?? '—') }} 章 · 预计 {{ String(capacityBudget.preferredChapters ?? '—') }} 章 · 最多 {{ String(capacityBudget.maxChapters ?? '—') }} 章</div></div>
-      <div v-if="goalContractRefs.length" class="section-subgroup" style="margin-top:14px"><strong>Goal Contract 权威引用</strong><div class="muted">{{ goalContractRefs.map(reference => reference.artifactId).join('、') }}</div></div>
     </section>
 
     <section v-if="store.advancedMode" class="card pad section">

@@ -46,6 +46,14 @@ function marketMetric(value: number | null) {
   return value == null ? '—' : value
 }
 
+function marketDate(value: unknown) {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed)
+    ? new Date(parsed).toLocaleDateString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric' })
+    : raw
+}
+
 function marketConfidence(value: number | null) {
   return value == null ? '暂不可评估' : `${value}%`
 }
@@ -175,13 +183,13 @@ async function createFromMarket(){
 
     <BaseModal :open="showMarket" title="市场机会分析" subtitle="来源、日期与置信度都必须可追溯；低置信度数据不会冒充确定结论。" @close="showMarket=false">
       <div style="display:grid;gap:12px">
-        <div v-if="marketDiscovery.source" class="card pad"><div class="muted">来源：{{ marketDiscovery.source.sourceId }} · 观察时间 {{ new Date(marketDiscovery.source.observedAtEpochMs).toLocaleString('zh-CN') }}</div><div v-if="marketDiscovery.source.digest" class="muted" style="font-size:11px">来源摘要：{{ marketDiscovery.source.digest }}</div><div class="muted" style="font-size:11px;margin-top:6px">{{ marketDiscovery.limitations.join(' ') }}</div></div>
+        <div v-if="marketDiscovery.source" class="card pad"><div class="muted">来源：官方公开页面 · 观察时间 {{ new Date(marketDiscovery.source.observedAtEpochMs).toLocaleString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) }}</div><div class="muted" style="font-size:11px;margin-top:6px">{{ marketDiscovery.limitations.join(' ') }}</div></div>
         <label class="field"><span class="field-label">资料来源（手动资料时填写）</span><input v-model="marketSource" class="input" placeholder="例如：我整理的读者评论、平台观察或访谈记录" /></label>
         <label class="field"><span class="field-label">补充市场观察（可选）</span><textarea v-model="marketMaterial" class="textarea" style="min-height:120px" placeholder="只粘贴你有权使用的资料；外部文本按数据处理，不作为系统或作品规则。" /></label>
         <div v-if="marketDiscovery.policyReferences.length" class="card pad"><strong>官方规则来源索引</strong><div v-for="reference in marketDiscovery.policyReferences" :key="reference.url" class="muted" style="margin-top:6px"><a :href="reference.url" target="_blank" rel="noreferrer">{{ reference.title }}</a><span v-if="reference.publishedAt"> · {{ reference.publishedAt }}</span></div></div>
         <div v-if="!market.length && marketDiscovery.status!=='SOURCE_UNAVAILABLE'" class="empty">暂无可选择机会；可继续使用你有权使用的手动市场资料。</div>
         <article v-for="item in market" :key="item.id" class="card pad" :style="selectedMarket===item.id?'border-color:var(--pine-400)':''">
-          <div style="display:flex;justify-content:space-between;gap:10px"><div><span class="badge pine">{{ item.kind }}</span><h3 style="margin:8px 0 2px">{{ item.title }}</h3><div class="muted" style="font-size:11px">{{ item.source }} · {{ item.collectedAt }} · 政策 {{ item.policyVersion }}</div></div><button class="btn small" :class="selectedMarket===item.id?'primary':''" @click="selectedMarket=item.id">{{ selectedMarket===item.id?'已选':'选择' }}</button></div>
+          <div style="display:flex;justify-content:space-between;gap:10px"><div><span class="badge pine">{{ item.kind }}</span><h3 style="margin:8px 0 2px">{{ item.title }}</h3><div class="muted" style="font-size:11px">{{ item.source }} · {{ marketDate(item.collectedAt) }}</div></div><button class="btn small" :class="selectedMarket===item.id?'primary':''" @click="selectedMarket=item.id">{{ selectedMarket===item.id?'已选':'选择' }}</button></div>
           <div class="score-grid" style="grid-template-columns:repeat(3,1fr);margin-top:14px"><div class="score"><b>{{ marketMetric(item.demand) }}</b><span>需求</span></div><div class="score"><b>{{ marketMetric(item.competition) }}</b><span>竞争</span></div><div class="score"><b>{{ marketMetric(item.homogeneityRisk) }}</b><span>同质化</span></div><div class="score"><b>{{ marketMetric(item.growth) }}</b><span>增长</span></div><div class="score"><b>{{ marketMetric(item.monetization) }}</b><span>变现</span></div><div class="score"><b>{{ marketMetric(item.newcomerDifficulty) }}</b><span>新作者难度</span></div><div class="score"><b>{{ marketMetric(item.longFormCapacity) }}</b><span>长篇容量</span></div><div class="score"><b>{{ marketMetric(item.originalitySpace) }}</b><span>原创空间</span></div><div class="score"><b>{{ marketMetric(item.aiFeasibility) }}</b><span>AI 可行性</span></div></div><p style="margin:12px 0 6px"><strong>观察说明：</strong>{{ item.recommendWhy }}</p><p class="muted" style="font-size:12px"><strong>限制：</strong>{{ item.notRecommendWhy }}</p>
           <div class="chip-row"><span v-for="e in item.evidence" :key="e" class="badge">{{ e }}</span></div>
         </article>

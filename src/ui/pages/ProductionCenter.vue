@@ -51,10 +51,26 @@ const foreshadowPayoffDraft = reactive<Record<string, string>>({})
 const newHardConstraintCount = computed(() => newResponsibilities.value.filter(item =>
   ['A', 'B'].includes(item.authorityLevel) && !['ABANDONED', 'RESOLVED', 'SUPERSEDED'].includes(item.lifecycle),
 ).length)
+// What the consistency check looks at, in the author's words.
+const gateCheckLabels = computed(() => {
+  const labels: Record<string, string> = {
+    alive: '人物生死',
+    location: '人物所在地点',
+    faction: '所属阵营',
+    identity: '身份',
+    realm: '境界或实力',
+    power: '能力与境界',
+    status: '人物状态',
+  }
+  const seen: string[] = []
+  for (const rule of production.value?.gatePolicy?.rules ?? []) {
+    const label = labels[String(rule.predicate)] ?? ''
+    if (label && !seen.includes(label)) seen.push(label)
+  }
+  return seen
+})
 const responsibilityAdjustmentInFlight = ref<string | null>(null)
 const gatePolicyUpdateInFlight = ref(false)
-const gatePolicyRuleDraft = ref('{"predicate":"alive","cardinality":"SINGLE","scope":{"kind":"FIXED","value":"PROJECT"},"timeBasis":"VALIDITY_CHAPTER"}')
-const gatePolicyDraftError = ref('')
 const fulfillmentObjectDraft = reactive<Record<string, string>>({})
 const resumeConditionDraft = reactive<Record<string, ResumeConditionDraft>>({})
 const advancedResumeConditionDraft = reactive<Record<string, string>>({})
@@ -183,6 +199,10 @@ function focusOpeningEvaluationProgress() {
 
 type ResponsibilityItem = NonNullable<ProductionCenterProjection['newResponsibilities']>[number]
 
+function responsibilityLevelLabel(level: string) {
+  return ({ A: '全书必须交代', B: '后面必须接着写', C: '先记下' } as Record<string, string>)[level] ?? '待确认'
+}
+
 function resumeConditionForm(item: ResponsibilityItem): ResumeConditionDraft {
   return resumeConditionDraft[item.threadRef] ?? createResumeConditionDraft(item.resumeCondition)
 }
@@ -280,15 +300,15 @@ async function adjustResponsibility(
   }
 }
 
-async function updateGatePolicy(action: 'ADOPT_DEFAULT' | 'UPSERT_RULE' | 'DISABLE_RULE', fields: Record<string, unknown>) {
+async function adoptDefaultGatePolicy() {
   if (gatePolicyUpdateInFlight.value) return
-  const commandKey = `gate-policy-${action.toLowerCase()}-${Date.now()}`
+  const commandKey = `gate-policy-adopt-${Date.now()}`
   gatePolicyUpdateInFlight.value = true
   lastCommand.value = commandKey
   try {
     await store.runCommand(commandKey, {
       type: 'gate_policy_update',
-      payload: { action, ...fields },
+      payload: { action: 'ADOPT_DEFAULT' },
     })
     await store.loadProduction(true)
   } catch {
@@ -296,30 +316,6 @@ async function updateGatePolicy(action: 'ADOPT_DEFAULT' | 'UPSERT_RULE' | 'DISAB
   } finally {
     gatePolicyUpdateInFlight.value = false
   }
-}
-
-async function adoptDefaultGatePolicy() {
-  await updateGatePolicy('ADOPT_DEFAULT', {})
-}
-
-async function saveGatePolicyRule() {
-  gatePolicyDraftError.value = ''
-  let rule: Record<string, unknown>
-  try {
-    const parsed: unknown = JSON.parse(gatePolicyRuleDraft.value)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('规则必须是 JSON 对象')
-    rule = parsed as Record<string, unknown>
-  } catch (error) {
-    gatePolicyDraftError.value = error instanceof Error ? error.message : '规则 JSON 格式无效'
-    return
-  }
-  await updateGatePolicy('UPSERT_RULE', { rule })
-}
-
-async function disableGatePolicyRule(rule: Record<string, unknown>) {
-  const predicate = typeof rule.predicate === 'string' ? rule.predicate : ''
-  if (!predicate) return
-  await updateGatePolicy('DISABLE_RULE', { predicate })
 }
 
 // FX-18: an opening chapter is planned at production start, so its length
@@ -714,56 +710,54 @@ function costText(value: number | null | undefined) {
     <section v-if="newResponsibilities.length" class="card pad section" data-new-responsibilities>
       <div class="card-head">
         <div>
-          <h2 class="card-title">新增约束 {{ newHardConstraintCount }} 条</h2>
-          <p class="card-subtitle">本章审计发现的连续性事项。B 级进入后续章节上下文；C 级保留为候选，不作为硬约束。</p>
+          <h2 class="card-title">本章新发现 {{ newResponsibilities.length }} 件需要延续的事</h2>
+          <p class="card-subtitle">其中 {{ newHardConstraintCount }} 件后面必须接着写；其余的只是先记下，不约束正文。</p>
         </div>
       </div>
       <div v-for="item in newResponsibilities" :key="item.threadRef" class="task-row" style="align-items:flex-start;flex-wrap:wrap">
         <div style="flex:1;min-width:240px">
-          <strong>{{ item.authorityLevel }} 级 · {{ item.threadRef }}</strong>
-          <p class="muted" style="margin:6px 0">{{ detailLabel(item.description, '审计记录中没有说明文本。') }}</p>
-          <p v-if="item.evidence?.quote" class="muted" style="margin:6px 0">原文证据：“{{ item.evidence.quote }}”</p>
-          <p v-if="item.fulfillmentObject" class="muted" style="margin:6px 0">兑现对象：{{ item.fulfillmentObject }}</p>
-          <p v-if="item.authorityLevel === 'B'" class="muted" style="margin:6px 0">兑现条件：{{ resumeConditionLabel(item.resumeCondition) }}</p>
-          <small class="muted">规则版本 {{ item.ruleVersion ?? '未知' }} · {{ statusLabel(item.lifecycle) }}</small>
+          <strong>{{ responsibilityLevelLabel(item.authorityLevel) }}：{{ detailLabel(item.description, '这件事需要你确认怎么处理。') }}</strong>
+          <p v-if="item.evidence?.quote" class="muted" style="margin:6px 0">出自正文：“{{ item.evidence.quote }}”</p>
+          <p v-if="item.fulfillmentObject" class="muted" style="margin:6px 0">下次要出现：{{ item.fulfillmentObject }}</p>
+          <p v-if="item.authorityLevel === 'B'" class="muted" style="margin:6px 0">什么时候出现：{{ resumeConditionLabel(item.resumeCondition) }}</p>
         </div>
         <div v-if="!['ABANDONED', 'RESOLVED', 'SUPERSEDED'].includes(item.lifecycle)" class="actions">
           <template v-if="item.authorityLevel === 'B'">
-            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DOWNGRADE')">降为 C 级</button>
-            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DELETE')">提交变更请求</button>
+            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DOWNGRADE')">改为只记下</button>
+            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DELETE')">不再跟踪</button>
           </template>
           <template v-else-if="item.authorityLevel === 'A'">
-            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DELETE')">提交变更请求</button>
+            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DELETE')">不再跟踪</button>
           </template>
           <template v-else-if="item.authorityLevel === 'C'">
             <div class="responsibility-upgrade-fields" style="display:grid;gap:8px;flex-basis:100%;min-width:260px">
-              <label style="display:grid;gap:4px">升级时的兑现对象
-                <input v-model="fulfillmentObjectDraft[item.threadRef]" :placeholder="item.fulfillmentObject ?? '人物、事件或物件引用'" />
+              <label style="display:grid;gap:4px">下次要出现的人或物
+                <input v-model="fulfillmentObjectDraft[item.threadRef]" :placeholder="item.fulfillmentObject ?? '例如：商会执事'" />
               </label>
-              <label style="display:grid;gap:4px">升级时的兑现条件
+              <label style="display:grid;gap:4px">什么情况下要出现
                 <ResumeConditionFields :model-value="resumeConditionForm(item)" @update:model-value="updateResumeConditionForm(item, $event)" />
               </label>
-              <label v-if="store.advancedMode" style="display:grid;gap:4px">原始兑现条件 JSON
-                <textarea v-model="advancedResumeConditionDraft[item.threadRef]" :placeholder="JSON.stringify(item.resumeCondition ?? {})" rows="2" />
+              <label v-if="store.advancedMode" style="display:grid;gap:4px">高级：直接填写条件
+                <textarea v-model="advancedResumeConditionDraft[item.threadRef]" placeholder="按条件格式填写" rows="2" />
               </label>
               <div v-if="!item.evidence" class="responsibility-evidence-fields">
-                <small class="muted">普通模式只需粘贴原文引文，系统会在该责任的来源正文中定位唯一位置。</small>
-                <input v-model="evidenceQuoteDraft[item.threadRef]" placeholder="逐字证据引文" />
+                <small class="muted">粘贴正文里的原句，系统会在本章正文中定位它。</small>
+                <input v-model="evidenceQuoteDraft[item.threadRef]" placeholder="正文原句" />
                 <template v-if="store.advancedMode">
-                  <small class="muted">高级模式可手动指定零起点字符范围。</small>
-                  <input v-model.number="evidenceStartDraft[item.threadRef]" type="number" min="0" placeholder="证据起点（字符）" />
-                  <input v-model.number="evidenceEndDraft[item.threadRef]" type="number" min="0" placeholder="证据终点（字符）" />
+                  <small class="muted">高级模式：手动指定字符范围。</small>
+                  <input v-model.number="evidenceStartDraft[item.threadRef]" type="number" min="0" placeholder="起点" />
+                  <input v-model.number="evidenceEndDraft[item.threadRef]" type="number" min="0" placeholder="终点" />
                 </template>
               </div>
               <p v-if="responsibilityFormError" class="banner warning" role="alert">{{ responsibilityFormError }}</p>
             </div>
-            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'UPGRADE', 'B')">升级为 B 级</button>
-            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'UPGRADE', 'A')">升级为 A 级</button>
-            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DELETE')">撤销责任</button>
+            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'UPGRADE', 'B')">要求后文接着写</button>
+            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'UPGRADE', 'A')">定为全书必须交代</button>
+            <button class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DELETE')">不再跟踪</button>
           </template>
-          <button v-else class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DELETE')">撤销责任</button>
+          <button v-else class="btn" :disabled="responsibilityAdjustmentInFlight !== null" @click="adjustResponsibility(item, 'DELETE')">不再跟踪</button>
         </div>
-        <small v-else class="muted">责任已结束；历史审计记录与证据仍可查询。</small>
+        <small v-else class="muted">这件事已经结束；记录仍可查询。</small>
       </div>
     </section>
 
@@ -843,29 +837,17 @@ function costText(value: number | null | undefined) {
       <section v-if="production.gatePolicy" class="card pad section" data-gate-policy>
         <div class="card-head">
           <div>
-            <span class="eyebrow">一致性规则</span>
-            <h2 class="card-title" style="margin-top:6px">GatePolicy · 第 {{ production.gatePolicy.version }} 版</h2>
-            <p class="card-subtitle">规则版本与摘要会绑定到规划和正式检查记录。</p>
+            <span class="eyebrow">写作一致性</span>
+            <h2 class="card-title" style="margin-top:6px">系统会自动核对这一章有没有前后矛盾</h2>
+            <p class="card-subtitle">核对项目：{{ gateCheckLabels.join('、') || '人物生死、地点、阵营、身份和境界' }}。检查自动进行，不需要你设置。</p>
           </div>
-          <span class="badge" :class="production.gatePolicy.needsUpgrade ? 'warning' : 'success'">{{ production.gatePolicy.needsUpgrade ? '需要升级' : '当前规则有效' }}</span>
+          <span class="badge" :class="production.gatePolicy.needsUpgrade ? 'warning' : 'success'">{{ production.gatePolicy.needsUpgrade ? '需要更新' : '已开启' }}</span>
         </div>
         <div v-if="production.gatePolicy.needsUpgrade" class="task-row" style="align-items:flex-start;flex-wrap:wrap">
-          <span>当前长篇规则仍是旧开篇策略。采用默认规则集会创建新的 GatePolicy 版本，并保留旧版本供查询。</span>
-          <button class="btn primary" :disabled="gatePolicyUpdateInFlight" @click="adoptDefaultGatePolicy">采用默认规则集</button>
+          <span>这部作品还在用旧版的一致性检查。更新后会按现在的故事设定核对，旧记录仍可查询。</span>
+          <button class="btn primary" :disabled="gatePolicyUpdateInFlight" @click="adoptDefaultGatePolicy">{{ gatePolicyUpdateInFlight ? '正在更新…' : '更新检查规则' }}</button>
         </div>
-        <template v-else>
-          <p v-if="production.gatePolicy.resourceRef" class="muted">默认资源 {{ production.gatePolicy.resourceRef.version }} · 校验码 {{ production.gatePolicy.resourceRef.sha256 }}</p>
-          <div v-for="rule in production.gatePolicy.rules" :key="String(rule.predicate)" class="task-row" style="align-items:flex-start">
-            <code>{{ JSON.stringify(rule) }}</code>
-            <button class="btn" :disabled="gatePolicyUpdateInFlight" @click="disableGatePolicyRule(rule)">停用</button>
-          </div>
-          <label class="section" style="display:grid;gap:8px">
-            新增或修改谓词规则（JSON）
-            <textarea v-model="gatePolicyRuleDraft" rows="4" autocomplete="off" spellcheck="false" />
-          </label>
-          <p v-if="gatePolicyDraftError" class="banner warning" role="alert">{{ gatePolicyDraftError }}</p>
-          <button class="btn primary" :disabled="gatePolicyUpdateInFlight" @click="saveGatePolicyRule">保存规则新版本</button>
-        </template>
+        <p v-else class="muted">发现矛盾时会先停下，等你决定怎么改；系统不会自动改写正文。</p>
       </section>
       <section v-if="store.advancedMode" class="card pad section">
         <h2 class="card-title">规划与签约来源</h2>

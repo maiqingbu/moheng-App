@@ -10258,6 +10258,16 @@ pub(crate) fn plan_reminder_decision(
 /// on. Internal audit bookkeeping (an unbound fact, knowledge item or an
 /// evidence quote the extractor could not place) is not a decision: it is
 /// repaired or skipped by the runtime and tells the author nothing.
+/// The planner's problem text names its own fields (`openingThreat`,
+/// `deadline`, `onPage`); the author reading a reminder needs the requirement,
+/// not the field names.
+fn author_plan_reminder(problem: &str) -> String {
+    if problem.contains("开篇压力") {
+        return "第一章开头还没交代主角即将遇到的麻烦：谁会对他做什么、什么时候发生、开头怎么让读者知道".to_owned();
+    }
+    problem.to_owned()
+}
+
 fn audit_reminder(
     final_id: &str,
     chapter_id: &str,
@@ -10290,7 +10300,7 @@ fn audit_reminder(
         .iter()
         .map(|entry| {
             if entry["field"] == "plan" {
-                return format!("计划：{}", entry["item"].as_str().unwrap_or(""));
+                return format!("计划：{}", author_plan_reminder(entry["item"].as_str().unwrap_or("")));
             }
             if entry["field"] == "chapterGoalReview" {
                 let missing = entry["missing"].as_str().unwrap_or("").trim();
@@ -10361,6 +10371,23 @@ mod audit_reminder_tests {
             .unwrap()
             .unwrap();
         assert!(reminder["reason"].as_str().unwrap().contains("把牌子藏好"));
+    }
+
+    #[test]
+    fn a_plan_reminder_states_the_requirement_without_planner_field_names() {
+        let held = vec![
+            json!({"field":"plan","item":"第一章需要开篇压力：openingThreat 写明 event（外面发生、落到主角身上的具体事，谁要对他做什么，不是身体或心里的状态）、deadline（具体到故事里的时间，如今晚十二点前、三天后）、onPage（开头怎么写出来：一则通知、一通电话或某人当面说出）"}),
+        ];
+        let reason = audit_reminder("cmd:3", "chap:3", Some(1), &held)
+            .unwrap()
+            .unwrap()["reason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(reason.contains("第一章开头还没交代"));
+        assert!(!reason.contains("openingThreat"));
+        assert!(!reason.contains("onPage"));
+        assert!(!reason.contains("event（"));
     }
 }
 
