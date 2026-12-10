@@ -60,7 +60,7 @@ function rangeLabel(evidence: ContinuityThreadViewProjection['evidenceRefs'][num
         <div><dt>当前安排</dt><dd>{{ continuityDispositionLabel(thread.currentDisposition) }}</dd></div>
       </dl>
       <details class="continuity-evidence">
-        <summary>证据引文（{{ thread.evidenceRefs.filter(item => item.quote).length }}）</summary>
+        <summary>正文原话（{{ thread.evidenceRefs.filter(item => item.quote).length }}）</summary>
         <blockquote v-for="(evidence, index) in thread.evidenceRefs" :key="`${evidence.artifactId}:${evidence.version}:${index}`">
           <p v-if="evidence.quote">“{{ evidence.quote }}”</p>
           <p v-else class="muted">未提供可展示的引文。</p>

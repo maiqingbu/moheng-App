@@ -19,8 +19,8 @@ describe('B07/H02 frontend boundary', () => {
 
   it('labels Volume Workspace plan and projection semantics', () => {
     const source = readFileSync(resolve(import.meta.dirname, '../../src/ui/pages/VolumeWorkspace.vue'), 'utf8')
-    expect(source).toMatch(/PLAN/)
-    expect(source).toMatch(/PROJECTION/)
+    expect(source).toContain('本卷计划')
+    expect(source).toContain('系统推算')
     expect(source).not.toMatch(/detail\.arcs/)
   })
 })

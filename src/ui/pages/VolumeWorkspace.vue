@@ -53,11 +53,6 @@ function exitConditionLabel(condition: Record<string, unknown>) {
   if (kind === 'GOAL_SATISFIED') return '达成这一卷的目标'
   return '满足设定条件'
 }
-const lifecycleOwner = 'B09::VolumeLifecycleOwner'
-const exitSnapshotKind = 'VolumeExitState'
-const unresolvedLabel = 'OPEN / SUSPENDED'
-const handoffFields = ['fromVolumeId', 'toVolumeId', 'handoffStatus']
-const frozenProjectionMarkers = ['PLAN', 'REALITY', 'PROJECTION']
 const chapterPrepareState = computed(() => store.commandState('chapter-prepare'))
 const chapterPlanState = computed(() => store.commandState('chapter-plan-compile'))
 const nextChapter = computed(() => detail.value?.chapters.items
@@ -108,12 +103,29 @@ const workspaceRuntimePoller = createVolumePlanningRuntimePoller({
 let workspaceMounted = false
 const statusLabel = (value: unknown) => productStatusLabel(value, '待确认')
 const taskClassLabel = (value: string) => ({ REQUIRED: '必须完成', OPTIONAL: '可选安排', FLEXIBLE: '弹性安排', CLIMAX: '高潮任务', RESERVED: '预留任务', BLOCKED: '当前阻塞' } as Record<string, string>)[value] ?? '任务'
-const taskDependencies = (task: Record<string, unknown>) => Array.isArray(task.dependsOnTaskIds) && task.dependsOnTaskIds.length ? task.dependsOnTaskIds.map(String).join('、') : '无'
+const taskObjective = (taskId: unknown) => {
+  const target = tasks.value.find(task => String(task.taskId) === String(taskId))
+  return target ? String(target.objective ?? '').trim() : ''
+}
+const taskDependencies = (task: Record<string, unknown>) => {
+  const refs = Array.isArray(task.dependsOnTaskIds) ? task.dependsOnTaskIds : []
+  if (!refs.length) return '无前置任务'
+  const names = refs.map(taskObjective).filter(Boolean)
+  return names.length ? names.join('、') : '需先完成已记录的前置任务'
+}
+const predicateLabel = (kind: string) => ({
+  TASK_EVIDENCE_RECORDED: '本章正文留下这项进展的记录',
+  CANON_FACT_MATCH: '本章正文出现对应的事实',
+  CANON_EVENT_EXISTS: '本章正文发生对应的事件',
+  RELATION_STATE_MATCH: '人物关系达到对应状态',
+  KNOWLEDGE_STATE_MATCH: '对应人物知道了这项信息',
+  FUTURE_RESERVATION_STATUS: '后续安排达到对应状态',
+  OBLIGATION_STATUS: '剧情责任达到对应状态',
+} as Record<string, string>)[kind] ?? '按已记录的条件判断'
 const taskPredicate = (task: Record<string, unknown>) => {
   const predicate = task.completionPredicate
   if (!predicate || typeof predicate !== 'object') return '未记录'
-  const value = predicate as Record<string, unknown>
-  return `${String(value.kind ?? '未记录')} · ${String(value.value ?? '')}`
+  return predicateLabel(String((predicate as Record<string, unknown>).kind ?? ''))
 }
 const taskCost = (task: Record<string, unknown>) => {
   const cost = task.estimatedChapterCost
@@ -123,7 +135,24 @@ const taskCost = (task: Record<string, unknown>) => {
 const realityEvidence = (task: Record<string, unknown>) => {
   const value = task.value as Record<string, unknown> | undefined
   const refs = value?.evidenceRefs ?? task.evidenceRefs
-  return Array.isArray(refs) && refs.length ? refs.map(ref => String(ref)).join('、') : '尚无证据'
+  const count = Array.isArray(refs) ? refs.length : 0
+  return count ? `${count} 条记录` : '尚无依据'
+}
+const scopeKindLabel = (kind: string) => ({
+  TASK: '任务资料',
+  RESPONSIBILITY: '剧情线资料',
+  RESERVATION: '预留安排资料',
+  ENTITY: '人物与设定资料',
+} as Record<string, string>)[kind] ?? '资料'
+const scopeGroupLabel = (group: { kind: string; ref: string }) => {
+  const name = group.kind === 'TASK' ? taskObjective(group.ref) : ''
+  return name ? `${scopeKindLabel(group.kind)} · ${name}` : scopeKindLabel(group.kind)
+}
+const invariantLabels = computed(() => routeInvariants.value.map(routeInvariantLabel).filter(Boolean))
+function routeInvariantLabel(text: string) {
+  if (text.includes('Goal Contract')) return '每项任务都要服从已经确认的总纲与硬性约束'
+  if (text.includes('Task Reality')) return '任务的实际进展以写作记录为准，计划不会改写已经发生的事'
+  return /^[\x20-\x7e\s·]+$/.test(text) ? '' : text
 }
 
 async function retryVolumeDirection() {
@@ -224,7 +253,7 @@ function requestContinuityChange(thread: ContinuityThreadViewProjection) {
 }
 
 async function performAction(action: () => Promise<void>) {
-  try { await action() } catch { workspaceError.value = '操作结果尚待核对，请查看回执并重新读取当前卷。' }
+  try { await action() } catch { workspaceError.value = '操作结果尚待核对，请重新读取当前卷确认。' }
 }
 
 onMounted(() => { workspaceMounted = true; void loadWorkspace() })
@@ -239,7 +268,7 @@ onUnmounted(() => {
   <div v-if="detail" class="page">
     <PageHeader :title="`第 ${detail.volume.number} 卷 · ${detail.volume.title}`" :subtitle="detail.volume.goal"><button class="btn" @click="loadWorkspace(true)">重新读取</button>
     </PageHeader>
-    <section class="card pad section"><span class="badge">PLAN</span><h2 class="card-title" style="margin-top:8px">本卷目标</h2><p class="card-subtitle">{{ detail.volume.goal }}</p></section>
+    <section class="card pad section"><span class="badge">本卷计划</span><h2 class="card-title" style="margin-top:8px">本卷目标</h2><p class="card-subtitle">{{ detail.volume.goal }}</p></section>
     <CommandFeedback :state="state" @confirm="store.confirmCommandResult('volume-build')" />
     <div v-if="workspaceError || planRoute?.truncated" class="banner warning" role="alert">{{ workspaceError || '当前卷查询结果已截断，不能据此确认必需信息完整。' }}</div>
 
@@ -263,17 +292,17 @@ onUnmounted(() => {
       <div v-else-if="!currentChapterPlan" class="actions" style="margin-top:14px"><div><strong>第 {{ nextChapter.number }} 章 · {{ nextChapter.title }}</strong><div class="muted" style="font-size:12px;margin-top:4px">章节已准备，尚未生成当前章计划。</div></div><button class="btn primary" data-action="compile" :disabled="chapterPlanningBusy(chapterPlanState.status)" @click="performAction(compileNextChapterPlan)">生成当前章节计划</button></div>
       <div v-else class="actions" style="margin-top:14px"><div><strong>第 {{ nextChapter.number }} 章计划已绑定</strong><div class="muted" style="font-size:12px;margin-top:4px">第 {{ currentChapterPlan.version }} 版 · 执行有效性以生产前检查为准</div></div><span class="muted" style="font-size:12px">请在“创作”页从正式 UI 启动本章生产。</span></div>
       <section v-if="chapterBudgetFailure" class="section-subgroup" data-hard-budget-scope-adjustment aria-labelledby="hard-budget-scope-title">
-        <h3 id="hard-budget-scope-title">缩小本章 Plan 范围后重新编译</h3>
-        <p class="muted">硬性目标合同保持不变。取消本章不需要的任务、责任、预留或实体后，由你手动重新编译；系统不会自动删除来源、降低 HARD 或提高预算。</p>
+        <h3 id="hard-budget-scope-title">减少本章要带的资料后重新生成计划</h3>
+        <p class="muted">必须遵守的目标不会改变。取消本章不需要的任务、剧情线、预留或人物设定后，由你手动重新生成；系统不会自动删掉来源、降低硬性要求或提高预算。</p>
         <fieldset v-if="scopeBudgetGroups.length" class="context-budget-scope-list">
-          <legend>可调整的本章来源</legend>
+          <legend>可调整的本章资料</legend>
           <label v-for="group in scopeBudgetGroups" :key="group.key" class="context-budget-scope-option">
             <input v-model="selectedScopeKeys" type="checkbox" :value="group.key">
-            <span>{{ group.kind }} · {{ group.ref }} · {{ group.estimatedTokens }} token / {{ group.serializedBytes }} 字节</span>
+            <span>{{ scopeGroupLabel(group) }}<code v-if="store.advancedMode"> · {{ group.ref }} · {{ group.estimatedTokens }} token / {{ group.serializedBytes }} 字节</code></span>
           </label>
         </fieldset>
-        <p v-else class="muted">超限来源都属于必须保留的合同或约束。请在正式规划记录中调整合同/计划来源后重新读取，再编译。</p>
-        <button v-if="scopeBudgetGroups.length" class="btn primary" data-action="recompile-narrowed-scope" :disabled="chapterPlanningBusy(chapterPlanState.status)" @click="performAction(() => compileNextChapterPlan(true))">按所选范围重新编译</button>
+        <p v-else class="muted">超出的部分都属于必须保留的约定或约束。请先在作品记录里调整，再重新读取并生成计划。</p>
+        <button v-if="scopeBudgetGroups.length" class="btn primary" data-action="recompile-narrowed-scope" :disabled="chapterPlanningBusy(chapterPlanState.status)" @click="performAction(() => compileNextChapterPlan(true))">按所选范围重新生成</button>
       </section>
     </section>
 
@@ -286,8 +315,8 @@ onUnmounted(() => {
         <MetricCard label="记录版本" :value="String(planningState.generatedRevision ?? lifecycle.projectRevision)" note="可重新生成的当前记录" />
       </div>
       <div v-if="remainingTasks.length" class="muted" style="margin-top:10px">还有 {{ remainingTasks.length }} 项任务待完成。</div>
-      <div v-if="responsibilities.length" class="section-subgroup" style="margin-top:14px"><strong>未完成的跨卷事项</strong><div class="timeline"><div v-for="item in responsibilities" :key="String(item.threadRef)" class="timeline-item"><div class="timeline-marker">T</div><div><strong>相关剧情线</strong><div class="muted" style="font-size:12px">{{ statusLabel(item.status ?? 'OPEN') }} · 需要在后续卷继续核对</div></div></div></div></div>
-      <div v-if="routeReplans.length" class="section-subgroup" style="margin-top:14px"><strong>规划调整记录</strong><div class="timeline"><div v-for="item in routeReplans" :key="String(item.replanId)" class="timeline-item"><div class="timeline-marker">R</div><div><strong>第 {{ String(item.newVersion) }} 次调整 · {{ statusLabel(item.validationStatus ?? 'UNKNOWN') }}</strong><div class="muted" style="font-size:12px">{{ sanitizeProductText(item.reason, '调整原因已记录。') }}</div></div></div></div></div>
+      <div v-if="responsibilities.length" class="section-subgroup" style="margin-top:14px"><strong>未完成的跨卷事项</strong><div class="timeline"><div v-for="item in responsibilities" :key="String(item.threadRef)" class="timeline-item"><div class="timeline-marker">线</div><div><strong>相关剧情线</strong><div class="muted" style="font-size:12px">{{ statusLabel(item.status ?? 'OPEN') }} · 需要在后续卷继续核对</div></div></div></div></div>
+      <div v-if="routeReplans.length" class="section-subgroup" style="margin-top:14px"><strong>规划调整记录</strong><div class="timeline"><div v-for="item in routeReplans" :key="String(item.replanId)" class="timeline-item"><div class="timeline-marker">调</div><div><strong>第 {{ String(item.newVersion) }} 次调整 · {{ statusLabel(item.validationStatus ?? 'UNKNOWN') }}</strong><div class="muted" style="font-size:12px">{{ sanitizeProductText(item.reason, '调整原因已记录。') }}</div></div></div></div></div>
       <div class="section-subgroup" style="margin-top:14px"><strong>下一卷交接</strong><div v-if="lifecycle.latestHandoff" class="muted">{{ statusLabel(lifecycle.latestHandoff.handoffStatus ?? 'UNKNOWN') }} · 下一卷安排已记录</div><div v-else class="muted">当前卷尚无交接记录；关闭并满足条件后才可创建。</div></div>
       <button v-if="lifecycle.volumeDirectionRetryAvailable && directionState.confirmation !== 'pending'" class="btn" type="button"
         :disabled="chapterPlanningBusy(directionState.status)" @click="performAction(retryVolumeDirection)">重新生成本卷方向</button>
@@ -306,31 +335,31 @@ onUnmounted(() => {
     </div>
 
     <section v-if="planRoute" class="card pad section">
-      <div class="card-head"><div><h2 class="card-title">任务实际进展</h2><p class="card-subtitle">这里显示已经发生的进展，不用计划内容代替实际状态。</p></div><span class="badge">REALITY · 实际进展</span></div>
-      <div v-for="taskClass in ['REQUIRED', 'OPTIONAL', 'FLEXIBLE', 'CLIMAX', 'RESERVED', 'BLOCKED']" :key="taskClass" class="section-subgroup"><strong>{{ taskClassLabel(taskClass) }}</strong><div class="timeline"><div v-for="task in taskClass === 'BLOCKED' ? tasks.filter(item => realityStatus(item.taskId) === 'BLOCKED') : tasksByClass(taskClass)" :key="String(task.taskId)" class="timeline-item"><div class="timeline-marker">R</div><div><strong>{{ String(task.objective ?? '当前任务') }}</strong><div class="muted" style="font-size:12px">{{ realityStatus(task.taskId) === 'UNKNOWN' ? '实际状态尚未提供' : statusLabel(realityStatus(task.taskId)) }} · 证据：{{ realityEvidence(taskReality.find(item => String(item.stateId) === String(task.taskId)) ?? {}) }}</div></div></div></div></div>
+      <div class="card-head"><div><h2 class="card-title">任务实际进展</h2><p class="card-subtitle">这里显示已经发生的进展，不用计划内容代替实际状态。</p></div><span class="badge">实际进展</span></div>
+      <div v-for="taskClass in ['REQUIRED', 'OPTIONAL', 'FLEXIBLE', 'CLIMAX', 'RESERVED', 'BLOCKED']" :key="taskClass" class="section-subgroup"><strong>{{ taskClassLabel(taskClass) }}</strong><div class="timeline"><div v-for="task in taskClass === 'BLOCKED' ? tasks.filter(item => realityStatus(item.taskId) === 'BLOCKED') : tasksByClass(taskClass)" :key="String(task.taskId)" class="timeline-item"><div class="timeline-marker">进</div><div><strong>{{ String(task.objective ?? '当前任务') }}</strong><div class="muted" style="font-size:12px">{{ realityStatus(task.taskId) === 'UNKNOWN' ? '实际状态尚未提供' : statusLabel(realityStatus(task.taskId)) }} · 依据：{{ realityEvidence(taskReality.find(item => String(item.stateId) === String(task.taskId)) ?? {}) }}</div></div></div></div></div>
     </section>
 
     <section v-if="planRoute" class="card pad section">
-      <div class="card-head"><div><h2 class="card-title">前后连贯与后续安排</h2><p class="card-subtitle">这些内容用于规划参考，不会改变正式作品事实或已经发生的进展。</p></div><span class="badge">PROJECTION · 系统推算</span></div>
+      <div class="card-head"><div><h2 class="card-title">前后连贯与后续安排</h2><p class="card-subtitle">这些内容用于规划参考，不会改变正式作品事实或已经发生的进展。</p></div><span class="badge">系统推算</span></div>
       <dl class="pitch-kv"><div><dt>预留安排</dt><dd>{{ planRoute.futureReservations?.length ?? '未提供' }}</dd></div><div><dt>当前章节规划</dt><dd>{{ planRoute.currentChapterPlan ? '已生成' : '未生成' }}</dd></div><div><dt>后续预览</dt><dd>{{ planRoute.horizonPreview == null ? '尚未提供预览' : planRoute.horizonPreview.length ? `${planRoute.horizonPreview.length} 项暂定安排` : '暂无后续预览' }}</dd></div></dl>
     </section>
 
     <section v-if="planRoute" class="card pad section" data-rolling-horizon>
-      <div class="card-head"><div><h2 class="card-title">后续章节预览</h2><p class="card-subtitle">仅为暂定安排，不代表未来事实或可执行计划；卷末或书末允许为空。</p></div><span class="badge">TENTATIVE · 暂定</span></div>
+      <div class="card-head"><div><h2 class="card-title">后续章节预览</h2><p class="card-subtitle">仅为暂定安排，不代表未来事实或可执行计划；卷末或书末允许为空。</p></div><span class="badge">暂定安排</span></div>
       <p v-if="!planRoute.horizonPreview" class="muted">尚未提供预览。</p>
       <p v-else-if="!planRoute.horizonPreview.length" class="muted">暂无后续预览。不需要补齐占位章节。</p>
       <div v-for="(slot, index) in planRoute.horizonPreview ?? []" :key="index" class="task-row"><strong>暂定 {{ index + 1 }}</strong><span>{{ sanitizeProductText(slot.chapterGoal ?? slot.possibleConflict ?? slot.preparationDirection, '当前预览未提供可展示的安排说明。') }}</span></div>
     </section>
 
     <section v-if="planRoute" class="card pad section">
-      <div class="card-head"><div><h2 class="card-title">本卷任务路线</h2><p class="card-subtitle">规划与实际进展分开记录；不会用静态章表或百分比替代作品事实。</p></div><span class="badge">PLAN · 任务路线</span></div>
+      <div class="card-head"><div><h2 class="card-title">本卷任务路线</h2><p class="card-subtitle">规划与实际进展分开记录；不会用静态章表或百分比替代作品事实。</p></div><span class="badge">任务路线</span></div>
       <div class="timeline">
         <div v-for="task in tasks" :key="String(task.taskId)" class="timeline-item">
-          <div class="timeline-marker">{{ String(task.class).slice(0, 1) }}</div>
+          <div class="timeline-marker">{{ taskClassLabel(String(task.class)).slice(0, 1) }}</div>
           <div style="width:100%"><strong>{{ String(task.objective) }}</strong><div class="muted" style="font-size:12px">{{ taskClassLabel(String(task.class)) }} · 完成条件已记录</div><dl class="pitch-kv" style="margin-top:8px"><div><dt>依赖任务</dt><dd>{{ taskDependencies(task) }}</dd></div><div><dt>完成条件</dt><dd>{{ taskPredicate(task) }}</dd></div><div><dt>预计章节成本</dt><dd>{{ taskCost(task) }}</dd></div></dl></div>
         </div>
       </div>
-      <div class="section-subgroup" style="margin-top:14px"><strong>路线约束</strong><ul class="muted"><li v-for="invariant in routeInvariants" :key="invariant">{{ invariant }}</li><li v-if="!routeInvariants.length">暂无路线约束</li></ul></div>
+      <div class="section-subgroup" style="margin-top:14px"><strong>路线约束</strong><ul class="muted"><li v-for="invariant in invariantLabels" :key="invariant">{{ invariant }}</li><li v-if="!invariantLabels.length">暂无路线约束</li></ul></div>
       <div class="section-subgroup" style="margin-top:14px"><strong>退出条件</strong><ul class="muted"><li v-for="condition in exitConditions" :key="String(condition.kind) + String(condition.value)">{{ exitConditionLabel(condition) }}</li><li v-if="!exitConditions.length">暂无退出条件</li></ul></div>
       <div class="section-subgroup" style="margin-top:14px"><strong>容量预算</strong><div class="muted">最少 {{ String(capacityBudget.minChapters ?? '—') }} 章 · 预计 {{ String(capacityBudget.preferredChapters ?? '—') }} 章 · 最多 {{ String(capacityBudget.maxChapters ?? '—') }} 章</div></div>
     </section>

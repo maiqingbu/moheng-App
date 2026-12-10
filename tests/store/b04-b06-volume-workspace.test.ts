@@ -135,7 +135,13 @@ describe('B04-B06 chapter planning controls', () => {
       ],
     })
     await Promise.resolve()
+    // 作者普通视图只显示中文资料名；内部引用与体量只在高级模式下方展示。
     const panel = mounted.container.querySelector('[data-hard-budget-scope-adjustment]')
+    expect(panel?.textContent).toContain('任务资料')
+    expect(panel?.textContent).not.toContain('task:optional')
+    expect(panel?.textContent).not.toContain('token')
+    mounted.store.advancedMode = true
+    await nextTick()
     expect(panel?.textContent).toContain('task:optional')
     expect(panel?.textContent).toContain('500 token / 1500 字节')
     const optionalTask = [...panel!.querySelectorAll('label')]

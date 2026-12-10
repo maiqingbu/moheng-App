@@ -50,8 +50,8 @@ test('B03 runtime phases are backend projected and UI displays plan/reality/proj
   assert.match(orchestration, /runPlan/)
   assert.match(workspace, /必须完成|可选安排|弹性安排|高潮任务|预留任务/)
   assert.match(workspace, /完成条件|路线约束|退出条件|容量预算/)
-  assert.match(workspace, /REALITY/)
-  assert.match(workspace, /PROJECTION/)
+  assert.match(workspace, /实际进展/)
+  assert.match(workspace, /系统推算/)
 })
 
 test('B03 contracts carry source bindings without adding a second authority', () => {

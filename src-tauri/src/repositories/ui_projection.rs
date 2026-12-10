@@ -359,7 +359,7 @@ fn relation_label(raw: &str) -> String {
         "LOVES" => "爱慕".into(),
         "SERVES" => "效忠".into(),
         _ => {
-            if raw.chars().all(|character| character.is_ascii()) {
+            if raw.is_ascii() {
                 "关系".into()
             } else {
                 raw.to_string()

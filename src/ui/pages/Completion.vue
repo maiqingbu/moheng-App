@@ -67,12 +67,12 @@ async function load() {
     if (resultPending.value && committedReceiptId.value) {
       resultPending.value = false
       messageKind.value = 'success'
-      message.value = '正式回执已返回，当前完结状态已重新读取。'
+      message.value = '操作已完成，已重新读取当前完结状态。'
     }
     return true
   } catch (cause) {
     status.value = null
-    error.value = resultPending.value ? '正式回执已返回，但重新查询未完成，结果待确认。请只重新读取，不要重复提交。' : cause instanceof Error ? userError(cause.message) : '完结状态暂时无法读取。'
+    error.value = resultPending.value ? '操作已提交，但重新读取未完成，结果待确认。请只重新读取，不要重复提交。' : cause instanceof Error ? userError(cause.message) : '完结状态暂时无法读取。'
     return false
   } finally {
     loading.value = false
@@ -110,7 +110,7 @@ async function submit(type: 'endgame_contract_create' | 'complete_book', payload
     if (receipt.commandId !== id || receipt.projectId !== projectId.value) {
       resultPending.value = true
       messageKind.value = 'warning'
-      error.value = '操作回执与当前作品不匹配，结果待确认；请核对记录，不要重复提交。'
+      error.value = '提交结果与当前作品不匹配，结果待确认；请核对记录，不要重复提交。'
       return
     }
     if (receipt.finalStatus !== 'committed') {
@@ -121,7 +121,7 @@ async function submit(type: 'endgame_contract_create' | 'complete_book', payload
     resultPending.value = true
     committedReceiptId.value = receipt.receiptId || receipt.commandId
     messageKind.value = 'warning'
-    message.value = '正式回执已返回，正在重新读取结果。'
+    message.value = '操作已提交，正在重新读取结果。'
     if (await load()) {
       messageKind.value = 'success'
       message.value = successMessage

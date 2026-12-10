@@ -512,7 +512,7 @@ fn route_factor(snapshot: &HealthSnapshot) -> (HealthFactorResult, Vec<HealthIss
             } else {
                 "规划路线需要复核"
             },
-            "这项结果只报告既有规划投影的状态，不会自动重新规划。",
+            "这项结果只报告现有规划的实际状态，不会自动重新规划。",
             "卷工作区",
         )
         .with_source_page(
@@ -608,7 +608,7 @@ fn context_factor(snapshot: &HealthSnapshot) -> HealthFactorResult {
             } else {
                 "上下文规模趋势已完成检查"
             },
-            "只比较同一能力、Provider 与模型的最近八次及之前八次完成记录。",
+            "只比较同一能力、同一服务商与模型的最近八次及之前八次完成记录。",
             "创作中心",
         )
 }
