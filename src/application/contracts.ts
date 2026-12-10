@@ -862,7 +862,7 @@ export interface CanonCharacter { id: string; name: string; role: string; status
 export interface CanonRelation { from: string; to: string; label: string; tone: 'positive' | 'neutral' | 'negative' }
 export interface CanonTimelineItem { chapter: string; title: string; detail: string; status: 'official' | 'candidate' }
 export interface ForeshadowItem { id: string; title: string; planted: string; planned: string; status: 'open' | 'resolved'; detail: string }
-export interface KnowledgeItem { character: string; topic: string; state: 'knows' | 'believes' | 'conceals' | 'unknown'; detail: string }
+export interface KnowledgeItem { id: string; character: string; topic: string; state: 'knows' | 'believes' | 'conceals' | 'unknown'; detail: string }
 
 /** Demo backing shape only; production UI never receives this unbounded aggregate. */
 export interface CanonData {

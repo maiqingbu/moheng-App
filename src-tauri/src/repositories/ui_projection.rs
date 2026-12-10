@@ -319,6 +319,31 @@ pub fn chapter_versions(
     Ok(serde_json::to_value(page(items, total, start, limit))?)
 }
 
+/// Canon rows store English type codes; the graph is read by the author.
+fn entity_type_label(raw: &str) -> &'static str {
+    match raw {
+        "PERSON" | "CHARACTER" => "人物",
+        "ORGANIZATION" | "FACTION" | "GROUP" => "势力",
+        "LOCATION" | "PLACE" => "地点",
+        "ITEM" | "OBJECT" => "物件",
+        _ => "设定",
+    }
+}
+
+fn event_type_label(raw: &str) -> &'static str {
+    match raw {
+        "GAIN" => "获得",
+        "LOSS" => "损失",
+        "SITUATION_CHANGE" => "局势变化",
+        "DISCOVERY" => "发现",
+        "DECISION" => "决定",
+        "CONFLICT" => "冲突",
+        "REVELATION" => "揭示",
+        "MEETING" => "会面",
+        _ => "事件",
+    }
+}
+
 pub fn canon(
     connection: &Connection,
     project_id: &str,
@@ -327,7 +352,10 @@ pub fn canon(
     let limit = bound(limit, 60) as i64;
     let characters = {
         let mut statement = connection.prepare("SELECT entity_id,canonical_name,entity_type,COALESCE(first_chapter_id,'') FROM canon_entities WHERE project_id=?1 ORDER BY entity_id LIMIT ?2")?;
-        let rows = statement.query_map(libsql_rusqlite::params![project_id,limit], |row| Ok(json!({"id":row.get::<_,String>(0)?,"name":row.get::<_,String>(1)?,"role":row.get::<_,String>(2)?,"status":"正式","location":"未记录","note":"当前正式作品记录"})))?;
+        let rows = statement.query_map(libsql_rusqlite::params![project_id,limit], |row| {
+            let entity_type: String = row.get(2)?;
+            Ok(json!({"id":row.get::<_,String>(0)?,"name":row.get::<_,String>(1)?,"role":entity_type_label(&entity_type),"status":"正式","location":"未记录","note":""}))
+        })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     let relations = {
@@ -336,20 +364,27 @@ pub fn canon(
         rows.collect::<Result<Vec<_>, _>>()?
     };
     let timeline = {
-        let mut statement = connection.prepare("SELECT e.event_id,e.chapter_id,e.event_type,COALESCE(c.title,''),COALESCE(e.story_time,'') FROM canon_events e JOIN chapters c ON c.project_id=e.project_id AND c.chapter_id=e.chapter_id WHERE e.project_id=?1 ORDER BY c.chapter_no,e.event_ordinal,e.event_id LIMIT ?2")?;
-        let rows = statement.query_map(libsql_rusqlite::params![project_id,limit], |row| Ok(json!({"chapter":row.get::<_,String>(1)?,"title":row.get::<_,String>(3)?,"detail":row.get::<_,String>(2)?,"status":"official"})))?;
+        let mut statement = connection.prepare("SELECT e.event_id,e.chapter_id,e.event_type,COALESCE(c.title,''),COALESCE(e.story_time,''),c.chapter_no FROM canon_events e JOIN chapters c ON c.project_id=e.project_id AND c.chapter_id=e.chapter_id WHERE e.project_id=?1 ORDER BY c.chapter_no,e.event_ordinal,e.event_id LIMIT ?2")?;
+        let rows = statement.query_map(libsql_rusqlite::params![project_id,limit], |row| {
+            let event_type: String = row.get(2)?;
+            let chapter_no: i64 = row.get(5)?;
+            Ok(json!({"chapter":format!("第{chapter_no}章"),"title":row.get::<_,String>(3)?,"detail":event_type_label(&event_type),"status":"official"}))
+        })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     let foreshadows = {
-        let mut statement = connection.prepare("SELECT foreshadow_id,intent,status,COALESCE(plant_chapter_id,''),COALESCE(recover_window_end_chapter,'') FROM foreshadows WHERE project_id=?1 ORDER BY foreshadow_id LIMIT ?2")?;
+        let mut statement = connection.prepare("SELECT f.foreshadow_id,f.intent,f.status,COALESCE((SELECT '第'||c.chapter_no||'章' FROM chapters c WHERE c.project_id=f.project_id AND c.chapter_id=f.plant_chapter_id),''),COALESCE((SELECT '第'||c.chapter_no||'章' FROM chapters c WHERE c.project_id=f.project_id AND c.chapter_id=f.recover_window_end_chapter),'') FROM foreshadows f WHERE f.project_id=?1 ORDER BY f.foreshadow_id LIMIT ?2")?;
         let rows = statement.query_map(libsql_rusqlite::params![project_id,limit], |row| Ok(json!({"id":row.get::<_,String>(0)?,"title":row.get::<_,String>(1)?,"planted":row.get::<_,String>(3)?,"planned":row.get::<_,String>(4)?,"status":if row.get::<_,String>(2)? == "RECOVERED" { "resolved" } else { "open" },"detail":"当前伏笔记录"})))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     let knowledge = {
-        let mut statement = connection.prepare("SELECT k.knower_id,COALESCE(k.fact_id,''),k.epistemic_state,COALESCE(k.visibility_scope,'') FROM canon_knowledge k WHERE k.project_id=?1 ORDER BY k.knowledge_id LIMIT ?2")?;
+        let mut statement = connection.prepare("SELECT k.knower_id,k.epistemic_state,COUNT(*) FROM canon_knowledge k WHERE k.project_id=?1 GROUP BY k.knower_id,k.epistemic_state ORDER BY k.knower_id LIMIT ?2")?;
         let rows = statement.query_map(libsql_rusqlite::params![project_id,limit], |row| {
-            let state: String = row.get(2)?;
-            Ok(json!({"character":row.get::<_,String>(0)?,"topic":"相关事实","state":match state.as_str() { "KNOWS" => "knows", "BELIEVES_TRUE"|"BELIEVES_FALSE"|"SUSPECTS" => "believes", "CONCEALS" => "conceals", _ => "unknown" },"detail":row.get::<_,String>(3)?}))
+            let state: String = row.get(1)?;
+            let count: i64 = row.get(2)?;
+            let knower: String = row.get(0)?;
+            let topic = if count > 1 { format!("共 {count} 条相关事实") } else { "相关事实".to_string() };
+            Ok(json!({"id":format!("{knower}:{state}"),"character":knower,"topic":topic,"state":match state.as_str() { "KNOWS" => "knows", "BELIEVES_TRUE"|"BELIEVES_FALSE"|"SUSPECTS" => "believes", "CONCEALS" => "conceals", _ => "unknown" },"detail":""}))
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };

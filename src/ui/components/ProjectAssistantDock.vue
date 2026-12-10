@@ -250,7 +250,7 @@ function startConversation() {
   <aside class="prototype-assistant" :class="{ collapsed }" aria-label="项目助手" :data-assistant-state="assistantPhase">
     <div class="prototype-assistanthead">
       <div class="prototype-logo" style="width:30px;height:30px;border-radius:9px">墨</div>
-      <div class="prototype-atitle"><strong>项目助手</strong><small>当前作品：{{ projectTitle }} · 正在查看：{{ context }}</small></div>
+      <div class="prototype-atitle"><strong>项目助手</strong><small>当前作品：{{ projectTitle }} · 正在看：{{ context }}</small></div>
       <div class="prototype-assistanttools"><button class="prototype-iconbtn" type="button" title="新对话" @click="startConversation">＋</button></div>
       <button class="prototype-iconbtn" type="button" :title="collapsed ? '展开助手' : '折叠助手'" :aria-label="collapsed ? '展开助手' : '折叠助手'" @click="emit('toggle')">{{ collapsed ? '‹' : '›' }}</button>
     </div>
@@ -260,7 +260,7 @@ function startConversation() {
         <div class="prototype-msg user">{{ lastQuestion }}</div>
         <div class="prototype-msg assistantmsg"><div class="prototype-answercard"><h4>{{ assistantHeading(presentation.status) }}</h4><p>{{ presentation.answer }}</p><details v-if="presentation.steps?.length" class="prototype-steps"><summary>查了哪几步</summary><ol><li v-for="(step, index) in presentation.steps" :key="index">{{ step }}</li></ol></details><div v-if="presentation.evidence.length" class="prototype-evidence"><span>依据来自当前作品记录</span><button class="prototype-link" type="button" @click="evidenceOpen = !evidenceOpen">{{ evidenceOpen ? '收起依据' : '查看依据' }}</button></div><div v-if="evidenceOpen" class="prototype-proposal"><strong>已核对的依据</strong><p v-for="item in presentation.evidence" :key="`${item.label}-${item.source ?? ''}`">{{ item.label }} · {{ item.detail }}</p></div><div class="prototype-proposal"><strong>需要修改时</strong><p>我可以整理一份修改方案，但不会直接改动已经确认的故事事实。</p><button class="prototype-btn" type="button" @click="prepareProposal">查看修改方案</button></div></div></div>
       </template>
-      <div v-else class="prototype-msg assistantmsg"><div class="prototype-answercard"><h4>从一件具体的事开始</h4><p>我会先核对当前作品记录，再告诉你能够确认到什么。涉及正式修改时，会先给出方案并等待你的确认。</p><div class="prototype-evidence"><span>当前上下文：{{ context }}</span><span>等待提问</span></div></div></div>
+      <div v-else class="prototype-msg assistantmsg"><div class="prototype-answercard"><h4>从一件具体的事开始</h4><p>我会先核对当前作品记录，再告诉你能够确认到什么。涉及正式修改时，会先给出方案并等待你的确认。</p><div class="prototype-evidence"><span>你正在看：{{ context }}</span><span>等待提问</span></div></div></div>
       <div v-if="assistantError" class="prototype-msg assistantmsg" role="alert"><div class="prototype-answercard"><h4>暂时无法完成查询</h4><p>{{ assistantError }}</p><button class="prototype-btn" type="button" @click="assistantError = ''">知道了</button></div></div>
     </div>
 

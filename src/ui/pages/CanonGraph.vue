@@ -75,7 +75,7 @@ async function submitRevision(){ await store.runCommand(revisionKey,{type:'chang
           </button>
         </div>
         <aside class="card pad">
-          <template v-if="selected"><div style="display:flex;justify-content:space-between;gap:8px"><span class="badge" :class="selected.status==='正式'?'success':'warning'">{{ statusLabel(selected.status) }}</span><span class="muted" style="font-size:10px">{{ selected.location }}</span></div><h2 style="margin:10px 0 4px;font-family:var(--font-serif)">{{ selected.name }}</h2><p class="muted">{{ selected.note }}</p><div class="divider" /><h3 style="font-size:13px">当前关系</h3><div style="display:grid;gap:8px"><div v-for="r in relatedList" :key="r.key" class="card pad" style="padding:10px"><strong style="font-size:12px">{{ r.name }}</strong><div class="muted" style="font-size:11px">{{ r.label }}</div></div></div></template>
+          <template v-if="selected"><div style="display:flex;justify-content:space-between;gap:8px"><span class="badge" :class="selected.status==='正式'?'success':'warning'">{{ statusLabel(selected.status) }}</span><span v-if="selected.location && selected.location !== '未记录'" class="muted" style="font-size:10px">{{ selected.location }}</span></div><h2 style="margin:10px 0 4px;font-family:var(--font-serif)">{{ selected.name }}</h2><p v-if="selected.note" class="muted">{{ selected.note }}</p><div class="divider" /><h3 style="font-size:13px">当前关系</h3><div style="display:grid;gap:8px"><div v-for="r in relatedList" :key="r.key" class="card pad" style="padding:10px"><strong style="font-size:12px">{{ r.name }}</strong><div class="muted" style="font-size:11px">{{ r.label }}</div></div></div></template>
         </aside>
       </div>
       <div v-else class="empty card"><strong>暂无正式人物</strong></div>
@@ -87,11 +87,11 @@ async function submitRevision(){ await store.runCommand(revisionKey,{type:'chang
     </section>
 
     <section v-if="tab==='foreshadow'" class="ledger-list">
-      <article v-for="f in canon.foreshadows.items" :key="f.id" class="ledger-row"><div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px"><div><span class="badge" :class="f.status==='resolved'?'success':'warning'">{{ f.status==='resolved'?'已回收':'待回收' }}</span><h3 style="margin:8px 0 3px">{{ f.title }}</h3><p class="muted" style="font-size:12px">{{ f.detail }}</p></div><div style="text-align:right;font-size:11px"><div>埋设于：<strong>{{ f.planted }}</strong></div><div class="muted">打算在：{{ f.planned }}</div></div></div></article>
+      <article v-for="f in canon.foreshadows.items" :key="f.id" class="ledger-row"><div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px"><div><span class="badge" :class="f.status==='resolved'?'success':'warning'">{{ f.status==='resolved'?'已回收':'待回收' }}</span><h3 style="margin:8px 0 3px">{{ f.title }}</h3><p class="muted" style="font-size:12px">{{ f.detail }}</p></div><div style="text-align:right;font-size:11px"><div>埋设于：<strong>{{ f.planted || '尚未埋设' }}</strong></div><div class="muted">打算在：{{ f.planned || '尚未安排' }}</div></div></div></article>
     </section>
 
     <section v-if="tab==='knowledge'" class="knowledge-grid">
-      <article v-for="k in canon.knowledge.items" :key="`${k.character}-${k.topic}`" class="knowledge-card"><span class="badge" :class="k.state==='conceals'?'danger':k.state==='knows'?'success':k.state==='believes'?'warning':'info'">{{ toneLabel[k.state] }}</span><h3 style="margin:9px 0 3px">{{ k.character }}</h3><div style="font-weight:700;font-size:12px">{{ k.topic }}</div><p class="muted" style="font-size:12px;margin-top:4px">{{ k.detail }}</p></article>
+      <article v-for="k in canon.knowledge.items" :key="k.id" class="knowledge-card"><span class="badge" :class="k.state==='conceals'?'danger':k.state==='knows'?'success':k.state==='believes'?'warning':'info'">{{ toneLabel[k.state] }}</span><h3 style="margin:9px 0 3px">{{ k.character }}</h3><div style="font-weight:700;font-size:12px">{{ k.topic }}</div><p v-if="k.detail" class="muted" style="font-size:12px;margin-top:4px">{{ k.detail }}</p></article>
     </section>
 
     <BaseDrawer :open="revisionOpen" title="发起设定修订" subtitle="核心设定改动会先计算影响范围，必要时需要重新评估开篇。" @close="revisionOpen=false">

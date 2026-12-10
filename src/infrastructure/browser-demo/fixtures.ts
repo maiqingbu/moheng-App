@@ -177,9 +177,9 @@ export const demoBundle: ProjectBundle = {
       { id: 'f3', title: '玄机子的停顿', planted: '第 2 章', planned: '第一卷后段', status: 'open', detail: '暗示其认识断剑原主人。' }
     ],
     knowledge: [
-      { character: '沈无悔', topic: '断剑来历', state: 'unknown', detail: '只知道与失踪兄长有关。' },
-      { character: '玄机子', topic: '断剑来历', state: 'conceals', detail: '掌握更多信息，但目前选择隐瞒。' },
-      { character: '柳青堂', topic: '玉符异常', state: 'believes', detail: '怀疑沈无悔身上有违禁物，但没有证据。' }
+      { id: 'shenwuhui:unknown', character: '沈无悔', topic: '断剑来历', state: 'unknown', detail: '只知道与失踪兄长有关。' },
+      { id: 'xuanjizi:conceals', character: '玄机子', topic: '断剑来历', state: 'conceals', detail: '掌握更多信息，但目前选择隐瞒。' },
+      { id: 'liuqingtang:believes', character: '柳青堂', topic: '玉符异常', state: 'believes', detail: '怀疑沈无悔身上有违禁物，但没有证据。' }
     ]
   },
   settings: {
