@@ -10,10 +10,18 @@
 4. **实时数据表地图**：`docs/development/TABLE_MAP.md` —— 107 张表的作用/读写归属/状态，以及死表与半接表台账。
 
 补充要求：
+- **协作入口与代码地图优先级**：先读根目录 `a.md`；任何定位优先使用 `docs/development/CODE_MAP.md` 与 `docs/development/CODE_MAP_DETAILED.md`，改动后同步维护地图，禁止把地图丢在一边。
 - 改动涉及生产、闸门、提示词、记忆、健康、规划时，还要读对应的设计与规则文档（`PRODUCTION_RULES.md`、`WORK_MEMORY_DESIGN.md`、`B13_HEALTH_POLICY_R1.md` 等），见 `CODE_MAP.md` 相关小节。
 - 若实现与上述文档冲突，**先改文档或提出讨论对齐，再改代码**；不允许让代码和文档长期脱节。
 - 代码审查时必须核对本次改动是否仍符合这四份文档；若文档本身有缺陷，应在交付中列出并同步修订，而不是绕过。
 - 每次完成改动后，按各自维护规则更新 `CODE_MAP.md`（批次/变更记录）与 `TABLE_MAP.md`（表状态/读写点）；需求或架构变化时同步更新第 1、2 份文档。
+
+## 修复计划与进度维护
+
+- 动手前在 `docs/development/REPAIR_PLAN.md` 登记修复编号、需求编号、复现方式与验收条件。
+- 每完成一次修复并验证通过，在同一批改动更新 `docs/development/REPAIR_PLAN.md`、`docs/development/PROJECT_PROGRESS.md` 和 `docs/development/PRODUCT_REQUIREMENTS_CURRENT.md`。记录日期、验证命令或真实入口、结果与剩余范围。需求行为未变时，在需求文档增记验收结论。
+- 失败、未运行、局部通过与整项完成分别记录。涉及模型或正式写入的需求，按相应验收条件记录真实入口、回执和重开结果。
+- `docs/development/baselines/` 保存有日期和校验清单的归档，修复只更新当前维护文档。负责人指定入库的验收材料属于长期项目资产。
 
 ## 交付物卫生（强制）
 

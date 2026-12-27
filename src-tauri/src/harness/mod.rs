@@ -81,6 +81,7 @@ impl CapabilityRegistry {
             "query_foreshadows",
             "query_mysteries",
             "query_task_states",
+            "query_work_memory",
             "query_dependency_edges",
             "query_model_runs",
             "query_commit_receipts",
@@ -423,6 +424,21 @@ pub fn diagnose_keyword_intent(question: &str) -> &'static str {
     .any(|term| lower.contains(term))
     {
         "PLANNING_CONSTRAINTS"
+    } else if [
+        "记得",
+        "记住",
+        "记忆",
+        "外貌",
+        "习惯",
+        "用腻",
+        "之前写过",
+        "描写过",
+        "细节",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+    {
+        "MEMORY"
     } else if lower.contains("知道") || lower.contains("knowledge") {
         "KNOWLEDGE"
     } else if lower.contains("承诺") || lower.contains("promise") {
@@ -457,13 +473,16 @@ pub fn plan_support_for_context(
     created_at: &str,
 ) -> Result<SupportTaskPlan, String> {
     let mut capabilities = match intent {
+        "MEMORY" => vec!["query_work_memory"],
         "PLANNING_CONSTRAINTS" => vec!["query_plan_route", "diagnose_planning_constraints"],
         "KNOWLEDGE" => vec!["query_knowledge", "query_events", "query_evidence"],
         "CONTINUITY" => vec!["query_continuity", "query_events", "query_evidence"],
         _ => vec!["query_project_meta", "query_context_manifest"],
     };
     if !has_chapter {
-        capabilities.retain(|capability| *capability != "query_events");
+        capabilities.retain(|capability| {
+            !matches!(*capability, "query_events" | "query_context_manifest")
+        });
     }
     let steps = capabilities
         .into_iter()

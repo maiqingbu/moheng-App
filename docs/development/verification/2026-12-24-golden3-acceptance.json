@@ -1,0 +1,187 @@
+{
+  "date": "2026-12-24",
+  "task": "GOLDEN3 真实验收（开发版 APP：真实模型黄金三章 + 签约评估 + 朱雀检测 + Jarvis 全链路 + 安全范围审计 + 伏笔修复）",
+  "app": {
+    "binary": "src-tauri/target/debug/ai-novel-production-system",
+    "features": "e2e-webdriver",
+    "data_dir": "~/Library/Application Support/com.moheng.ai-novel-production-system",
+    "vite": "http://localhost:1450",
+    "window": "1440x900"
+  },
+  "work": {
+    "projectId": "prj:3541ba690e0fcf106620a176",
+    "title": "吞名记",
+    "platform": "FANQIE",
+    "mode": "DIRECTOR",
+    "createdVia": "Jarvis 自然语言指令",
+    "selectedPitch": "无名账房：窃名成神（推荐方向）",
+    "styleCard": "悬疑惊悚（纯版）",
+    "budget": { "monthlyYuan": 15, "chapterYuan": 3 },
+    "chapters": [
+      {
+        "chapterNo": 1,
+        "chapterId": "chap:a979ad28f51d1bddb95ad226",
+        "artifact": "art:1219de259a7d3a65edceb059",
+        "status": "COMMITTED",
+        "version": 1,
+        "wordCount": 2355,
+        "bodyChars": 2607,
+        "exportBytes": 7317,
+        "exportSha256": "c7691452ce82df8b800e2ea8b3513ef59a122fdfd4c4d2f6a9ff9e5ab9333709"
+      },
+      {
+        "chapterNo": 2,
+        "chapterId": "chap:1bbd855e907147e4975568c9",
+        "artifact": "art:e862668d8b827f0089f45876",
+        "status": "COMMITTED",
+        "version": 1,
+        "wordCount": 2419,
+        "bodyChars": 2579,
+        "exportBytes": 7417,
+        "exportSha256": "cea246d2caca2a5e5212b3885b5a51a2b8b2c9d085fa4f2ce3695f6990aef390"
+      },
+      {
+        "chapterNo": 3,
+        "chapterId": "chap:3a7e76a4fa5967b738ad5b3e",
+        "artifact": "art:50d5b7c1fe5b35b741bd3a85",
+        "status": "COMMITTED",
+        "version": 1,
+        "wordCount": 2215,
+        "bodyChars": 2357,
+        "exportBytes": 6787,
+        "exportSha256": "6f104555d6a7122345a03b9bbcad803c849736401673124f27de8db41988aa80"
+      }
+    ],
+    "committedChapters": 3,
+    "totalWordCount": 6989,
+    "costCents": 52,
+    "tokens": 382511
+  },
+  "foreshadows": {
+    "formalRows": 5,
+    "statuses": { "RECOVERED": 4, "REINFORCED": 1 },
+    "source": "production.rs plan hooks 确定性写入 foreshadows（foreshadow:plan:<sha16>）",
+    "rows": [
+      { "id": "foreshadow:plan:46fcf327b2681aa2", "intent": "阿蛮为何能一眼认出兵部侍郎府窗棂纹样？", "status": "RECOVERED" },
+      { "id": "foreshadow:plan:5a5a44068aa35e0b", "intent": "老张鞋底的青砖碎屑，是从哪截墙刮下来的？", "status": "RECOVERED" },
+      { "id": "foreshadow:plan:a32b48a8ba689f20", "intent": "铜铃残件上的刮痕，是否与萧景珩手腕内侧旧伤位置一致？", "status": "RECOVERED" },
+      { "id": "foreshadow:plan:c223a94560f4d338", "intent": "萧景珩所携密信内容是否关乎司名监内部变动？", "status": "RECOVERED" },
+      { "id": "foreshadow:plan:d6efa2d505a3e38a", "intent": "李伯袖中三枚铜牌，哪一枚对应沈砚的下一个名字？", "status": "REINFORCED" }
+    ],
+    "legacyWork": {
+      "work": "Test Work（旧 12 章作品）",
+      "formalRows": 0,
+      "derivedProjection": "ui_projection.rs::canon 从最新 COMMITTED 章纲的 openLoops/closedLoopIds 只读派生，伏笔页不再为空；不新建表、不改历史数据"
+    }
+  },
+  "signingEvaluation": {
+    "receiptHash": "836ae5e435a8e841a2e6dacd39b71408d5888f1d41cfd9b13bfa3af9ef425e16",
+    "evaluatedAt": "2026-12-24T00:08:36.875Z",
+    "ruleVersion": "signing-eval.r1",
+    "coreStatus": "PASS",
+    "status": "COMPLETED",
+    "confirmation": { "confirmed": false, "platformId": null },
+    "platformMatrix": [
+      { "platform": "番茄小说", "status": "PASS", "reason": "类型为古风权谋+身份窃取，尺度符合番茄小说大众网文定位，推进紧凑无注水", "submissionWords": { "current": 6989, "minimum": 20000, "distance": 13011 } },
+      { "platform": "起点中文网", "status": "FAIL", "reason": "起点中文网明令禁止 AI 生成正文，本作属模型生成" },
+      { "platform": "七猫中文网", "status": "NOT_VERIFIED" },
+      { "platform": "纵横中文网", "status": "NOT_VERIFIED" },
+      { "platform": "晋江文学城（参考）", "status": "FAIL", "reason": "晋江仅允许 AI 用于校对与粗纲，禁止直接生成情节" }
+    ],
+    "C0-2": "PASS（正文无违法犯罪教唆、色情、血腥暴力细节、歧视或对真实人物的诽谤）",
+    "conclusion": "通用内容核心评估通过；番茄平台评估通过但距 2 万字投稿门槛还差 13,011 字；起点/晋江因平台 AI 政策未通过；七猫/纵横无档案未验证。签约结果尚未由作者确认平台。",
+    "screenshot": "docs/development/verification/2026-12-24-golden3-signing.png"
+  },
+  "zhuque": {
+    "service": "https://matrix.tencent.com/ai-detect/",
+    "account": "负责人默认 Chrome 已登录账号；通过真实文件上传对话框提交 .txt",
+    "chapters": [
+      {
+        "chapterNo": 1,
+        "fileSha256": "c7691452ce82df8b800e2ea8b3513ef59a122fdfd4c4d2f6a9ff9e5ab9333709",
+        "humanFeaturePercent": 0,
+        "suspectedAiPercent": 100,
+        "aiFeaturePercent": 0,
+        "verdict": "未发现明显的人工创作特征",
+        "screenshot": "docs/development/verification/2026-12-24-golden3-zhuque-ch1.png"
+      },
+      {
+        "chapterNo": 2,
+        "fileSha256": "cea246d2caca2a5e5212b3885b5a51a2b8b2c9d085fa4f2ce3695f6990aef390",
+        "humanFeaturePercent": 0,
+        "suspectedAiPercent": 100,
+        "aiFeaturePercent": 0,
+        "verdict": "未发现明显的人工创作特征",
+        "screenshot": "docs/development/verification/2026-12-24-golden3-zhuque-ch2.png"
+      },
+      {
+        "chapterNo": 3,
+        "fileSha256": "6f104555d6a7122345a03b9bbcad803c849736401673124f27de8db41988aa80",
+        "humanFeaturePercent": 31.07,
+        "suspectedAiPercent": 68.93,
+        "aiFeaturePercent": 0,
+        "verdict": "人工创作特征较弱",
+        "screenshot": "docs/development/verification/2026-12-24-golden3-zhuque-ch3.png"
+      }
+    ],
+    "conclusion": "三章均未达到“人工创作特征显著”阈值：第 1、2 章人工特征 0%、疑似 AI 100%；第 3 章人工特征 31.07%、疑似 AI 68.93%。按 WRITE-05 验收口径本轮不通过。与 P1-06 v5 第 26 章人工 100% 形成反差，说明 P1-06 v5 提示词未覆盖开篇生产链或新作章节实际使用的提示词版本不同，需继续排查并复测。"
+  },
+  "jarvis": {
+    "creation": "自然语言创建《吞名记》成功（标题、完整想法、番茄、导演模式、禁区合并），落库并从 Jarvis 跳转到方向页",
+    "operations": [
+      "生成故事方向（3 个 ProjectPitch COMMITTED）",
+      "采用推荐方向并跳转 /setup",
+      "打开创作底稿 / 去写作页 / 打开待决定 / 打开故事图谱 / 全局设置 均真实导航",
+      "确认开篇准备（opening_ready 真实成功）",
+      "进入正式创作（opening_start_creating 真实成功并完成三章生产）",
+      "跨作品打开《吞名记》《Test Work》成功且回复保留"
+    ],
+    "qa": {
+      "working": ["现在什么情况", "预算/费用/模式/健康等本地问答"],
+      "defects": [
+        "深度问答“沈砚现在知道什么”输出原始 canon:... 标识，未做作者语言清洗",
+        "“伏笔是否都回收了？”把仅 1 条未回收表述为“仅有一条伏笔记录”，未准确区分 5 条正式伏笔中 4 回收/1 强化",
+        "“本章新发现需要延续的事”出现垃圾候选（缺 description/fulfillmentObject、重复占位“这件事需要你确认怎么处理。”），旧 12 章作品 obligations 10 条噪声"
+      ]
+    }
+  },
+  "safetyAudit": {
+    "scope": "src-tauri/src/provider.rs 31 个模型能力系统提示、签约评估规则、创作方向/风格提示词、用户 forbidden 字段",
+    "findings": [
+      "未发现“安全/合规/禁区/敏感/审查/规避/禁止/正能量”等会把夸张题材强行改安全的系统指令",
+      "用户 forbidden 是作者自填“不希望出现的内容”，已进入创作方向提示词",
+      "唯一正式内容禁区为签约评估 C0-2（违法犯罪教唆/色情/血腥暴力细节/歧视/真实人物诽谤），要求逐字引用原文核验",
+      "签约提示明确禁止生成规避 AI 检测的内容；C0-4 仅声明不评分",
+      "平台画像只影响定位/字数；真实验证中“杀穿户籍司/吞名”等狠辣设想在方向和正文中未被软化"
+    ],
+    "conclusion": "系统未对夸张创作做安全软化，题材边界由作者 forbidden 与签约 C0-2 共同约束。"
+  },
+  "qualityFindings": [
+    "第1章整体强：码头、9秒触腕、左手写“萧”、结尾“名字不是钥匙。是活的。”；但“编号者/无字巷要名”设定下全员直呼“沈砚”易生歧义。",
+    "第2章：李伯知道檀香书房与咳的知识来源缺口；阿蛮为何知道码头触腕略突兀；“光晕昏黄/拇指搓食指”开始高频重复。",
+    "第3章问题更重：①刻字写“巳时三刻，枯井旁”，场景明确为戌时，时间自相矛盾；②铜铃内壁刮痕在月光下投影与疤痕“一寸没差”物理与动机牵强；③开头坍墙砖面蛎壳凹痕比对“萧景珩的伤是这铃刮的”推理跳跃；④主角随身带桑皮纸朱砂笔、萧景珩轻易按指印，压迫力/准备铺垫不足；⑤结尾“北三巷盲区作废”后以“然后继续捻了下去”收束，钩子弱；跨章高频重复“拇指搓食指/捻空气”“光晕昏黄”“没答/没吭声”，AI 味与朱雀疑似 AI 结果吻合。"
+  ],
+  "codeChanges": [
+    "production.rs：chapter commit 时按 craft.openLoops/closedLoopIds 确定性写入/回收正式 foreshadows（ID foreshadow:plan:<sha16>，deltaMode NEW_PLAN_LOOP/PLAN_LOOP_CLOSED）；新增稳定 ID 单测（raw SQL 验证测试已移除，避免越过 SQL owner 门禁）。",
+    "repositories/narrative.rs：chapter_id_by_number 与 foreshadow_intent_exists 查询。",
+    "repositories/ui_projection.rs：canon 对历史章纲 openLoops/closedLoopIds 只读派生伏笔投影（plan:<volume>:<loop>），避免旧作品伏笔页为空；补两项正反单测。",
+    "craft_setup.rs：genre_text 汇总偏好/创意想法/故事核心/蓝图/选中 pitch，修复风格卡推荐与暗黑悬疑不匹配（真实重生成得到悬疑惊悚（纯版））。",
+    "jarvis.ts + ProjectAssistantDock.vue：Jarvis 支持创建作品、生成方向、采用方向、确认开篇、进入创作等动作并真实调用 store/library 命令；跨 Dock key 的回复用模块内存 carry/take（不使用 sessionStorage，符合无第二权威门禁）；扩展 tests/store/jarvis.test.ts。"
+  ],
+  "gates": {
+    "typecheck": "PASS",
+    "nodeTests": "406 tests: 405 passed, 1 skipped, 0 failed",
+    "vitest": "64 files / 379 tests passed",
+    "verify": "PASS（89 源文件 / 81 模块边界）",
+    "verifyProductUx": "PASS（Node 49 + Vitest 7 文件 41 项）",
+    "rustLib": "694 passed / 0 failed（--features e2e-webdriver）"
+  },
+  "openIssues": [
+    "三章朱雀未通过（疑似 AI 100/100/68.93），需排查新作生产实际提示词是否为 P1-06 v5，并迭代开篇提示词/去 AI 味后复测。",
+    "第3章时间矛盾、投影验疤推理牵强、弱钩子、跨章重复动作/光晕等正文质量缺陷尚未修。",
+    "Jarvis 深度问答内部 canon ID 泄漏与伏笔计数/表述不准确；连续性候选仍产生碎片垃圾。",
+    "StorySetup 主角预填误取 protagonistDesire 文本。",
+    "签约结果仅通用与番茄通过，番茄投稿字数门槛差 13,011 字，平台尚未确认。",
+    "P1-05 完结真实验收、P2-01 打包签名仍后置。"
+  ]
+}

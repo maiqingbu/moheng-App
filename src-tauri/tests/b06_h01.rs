@@ -1072,7 +1072,10 @@ fn h01_registry_executor_planner_checkpoint_and_diagnostics_fail_closed() {
         project_id: "p1",
     };
     for spec in registry.specs.values() {
-        let input = json!({"entityIds":["entity:a"],"references":[],"chapterId":"chapter:1","volumeId":"volume:h01","executionMode":"LONG_FORM","projectRevision":7});
+        let mut input = json!({"entityIds":["entity:a"],"references":[],"chapterId":"chapter:1","volumeId":"volume:h01","executionMode":"LONG_FORM","projectRevision":7});
+        if spec.capability_id == "search_project_text" {
+            input["query"] = json!("主角");
+        }
         let call = CapabilityCallEnvelope {
             call_id: format!("parity:{}", spec.capability_id),
             capability_id: spec.capability_id.clone(),

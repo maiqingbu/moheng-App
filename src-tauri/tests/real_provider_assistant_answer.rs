@@ -2,7 +2,7 @@
 //! records and a repair suggestion, on a copy of a finished work. Checks the
 //! planned steps and that every shown sentence has a record behind it.
 use ai_novel_production_system_core::commands::{
-    query_assistant_repair_plan_impl, support_session_impl, KernelState,
+    execute_command_impl, query_assistant_repair_plan_impl, support_session_impl, KernelState,
 };
 use ai_novel_production_system_core::production::ConfiguredProductionGateway;
 use ai_novel_production_system_core::project_db::paths::AppPaths;
@@ -235,5 +235,39 @@ fn real_provider_answers_facts_knowledge_continuity_conflicts_and_repairs() {
         "{repair}"
     );
     assert!(repair["intent"]["source"].is_string(), "{repair}");
-    println!("P5_REAL_RESULT cited={cited}/4 repair=EXECUTABLE");
+    use ai_novel_production_system_core::repositories::support::load_repair_execution_receipt;
+    let write = |command_type: &str, request: Value| {
+        let command_id = format!("p1:real-assistant:{command_type}");
+        execute_command_impl(
+            &state,
+            json!({
+                "type":command_type,"commandId":command_id,"idempotencyKey":format!("{command_id}:key"),
+                "projectId":project_id,"expectedRevision":state.manager.project_revision(&project_id).unwrap(),
+                "requestedAt":"2026-12-05T09:11:00Z","payload":request,
+            }),
+        ).unwrap()
+    };
+    let saved = write("repair_plan_create", json!({
+        "findingRefs":repair["findingRefs"],"requestedOperationKinds":["rebuild_fts"],
+    }));
+    let plan = &saved["result"]["repairPlan"];
+    assert_eq!(plan["projectId"], project_id);
+    let plan_id = plan["repairPlanId"].as_str().unwrap();
+    let auth_id = format!("assistant-authorization:{plan_id}");
+    assert_eq!(write("repair_authorize", json!({
+        "repairPlanId":plan_id,"operationDigest":plan["operationDigest"],
+    }))["finalStatus"], "committed");
+    assert_eq!(write("repair_execute", json!({
+        "repairPlanId":plan_id,"authorizationId":auth_id,
+    }))["finalStatus"], "committed");
+
+    let reopened = KernelState::new(AppPaths::new(_temp.path()));
+    let connection = reopened.manager.open(&project_id, "", "2026-12-05T09:12:00Z").unwrap();
+    let readback = load_repair_execution_receipt(&connection, &project_id, &auth_id)
+        .unwrap().expect("real assistant repair persisted a receipt");
+    assert_eq!(readback.status, "REPAIR_VERIFIED");
+    assert_eq!(readback.operation_digest, plan["operationDigest"].as_str().unwrap());
+    assert!(load_repair_execution_receipt(&connection, "another-project", &auth_id)
+        .unwrap().is_none());
+    println!("P5_REAL_RESULT cited={cited}/4 repair=REPAIR_VERIFIED reopen=PASS cross_project=PASS");
 }

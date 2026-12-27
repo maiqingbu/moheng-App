@@ -9,6 +9,9 @@ import type {
   ArtifactSummary,
   AssistantRepairPlan,
   AssistantIntentResolution,
+  AutopilotRunInput,
+  AutopilotRunReport,
+  AutopilotStatusProjection,
   ProviderModelList,
   SetupChangeDraftResult,
   SetupDraftTarget,
@@ -16,6 +19,8 @@ import type {
   BookHealthProjection,
   ChapterListItem,
   ChapterProjection,
+  ChapterVersionDetail,
+  ChapterVersionExport,
   ExportCapabilityProjection,
   ExportQueryProjection,
   ExportReceiptProjection,
@@ -46,7 +51,9 @@ import type {
   StorySetupProjection,
   CraftSetupProjection,
   OwnerCorrection,
+  WorkMemoryView,
   SupportSessionProjection,
+  SupportCheckpointProjection,
   VersionProjection,
   VolumeDetailProjection,
   VolumeSummary,
@@ -456,6 +463,23 @@ export class BrowserDemoPort implements FrontendPort {
     return { items: [] }
   }
 
+  async queryMemoryView(request: ProjectQueryRequest): Promise<WorkMemoryView> {
+    await wait(35)
+    this.record(request.projectId)
+    const memories = [
+      { chapter: 1, subject: '沈砚', kind: 'HABIT', memoryType: 'DETAIL', detail: '把工牌带子绕在手指上', established: true },
+      { chapter: 2, subject: '沈砚', kind: 'HABIT', memoryType: 'DETAIL', detail: '紧张时会摸工牌带子', established: true },
+      { chapter: 3, subject: '旧码头', kind: 'PLACE', memoryType: 'DETAIL', detail: '仓库铁门生锈发响', established: false },
+    ]
+    return {
+      memories,
+      worn: ['沈砚：反复摩挲工牌'],
+      corrections: [],
+      events: [{ chapterNo: 3, eventType: 'DISCOVERY', subject: '沈砚', outcome: '在旧码头找到失物簿' }],
+      counts: { memories: memories.length, established: 2, staging: 1, worn: 1, events: 1 },
+    }
+  }
+
   async queryStorySetup(request: ProjectQueryRequest): Promise<StorySetupProjection> {
     await wait(35)
     const record = this.record(request.projectId)
@@ -603,12 +627,55 @@ export class BrowserDemoPort implements FrontendPort {
     return page(items, request, 20)
   }
 
+  async queryChapterVersion(request: ProjectQueryRequest & { chapterId: string; versionId: string }): Promise<ChapterVersionDetail> {
+    await wait(25)
+    const record = this.record(request.projectId)
+    const chapter = record.bundle.chapters.find(ch => ch.id === request.chapterId)
+    if (!chapter) throw new Error('章节不存在。')
+    const versions = record.bundle.versions.filter(v => v.chapterId === request.chapterId)
+    const index = versions.findIndex(v => v.id === request.versionId)
+    if (index < 0) throw new Error('这一版不存在。')
+    const version = versions[index]
+    const previous = index > 0 ? versions[index - 1] : null
+    const body = chapter.content.join('\n\n')
+    return clone({
+      id: version.id,
+      chapterId: chapter.id,
+      chapterNumber: chapter.number,
+      chapterTitle: chapter.title,
+      label: version.label,
+      version: index + 1,
+      reason: version.reason,
+      createdAt: version.createdAt,
+      body,
+      wordCount: body.replace(/\s/g, '').length,
+      current: version.current,
+      previous: previous ? { id: previous.id, label: previous.label, version: index, reason: previous.reason, body: previous.excerpt } : null
+    })
+  }
+
+  async exportChapterVersion(): Promise<ChapterVersionExport> {
+    throw new Error('EXPORT_UNAVAILABLE_IN_BROWSER_DEMO')
+  }
+
   async queryExportCapability(): Promise<ExportCapabilityProjection> {
     return { available: false, reason: 'DEMO_ONLY', supportedFormats: [], currentFinalChapterCount: 0 }
   }
 
   async createExport(): Promise<ExportReceiptProjection> {
     throw new Error('EXPORT_UNAVAILABLE_IN_BROWSER_DEMO')
+  }
+
+  async queryExportDirectory() {
+    return { defaultDirectory: '', source: 'SYSTEM_DEFAULT' as const }
+  }
+
+  async setExportDirectory(): Promise<{ defaultDirectory: string; source: 'SAVED' }> {
+    throw new Error('EXPORT_UNAVAILABLE_IN_BROWSER_DEMO')
+  }
+
+  async pickExportDirectory() {
+    return { cancelled: true, directory: null }
   }
 
   async queryExportReceipt(): Promise<ExportQueryProjection> {
@@ -669,14 +736,56 @@ export class BrowserDemoPort implements FrontendPort {
     }
   }
 
-  async queryHistory(request: ProjectQueryRequest & { kind?: 'all' | 'VERSION' | 'CHANGE_REQUEST' | 'RETCON' }): Promise<HistoryProjection> {
+  async queryHistory(request: ProjectQueryRequest & { kind?: 'all' | 'VERSION' | 'CHANGE_REQUEST' | 'RETCON' | 'AUTOPILOT' }): Promise<HistoryProjection> {
     await wait(40)
     const all = historyEntries(this.record(request.projectId))
     const filtered = !request.kind || request.kind === 'all' ? all : all.filter(e => e.kind === request.kind)
     return clone({
       entries: page(filtered, request, 30),
-      stats:{ versions:all.filter(e=>e.kind==='VERSION').length, changes:all.filter(e=>e.kind==='CHANGE_REQUEST').length, retcons:all.filter(e=>e.kind==='RETCON').length, pending:all.filter(e=>['draft','impact_ready'].includes(e.status)).length }
+      stats:{ versions:all.filter(e=>e.kind==='VERSION').length, changes:all.filter(e=>e.kind==='CHANGE_REQUEST').length, retcons:all.filter(e=>e.kind==='RETCON').length, pending:all.filter(e=>['draft','impact_ready'].includes(e.status)).length, autopilot:all.filter(e=>e.kind==='AUTOPILOT').length }
     })
+  }
+
+  async queryAutopilotStatus(request: ProjectQueryRequest): Promise<AutopilotStatusProjection> {
+    await wait(30)
+    const record = this.record(request.projectId)
+    const project = record.bundle.project
+    const pending = record.bundle.decisions
+      .filter(item => item.status === 'pending' && item.decisionType !== 'AUDIT_REMINDER')
+      .map(item => ({ id:item.id, title:item.title, summary:item.summary, decisionType:item.decisionType, status:item.status }))
+    const mode = (record.bundle.settings.mode ?? project.mode ?? 'DIRECTOR').toUpperCase()
+    return clone({
+      projectId: request.projectId,
+      mode,
+      runState: project.runState,
+      phase: project.phase,
+      signingStatus: project.signingStatus,
+      committedChapters: project.committedChapters,
+      nextChapter: null,
+      productionStage: null,
+      waiting: project.runState === 'ACTIVE',
+      canResume: mode === 'AUTO' && !['PAUSED', 'CANCELLED'].includes(project.runState),
+      pendingDecisions: pending,
+      requiresAuthor: pending.length > 0,
+      actions: [],
+      lastFailure: null,
+    })
+  }
+
+  async runAutopilot(request: AutopilotRunInput): Promise<AutopilotRunReport> {
+    await wait(40)
+    if (!request.projectId) throw new Error('演示模式不执行新建作品自动创作，请在正式桌面端使用。')
+    const record = this.record(request.projectId)
+    const project = record.bundle.project
+    const mode = (record.bundle.settings.mode ?? project.mode ?? 'DIRECTOR').toUpperCase()
+    if (mode !== 'AUTO') {
+      return clone({ projectId:request.projectId, status:'STOPPED' as const, failureClass:'AUTHOR_DECISION_REQUIRED', reason:'当前作品是全导演模式，切换到全自动后才能开始自动创作。', stepsExecuted:1, actions:[] })
+    }
+    const pending = record.bundle.decisions.filter(item => item.status === 'pending' && item.decisionType !== 'AUDIT_REMINDER')
+    if (pending.length > 0) {
+      return clone({ projectId:request.projectId, status:'STOPPED' as const, failureClass:'AUTHOR_DECISION_REQUIRED', reason:`还有 ${pending.length} 项决定需要你确认，处理后再继续自动创作。`, stepsExecuted:1, actions:[] })
+    }
+    return clone({ projectId:request.projectId, status:'STOPPED' as const, failureClass:'AUTHOR_DECISION_REQUIRED', reason:'浏览器演示模式不会调用真实模型；自动创作请在正式桌面端运行。', stepsExecuted:1, actions:[] })
   }
 
   async queryChangeRequest(request: ProjectQueryRequest & { changeRequestId: string }): Promise<Record<string, unknown>> {
@@ -732,15 +841,10 @@ export class BrowserDemoPort implements FrontendPort {
     return clone(this.globalSettings)
   }
 
-  async queryNarrativeState(): Promise<never> { throw new Error('IPC_UNSUPPORTED:query_narrative_state') }
   async queryContinuity(): Promise<never> { throw new Error('IPC_UNSUPPORTED:query_continuity') }
   async queryPendingWithdrawRequests(request: ProjectQueryRequest): Promise<PendingWithdrawRequestsProjection> { return { projectId: request.projectId, projectRevision: 0, items: [], truncated: false } }
-  async queryVolumeProgress(): Promise<never> { throw new Error('IPC_UNSUPPORTED:query_volume_progress') }
-  async queryContextManifest(): Promise<never> { throw new Error('IPC_UNSUPPORTED:query_context_manifest') }
-  async queryPlanStale(): Promise<never> { throw new Error('IPC_UNSUPPORTED:query_plan_stale') }
   async queryPlanRoute(): Promise<never> { throw new Error('IPC_UNSUPPORTED:query_plan_route') }
   async queryVolumeLifecycle(_request: ProjectQueryRequest & { volumeId: string }): Promise<VolumeLifecycleProjection> { throw new Error('IPC_UNSUPPORTED:query_volume_lifecycle') }
-  async queryEndgameStatus(_request: ProjectQueryRequest): Promise<CompletionStatusProjection> { return clone(completionDemo(completionEvidenceMode())) }
   async queryCompletionStatus(_request: ProjectQueryRequest): Promise<CompletionStatusProjection> { return clone(completionDemo(completionEvidenceMode())) }
   async queryEndgameMappingOptions(_request: ProjectQueryRequest): Promise<EndgameMappingWorkflowProjection> { return clone({ mysteries:[{key:'mystery:demo',id:'mystery:demo',label:'身份谜团'}], reservations:[{key:'reservation:demo',id:'reservation:demo',label:'最终承诺'}], hardPayoffs:[{key:'payoff:demo',id:'P1',label:'关键回报'}], responsibilityCandidates:[{ref:'obligation:demo',label:'主角身份责任'}], fulfillmentCandidates:[{ref:'final:demo',label:'终章：选择与回应'}], reservationCandidates:{'reservation:demo':[{ref:'final:demo',label:'终章：选择与回应'}]}, hardPayoffCandidates:{'payoff:P1':[{ref:'final:demo',label:'终章：选择与回应'}]} }) }
   async queryEndgameAdvice(_request: ProjectQueryRequest): Promise<SoftCreativeAdviceProjection> { return clone({ softOnly:true, proposal:{summary:'可将最后的选择与前文承诺形成呼应。',suggestions:['先确认硬性条件，再比较不同收束方案。']}, projectRevision:1, sourceAvailable:true, runtimeCheckRequests:[], userAction:'demo' }) }
@@ -753,10 +857,13 @@ export class BrowserDemoPort implements FrontendPort {
       calls: [{ capabilityId: 'query_project_meta', result: supported ? { summary: '项目记录已查询' } : {} }],
       evidenceLedger: supported ? [{ sourceRefs: ['demo:project-record'], truncated: false }] : [],
       finding: { claim: supported ? '当前项目记录已完成查询。' : '现有记录不足以确认这件事。', supportStatus: supported ? 'SUPPORTED' : 'INSUFFICIENT', sourceRefs: supported ? ['demo:project-record'] : [] },
-      receipt: { projectId: request.projectId, projectRevision: this.record(request.projectId).bundle.project.revision },
+      receipt: { projectId: request.projectId, projectRevision: this.record(request.projectId).bundle.project.revision, checkpointRef: 'checkpoint:demo' },
     })
   }
-  async supportCheckpointResume(): Promise<never> { throw new Error('IPC_UNSUPPORTED:support_checkpoint_resume') }
+  async supportCheckpointResume(request: { projectId: string; checkpointId: string }): Promise<SupportCheckpointProjection> {
+    const record = this.record(request.projectId)
+    return { checkpointId: request.checkpointId, projectId: request.projectId, projectRevision: record.bundle.project.revision, status: 'SAFE' }
+  }
 
   async executeCommand(request: BrowserDemoCommandRequest, onStatus?: (status: CommandStatus, message: string) => void): Promise<CommandReceipt> {
     const commandId = request.commandId ?? `CMD-${Date.now()}-${Math.floor(Math.random() * 1000)}`
@@ -783,8 +890,8 @@ export class BrowserDemoPort implements FrontendPort {
       this.records.set(id, { lifecycle:'ACTIVE', createdAt:nowLabel(), lastOpenedAt:nowLabel(), bundle })
       resultProjectId = id
       message = '新作品已经建立，三份故事方向已生成。'
-    } else if (request.type === 'market_refresh' || request.type === 'market_pulse_refresh') {
-      message = request.type === 'market_pulse_refresh' ? '卷间市场复核已完成；策略投影已更新，未越权改写作品核心方向。' : '市场数据刷新任务已完成，推荐结果已重新投影。'
+    } else if (request.type === 'market_refresh') {
+      message = '市场数据刷新任务已完成，推荐结果已重新投影。'
     } else if (request.type === 'global_settings_save') {
       if (request.payload?.settings) this.globalSettings = clone(request.payload.settings as unknown as SettingsProjection)
       message = '应用级设置已保存。各作品仍保留自己的项目预算与目标平台投影。'
@@ -826,32 +933,29 @@ export class BrowserDemoPort implements FrontendPort {
           case 'story_setup_save': bundle.project.phase='OPENING_CONTRACT'; bundle.project.runState='IDLE'; bundle.project.progress=Math.max(bundle.project.progress,0.28); message='故事核心已保存，等待你批准开篇准备。'; break
           case 'opening_ready': bundle.project.phase='OPENING_PRODUCTION'; bundle.project.runState='IDLE'; bundle.project.progress=Math.max(bundle.project.progress,0.36); message='开篇准备已完成，已生成第一章的最小规划。'; break
           case 'opening_start_creating': bundle.project.phase='OPENING_PRODUCTION'; bundle.project.runState='ACTIVE'; bundle.project.progress=Math.max(bundle.project.progress,0.4); message='已进入正式创作中心。'; break
-          case 'book_plan_create': bundle.project.phase='BOOK_PLANNING'; message='BookPlan 与 MainContract 规划任务已创建。'; break
           case 'book_plan_revise': bundle.project.phase='BOOK_PLANNING'; message='书级战略修订已进入影响分析。'; break
-          case 'volume_plan_build':
-            if (bundle.project.signingStatus !== 'PASS') { finalStatus='blocked'; message='开篇评估尚未通过，当前卷详细规划保持锁定。' }
-            else { bundle.project.phase='POST_SIGNING_PLANNING'; message='当前卷详细规划任务已建立。' }
-            break
-          case 'volume_production_start':
-            if (bundle.project.signingStatus !== 'PASS') { finalStatus='blocked'; message='开篇评估尚未通过，不能进入卷级生产。' }
-            else { bundle.project.phase='VOLUME_PRODUCTION'; bundle.project.runState='ACTIVE'; bundle.project.blockReason=null; message='当前卷生产已启动。' }
-            break
-          case 'volume_production_pause': bundle.project.runState='PAUSED'; bundle.project.blockReason='USER_PAUSE'; message='当前卷生产已暂停，可从卷/章节边界恢复。'; break
           case 'volume_close': message='卷关闭检查已提交；只有 Volume Gate 通过后才会生成 VolumeExitState。'; break
           case 'decision_submit': {
             const id=String(request.payload?.decisionId ?? ''); const target=bundle.decisions.find(item=>item.id===id); if(target) target.status='resolved'
             if(id==='dec-opening'){bundle.project.runState='ACTIVE';bundle.project.blockReason=null;bundle.tasks=bundle.tasks.map(task=>task.id==='task-review'?{...task,status:'done' as const,progress:1}:task.id==='task-repair'?{...task,status:'active' as const,progress:0.24}:task)}
             message='你的选择已记录，系统将按新的正式约束继续。'; break
           }
-          case 'revision_request':
-            message=request.payload?.kind==='chapter_rollback'?'版本回退已提交并生成新的正式版本记录。':'章节修订请求已记录，系统会先分析影响范围。'; break
           case 'change_request_create': message='变更请求已创建，正在计算类型化影响范围；尚未改写正式状态。'; break
           case 'change_request_apply': message='已批准的变更请求已提交，受影响投影将按依赖规则刷新。'; break
           case 'retcon_plan_create': message='事实修订方案已建立；正式事实仍保持不变，等待影响确认。'; break
           case 'retcon_apply': message='Retcon 已按批准计划提交，并保留原正式历史与审计回执。'; break
           case 'backup_create': message='项目备份已创建并完成快速校验。'; break
           case 'integrity_check_run': message='完整性检查已完成，未发现作品数据断链。'; break
-          case 'settings_save': if(request.payload?.settings) bundle.settings=clone(request.payload.settings as unknown as SettingsProjection); message='项目设置已保存。'; break
+          case 'settings_save': if(request.payload?.settings) {
+            const patch = request.payload.settings as Partial<SettingsProjection> & { mode?: string }
+            const next = { ...bundle.settings, ...patch }
+            if (patch.mode === 'AUTO' || patch.mode === 'DIRECTOR') {
+              next.mode = patch.mode
+              bundle.project.mode = patch.mode
+            }
+            bundle.settings = clone(next)
+            message='项目设置已保存。'
+          } break
           case 'repair_plan_create': {
             const findingRef = (request.payload?.findingRefs as string[] | undefined)?.[0]
             const plan = findingRef ? this.repairPlans.get(findingRef) : undefined
@@ -867,7 +971,7 @@ export class BrowserDemoPort implements FrontendPort {
             bundle.project.phase='POST_SIGNING_PLANNING';bundle.project.signingStatus='PASS';bundle.project.runState='ACTIVE';bundle.project.blockReason=null;message='开篇评估已通过，并生成正式签约回执。';break
           case 'signing_demo_revise': bundle.signing.status='REVISE';bundle.signing.score=74;bundle.signing.verdict='需要修订：第三章主角主动性未达到门槛。';bundle.project.phase='OPENING_PRODUCTION';bundle.project.signingStatus='REVISE';bundle.project.runState='BLOCKED';bundle.project.blockReason='SIGNING_REQUIRED';message='评估要求修订，第四章仍保持锁定。';break
           case 'signing_demo_reject': bundle.signing.status='REJECTED';bundle.signing.score=51;bundle.signing.verdict='未通过：核心故事承诺与目标平台不匹配。';bundle.project.signingStatus='REJECTED';bundle.project.runState='BLOCKED';bundle.project.blockReason='SIGNING_REQUIRED';message='评估未通过，需要重新调整故事方向。';break
-          default: message='演示命令已处理。'
+          default: finalStatus='failed'; message='当前演示环境不支持这个操作，请在桌面端完成；未提交任何正式变更。'
         }
         if(finalStatus==='committed' && !['repair_plan_create', 'repair_authorize'].includes(request.type)){bundle.project.revision+=1;bundle.project.latestReceiptId=receiptId;bundle.project.updatedAt=nowLabel()}
       }

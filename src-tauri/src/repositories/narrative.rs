@@ -20,6 +20,16 @@ pub(crate) const RECENT_CHAPTER_ENTITY_IDS_SQL: &str = "SELECT entity_id FROM (S
 pub(crate) const CANON_FACTS_FOR_CHAPTERS_SQL: &str = "SELECT f.fact_id, f.subject_id, f.predicate, f.object_json, f.authority_level FROM (SELECT rowid AS rid FROM canon_facts INDEXED BY idx_canon_facts_source_chapter WHERE project_id=?1 AND source_chapter_id IN (SELECT value FROM json_each(?2)) UNION SELECT rowid FROM canon_facts INDEXED BY idx_canon_facts_valid_from_chapter WHERE project_id=?1 AND valid_from_chapter_id IN (SELECT value FROM json_each(?2))) scoped CROSS JOIN canon_facts f ON f.rowid=scoped.rid WHERE f.superseded_by IS NULL ORDER BY f.fact_id LIMIT ?3";
 pub(crate) const OPENING_ACTUAL_FACTS_SQL: &str = "SELECT f.fact_id,f.subject_id,e.canonical_name,f.predicate,f.object_json,f.source_chapter_id,f.source_artifact_id,f.source_version,f.evidence_range_json FROM (SELECT rowid AS rid FROM canon_facts WHERE project_id=?1 AND fact_id IN (SELECT value FROM json_each(?2)) UNION SELECT rowid FROM canon_facts INDEXED BY idx_canon_facts_source_chapter WHERE project_id=?1 AND source_chapter_id IN (SELECT value FROM json_each(?3))) scoped CROSS JOIN canon_facts f ON f.rowid=scoped.rid LEFT JOIN canon_entities e ON e.project_id=f.project_id AND e.entity_id=f.subject_id ORDER BY f.fact_id LIMIT 100";
 
+/// One chapter after a revised one: its canonical plan text and whether it is
+/// already committed (committed later chapters also quote the old text).
+pub struct LaterChapterPlan {
+    pub chapter_id: String,
+    pub chapter_number: i64,
+    pub title: String,
+    pub plan: String,
+    pub committed: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NarrativeRepositoryError {
     #[error("sqlite: {0}")]
@@ -792,7 +802,7 @@ impl NarrativeRepository {
                 fulfillment_object,
                 source_event_id: row.get(4)?,
                 resume_condition: serde_json::from_str(&resume_condition)
-                    .unwrap_or_else(|_| Value::Object(Default::default())),
+                    .unwrap_or(Value::Null),
                 participant_entities: serde_json::from_str(&participants).unwrap_or_default(),
                 evidence_refs: Vec::new(),
             })
@@ -2421,6 +2431,24 @@ impl NarrativeRepository {
             .map_err(Into::into)
     }
 
+    /// The final chapter artifact a committed chapter currently points at.
+    /// A revision rewrites this chapter, so the caller must name the version
+    /// it read before the pipeline may replace it.
+    pub fn committed_final_ref(
+        connection: &Connection,
+        project_id: &str,
+        chapter_id: &str,
+    ) -> Result<Option<(String, i64)>, NarrativeRepositoryError> {
+        connection
+            .query_row(
+                "SELECT final_artifact_id, final_version FROM chapters WHERE project_id=?1 AND chapter_id=?2 AND status='COMMITTED' AND final_artifact_id IS NOT NULL AND final_version IS NOT NULL",
+                libsql_rusqlite::params![project_id, chapter_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn chapter_status(
         connection: &Connection,
         project_id: &str,
@@ -2434,6 +2462,36 @@ impl NarrativeRepository {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Owner decision 2026-12-11: the chapters after this one, with the text of
+    /// their canonical plan and whether they are already committed. The
+    /// revision impact list reads this; it writes nothing.
+    pub fn later_chapter_plans(
+        connection: &Connection,
+        project_id: &str,
+        chapter_number: i64,
+    ) -> Result<Vec<LaterChapterPlan>, NarrativeRepositoryError> {
+        let mut statement = connection.prepare(
+            "SELECT c.chapter_id,c.chapter_no,COALESCE(c.title,''),COALESCE(p.payload_json,''),\
+               EXISTS(SELECT 1 FROM canonical_heads f WHERE f.project_id=c.project_id AND f.artifact_type='FinalChapter' \
+                 AND f.scope_key=json_object('chapterId',c.chapter_id,'level','CHAPTER')) \
+             FROM chapters c \
+             LEFT JOIN canonical_heads h ON h.project_id=c.project_id AND h.artifact_type='ChapterPlan' \
+               AND h.scope_level='CHAPTER' AND h.scope_key=json_object('chapterId',c.chapter_id,'level','CHAPTER') \
+             LEFT JOIN artifact_payloads p ON p.artifact_id=h.artifact_id AND p.version=h.version \
+             WHERE c.project_id=?1 AND c.chapter_no>?2 ORDER BY c.chapter_no",
+        )?;
+        let rows = statement.query_map(libsql_rusqlite::params![project_id, chapter_number], |row| {
+            Ok(LaterChapterPlan {
+                chapter_id: row.get(0)?,
+                chapter_number: row.get(1)?,
+                title: row.get(2)?,
+                plan: row.get(3)?,
+                committed: row.get::<_, i64>(4)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn next_unsubmitted_chapter_id(
@@ -2842,6 +2900,24 @@ impl NarrativeRepository {
             .query_row(
                 "SELECT chapter_no FROM chapters WHERE project_id=?1 AND chapter_id=?2",
                 libsql_rusqlite::params![project_id, chapter_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Chapter id for a planned chapter number inside one volume, when that
+    /// chapter has already been created in the book table.
+    pub fn chapter_id_by_number(
+        connection: &Connection,
+        project_id: &str,
+        volume_id: &str,
+        chapter_no: i64,
+    ) -> Result<Option<String>, NarrativeRepositoryError> {
+        connection
+            .query_row(
+                "SELECT chapter_id FROM chapters WHERE project_id=?1 AND volume_id=?2 AND chapter_no=?3",
+                libsql_rusqlite::params![project_id, volume_id, chapter_no],
                 |row| row.get(0),
             )
             .optional()
@@ -3261,6 +3337,27 @@ impl NarrativeRepository {
         Ok(None)
     }
 
+    /// The payload of one exact artifact version, without naming its hash.
+    /// A revision reads the version it replaces this way: the chapter row,
+    /// not the caller, is what says which version is current.
+    pub fn artifact_payload_at(
+        connection: &Connection,
+        project_id: &str,
+        artifact_id: &str,
+        version: i64,
+    ) -> Result<Option<Value>, NarrativeRepositoryError> {
+        let payload: Option<(String, String)> = connection
+            .query_row(
+                "SELECT a.artifact_type,p.payload_json FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.artifact_id=?2 AND a.version=?3",
+                libsql_rusqlite::params![project_id, artifact_id, version],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        payload
+            .map(|(artifact_type, raw)| parse_formal_payload(&artifact_type, &raw))
+            .transpose()
+    }
+
     pub fn artifact_payload_by_ref(
         connection: &Connection,
         project_id: &str,
@@ -3385,6 +3482,37 @@ impl NarrativeRepository {
                  AND COALESCE(json_extract(payload_json,'$.event.eventTypeSource'),'')<>'fallback_fact' \
                  AND NOT (event_type='SITUATION_CHANGE' AND COALESCE(json_type(payload_json,'$.event.description'),'')='text'))",
                 libsql_rusqlite::params![project_id, event_id, event_type],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn artifact_payload_at_version(
+        connection: &Connection,
+        artifact_id: &str,
+        version: i64,
+    ) -> Result<Option<String>, NarrativeRepositoryError> {
+        connection
+            .query_row(
+                "SELECT payload_json FROM artifact_payloads WHERE artifact_id=?1 AND version=?2",
+                libsql_rusqlite::params![artifact_id, version],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// P1-05: a book mystery resolved by the audit is real narrative state even
+    /// when the canon fact carrying its event was dropped by citation checks.
+    pub fn mystery_is_resolved(
+        connection: &Connection,
+        project_id: &str,
+        mystery_id: Option<&str>,
+    ) -> Result<bool, NarrativeRepositoryError> {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM narrative_obligations WHERE project_id=?1 AND obligation_type='MYSTERY' AND lifecycle='RESOLVED' AND (?2 IS NULL OR obligation_id=?2))",
+                libsql_rusqlite::params![project_id, mystery_id],
                 |row| row.get(0),
             )
             .map_err(Into::into)
@@ -3573,13 +3701,53 @@ impl NarrativeRepository {
         project_id: &str,
         limit: usize,
     ) -> Result<Vec<Value>, NarrativeRepositoryError> {
-        let mut statement = connection.prepare(&format!(
-            "{OPEN_CANDIDATE_THREADS} ORDER BY 3 DESC, 1 DESC LIMIT ?2"
-        ))?;
-        let rows = statement.query_map(libsql_rusqlite::params![project_id, limit as i64], |row| {
-            Ok(json!({"threadRef":format!("thread:{}", row.get::<_, String>(0)?),"description":row.get::<_, String>(1)?}))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        // P1-05: the book's open mysteries must always reach the chapter
+        // audit; busy continuity threads used to fill the whole window and
+        // push every mystery out, so no climax MYSTERY_RESOLVED event could
+        // ever be recorded. Mysteries come first, then the most recent
+        // continuity threads and foreshadows up to the same limit.
+        let mut threads = Vec::new();
+        let mut seen = BTreeSet::new();
+        {
+            let mut statement = connection.prepare(
+                "SELECT obligation_id, description FROM narrative_obligations WHERE project_id=?1 AND obligation_type='MYSTERY' AND lifecycle IN ('APPROVED','PROGRESSING') ORDER BY obligation_id LIMIT ?2",
+            )?;
+            let rows = statement.query_map(libsql_rusqlite::params![project_id, limit as i64], |row| {
+                Ok(json!({"threadRef":format!("thread:{}", row.get::<_, String>(0)?),"description":row.get::<_, String>(1)?}))
+            })?;
+            for row in rows {
+                let value = row?;
+                if let Some(thread_ref) = value.get("threadRef").and_then(Value::as_str) {
+                    seen.insert(thread_ref.to_string());
+                }
+                threads.push(value);
+            }
+        }
+        if threads.len() < limit {
+            let mut statement = connection.prepare(&format!(
+                "{OPEN_CANDIDATE_THREADS} ORDER BY 3 DESC, 1 DESC LIMIT ?2"
+            ))?;
+            let rows = statement.query_map(
+                libsql_rusqlite::params![project_id, (limit.saturating_add(64)) as i64],
+                |row| {
+                    Ok(json!({"threadRef":format!("thread:{}", row.get::<_, String>(0)?),"description":row.get::<_, String>(1)?}))
+                },
+            )?;
+            for row in rows {
+                let value = row?;
+                let Some(thread_ref) = value.get("threadRef").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !seen.insert(thread_ref.to_string()) {
+                    continue;
+                }
+                threads.push(value);
+                if threads.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(threads)
     }
 
     /// P1: whether a thread is one of those still open, which a chapter may
@@ -3793,6 +3961,22 @@ impl NarrativeRepository {
             libsql_rusqlite::params![project_id, foreshadow_id],
             |row| Ok(ForeshadowAuthorityRecord { intent: row.get(0)?, status: row.get(1)?, plant_chapter_id: row.get(2)?, recover_window_end_chapter: row.get(3)?, secret_payload_ref: row.get(4)?, forbidden_reveal_before_chapter: row.get(5)?, source_authority: row.get(6)? }),
         ).optional().map_err(Into::into)
+    }
+
+    /// Whether any formal foreshadow already carries this intent, so a plan
+    /// loop that duplicates an audit-created foreshadow is not planted twice.
+    pub fn foreshadow_intent_exists(
+        connection: &Connection,
+        project_id: &str,
+        intent: &str,
+    ) -> Result<bool, NarrativeRepositoryError> {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM foreshadows WHERE project_id=?1 AND intent=?2)",
+                libsql_rusqlite::params![project_id, intent],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 
     /// Latest committed version of one artifact: its ref, plain JSON payload

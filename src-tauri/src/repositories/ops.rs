@@ -1804,14 +1804,19 @@ pub fn chapter_page(
     if !(1..=100).contains(&limit) {
         return Err(OpsError::InvalidPageRequest);
     }
-    let after = cursor.unwrap_or("");
+    // The cursor is the last chapter number already returned, so the page is
+    // ordered by the chapter number the author reads (newest first) instead of
+    // the opaque chapter id, whose ordering is arbitrary.
+    let after = cursor
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(i64::MAX);
     let total: i64 = connection.query_row(
         "SELECT COUNT(*) FROM chapters WHERE project_id=?1 AND volume_id=?2",
         libsql_rusqlite::params![project_id, volume_id],
         |row| row.get(0),
     )?;
     let mut statement = connection.prepare(
-        "SELECT chapter_id, chapter_no, title, status, word_count, final_version, updated_at FROM chapters WHERE project_id=?1 AND volume_id=?2 AND chapter_id>?3 ORDER BY chapter_id LIMIT ?4",
+        "SELECT chapter_id, chapter_no, title, status, word_count, final_version, updated_at FROM chapters WHERE project_id=?1 AND volume_id=?2 AND chapter_no<?3 ORDER BY chapter_no DESC, chapter_id DESC LIMIT ?4",
     )?;
     let rows = statement.query_map(
         libsql_rusqlite::params![project_id, volume_id, after, (limit + 1) as i64],
@@ -1837,7 +1842,7 @@ pub fn chapter_page(
     )?;
     let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
     let next_cursor = if rows.len() > limit {
-        Some(rows[limit - 1].0.clone())
+        Some(rows[limit - 1].1.to_string())
     } else {
         None
     };
@@ -2288,6 +2293,24 @@ pub fn subject_facts(
     Ok(rows)
 }
 
+/// How many final texts this chapter has had up to this one. A revision
+/// commits a fresh final artifact whose own version restarts at 1, so the
+/// number the author reads counts the chapter's texts, not artifact versions.
+fn final_version_ordinal(
+    connection: &Connection,
+    project_id: &str,
+    chapter_id: &str,
+    artifact_id: &str,
+    version: i64,
+) -> Result<i64, OpsError> {
+    let ordinal: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM artifacts f WHERE f.project_id=?1 AND f.artifact_type='FinalChapter' AND f.scope_level='CHAPTER' AND json_extract(f.scope_key,'$.chapterId')=?2 AND f.created_at<=(SELECT a.created_at FROM artifacts a WHERE a.project_id=?1 AND a.artifact_id=?3 AND a.version=?4)",
+        libsql_rusqlite::params![project_id, chapter_id, artifact_id, version],
+        |row| row.get(0),
+    )?;
+    Ok(ordinal.max(1))
+}
+
 /// Formal reader query for one chapter. It returns authority metadata and the
 /// body from the chapter's committed FinalChapter artifact when available.
 pub fn single_chapter(
@@ -2318,13 +2341,20 @@ pub fn single_chapter(
             .flatten(),
         _ => None,
     };
+    let version = match (artifact_id.as_deref(), version) {
+        (Some(artifact_id), Some(version)) => Some(format!(
+            "v{}",
+            final_version_ordinal(connection, project_id, &id, artifact_id, version)?
+        )),
+        (None, _) | (Some(_), None) => version.map(|value| format!("v{value}")),
+    };
     Ok(Some(json!({
         "id": id,
         "volumeId": volume_id,
         "number": ordinal,
         "title": title,
         "status": if status == "COMMITTED" { "official" } else { "producing" },
-        "version": version.map(|value| format!("v{value}")).unwrap_or_default(),
+        "version": version.unwrap_or_default(),
         "wordCount": word_count,
         "updatedAt": updated_at,
         "content": final_text.as_deref().map(chapter_paragraphs).unwrap_or_default(),

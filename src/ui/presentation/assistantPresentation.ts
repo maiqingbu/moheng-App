@@ -25,6 +25,7 @@ export interface AssistantPresentation {
   evidence: AssistantEvidenceItem[]
   /** 2026-11-27: the queries run for the answer, in plain words. */
   steps?: string[]
+  showVolumeClose?: boolean
 }
 
 /** 2026-11-27: the answer card's heading says how well the records back it. */
@@ -40,7 +41,7 @@ const STEP_LABELS: Record<string, string> = {
   query_context_manifest: '查当前章节上下文', query_story_premise: '查故事设定',
   search_project_text: '搜正文里的原句',
   diagnose_planning_constraints: '查规划限制', diagnose_knowledge_event: '核对人物知情是否有正文依据',
-  diagnose_canon_evidence: '核对事实是否有正文依据', query_project_meta: '查作品目标',
+  diagnose_canon_evidence: '核对事实是否有正文依据', query_project_meta: '查作品目标', query_work_memory: '查作品记忆',
 }
 
 function planSteps(session: SupportSessionProjection): string[] {
@@ -99,7 +100,7 @@ function recordValue(value: unknown): Record<string, unknown> {
 
 function evidenceRecords(value: unknown): Record<string, unknown>[] {
   const object = recordValue(value)
-  const items = Array.isArray(value) ? value : object.items
+  const items = Array.isArray(value) ? value : object.items ?? object.memories
   if (Array.isArray(items)) return items.map(recordValue).filter(item => Object.keys(item).length > 0)
   return Object.keys(object).length > 0 ? [object] : []
 }
@@ -113,6 +114,7 @@ function stringField(record: Record<string, unknown>, ...keys: string[]): string
 }
 
 function chapterSource(record: Record<string, unknown>): string | undefined {
+  if (typeof record.chapter === 'number' && Number.isFinite(record.chapter) && record.chapter > 0) return `第 ${record.chapter} 章`
   const chapter = stringField(record, 'chapterId', 'finalChapterId', 'fromChapterId', 'lastTouchedChapterId')
   const number = chapter?.match(/(?:chapter[:-]|第\s*)(\d+)/i)?.[1]
   return number ? `第 ${number} 章` : undefined
@@ -132,6 +134,12 @@ function evidenceRecord(capability: string, record: Record<string, unknown>): st
   if (capability === 'query_evidence') return '关联证据记录已查询'
   if (capability === 'query_events') return `章节事件${status ? `：${status}` : '已查询'}`
   if (capability === 'query_context_manifest') return '当前上下文清单已查询'
+  if (capability === 'query_work_memory') {
+    const state = record.established === true ? '正式记住' : '只出现过一次'
+    const subject = sanitizeAssistantText(stringField(record, 'subject'))
+    const detail = sanitizeAssistantText(stringField(record, 'detail', 'content'))
+    return `${state}${subject ? ` · ${subject}` : ''}${detail ? `：${detail}` : ''}`
+  }
   return '当前作品记录已查询'
 }
 
@@ -153,6 +161,7 @@ function evidenceDetail(capability: string, record: Record<string, unknown>): st
   if (capability === 'query_plan_route' || capability === 'diagnose_planning_constraints') return '当前卷规划已查询'
   if (capability === 'query_evidence') return '章节证据已查询'
   if (capability === 'query_events') return '章节事件已查询'
+  if (capability === 'query_work_memory') return '作品记忆已查询'
   return '已从当前作品记录中核对到这条依据。'
 }
 
@@ -174,17 +183,21 @@ function buildEvidence(session: SupportSessionProjection, cited?: Set<string>): 
           })
         : records.slice(0, 3)
     sources.forEach(record => {
-      const capability = typeof call?.capabilityId === 'string' ? call.capabilityId : 'project-record'
+      const capability = typeof call?.capabilityId === 'string'
+        ? call.capabilityId
+        : typeof entry.capabilityId === 'string' ? entry.capabilityId : 'project-record'
       const source = chapterSource(record) ?? (capability.includes('plan') ? '当前卷规划' : '当前作品记录')
       const recordedAt = stringField(record, 'recordedAt', 'storyTime', 'fromStoryTime', 'createdAt')
         ?? stringField(entry, 'finishedAt', 'startedAt')
       const rawStatus = stringField(record, 'epistemicState', 'state', 'status')
       rows.push({
-        label: `${capability === 'query_knowledge' ? '角色知识' : capability === 'query_continuity' ? '剧情线' : capability === 'query_evidence' ? '章节证据' : capability === 'query_events' ? '章节事件' : capability.includes('plan') ? '卷级规划' : '作品记录'}${rows.length + 1}`,
+        label: `${capability === 'query_knowledge' ? '角色知识' : capability === 'query_continuity' ? '剧情线' : capability === 'query_evidence' ? '章节证据' : capability === 'query_events' ? '章节事件' : capability === 'query_work_memory' ? '作品记忆' : capability.includes('plan') ? '卷级规划' : '作品记录'}${rows.length + 1}`,
         detail: evidenceDetail(capability, record),
         source,
         record: evidenceRecord(capability, record),
-        currentStatus: statusLabel(rawStatus),
+        currentStatus: capability === 'query_work_memory'
+          ? (record.established === true ? '正式记住' : '只出现过一次')
+          : statusLabel(rawStatus),
         related: topicLabel(capability),
         recordedAt,
       })
@@ -198,14 +211,18 @@ function topicLabel(capability: string): string {
   if (capability === 'query_continuity') return '相关剧情线'
   if (capability === 'query_plan_route' || capability === 'diagnose_planning_constraints') return '当前卷安排'
   if (capability === 'query_evidence' || capability === 'query_events') return '相关章节'
+  if (capability === 'query_work_memory') return '作品长期记忆'
   return '当前作品'
 }
 
 export function presentAssistantSession(session: SupportSessionProjection): AssistantPresentation {
   const finding = session.finding ?? {}
   const status = statusOf(finding)
-  // 2026-11-27: an answer the model wrote from the records, sentence by sentence.
-  if (session.answer?.planner === 'MODEL') {
+  const showVolumeClose = finding.diagnosisType === 'VOLUME_CLOSE'
+  // 2026-11-27: an answer written from the records, sentence by sentence.
+  // 2026-12-23: without a model, a memory question is also answered sentence by
+  // sentence directly from the returned work-memory records (LATER-03).
+  if (session.answer?.planner === 'MODEL' || session.answer?.planner === 'DETERMINISTIC') {
     const cited = new Set(session.answer.sentences.flatMap(sentence => sentence.sources))
     const evidence = buildEvidence(session, cited)
     const answer = sanitizeAssistantText(finding.claim) || '现有作品记录里查不到能回答这个问题的内容。'
@@ -220,18 +237,21 @@ export function presentAssistantSession(session: SupportSessionProjection): Assi
       ],
       evidence,
       steps: planSteps(session),
+      showVolumeClose,
     }
   }
   if (status === 'insufficient') {
+    const nextStep = showVolumeClose ? sanitizeAssistantText(finding.claim) : ''
     return {
-      answer: '现有记录不足以确认这件事，目前只能确认到已查询的范围。',
+      answer: nextStep || '现有记录不足以确认这件事，目前只能确认到已查询的范围。',
       status,
       sections: [
         { title: '当前情况', body: '现有记录不足以确认这件事。' },
         { title: '依据', body: '已查询范围内没有足够的完整证据。' },
-        { title: '建议', body: '可以补充相关章节或扩大查询范围，再重新确认。' },
+        { title: '建议', body: nextStep || '可以补充相关章节或扩大查询范围，再重新确认。' },
       ],
       evidence: [],
+      showVolumeClose,
     }
   }
 
@@ -254,5 +274,27 @@ export function presentAssistantSession(session: SupportSessionProjection): Assi
       { title: '建议', body: status === 'conflicting' ? '先处理记录冲突，再决定是否需要修改。' : '如果要改变正式故事事实，请先创建变更方案。' },
     ],
     evidence,
+    showVolumeClose,
   }
+}
+
+export function repairRiskLabel(value: unknown): string {
+  const key = String(value ?? '').trim().toUpperCase()
+  const labels: Record<string, string> = { LOW: '低风险', MEDIUM: '中风险', HIGH: '高风险', NONE: '无需改动' }
+  return labels[key] ?? '按当前记录评估'
+}
+
+export function draftValueText(value: unknown): string {
+  if (value == null) return '未提供'
+  if (typeof value === 'string') return value.trim() || '未提供'
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (Array.isArray(value)) {
+    const parts = value.map(draftValueText).filter(item => item && item !== '未提供')
+    return parts.join('；') || '未提供'
+  }
+  if (typeof value === 'object') {
+    const parts = Object.values(value as Record<string, unknown>).map(draftValueText).filter(item => item && item !== '未提供')
+    return parts.join('；') || '未提供'
+  }
+  return '未提供'
 }

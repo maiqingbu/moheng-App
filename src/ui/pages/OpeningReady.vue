@@ -5,6 +5,7 @@ import PageHeader from '../components/PageHeader.vue'
 import CommandFeedback from '../components/CommandFeedback.vue'
 import MetricCard from '../components/MetricCard.vue'
 import { useProjectStore } from '../stores/projectStore'
+import { productErrorMessage } from '../presentation/productLanguage'
 
 const store = useProjectStore()
 const router = useRouter()
@@ -18,7 +19,7 @@ const startInFlight = computed(() => ['submitting', 'accepted', 'processing'].in
 
 async function loadOpening() {
   loadError.value = ''
-  try { await store.loadOpeningReady(true) } catch { loadError.value = '暂时无法读取开篇状态，请重新读取后再操作。' }
+  try { await store.loadOpeningReady(true) } catch (cause) { loadError.value = productErrorMessage(cause, '暂时无法读取开篇状态，请重新读取后再操作。') }
 }
 onMounted(() => void loadOpening())
 

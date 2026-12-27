@@ -464,6 +464,15 @@ fn revision(state: &KernelState, project_id: &str) -> i64 {
 
 fn install_opening_fixture_gate_rules(state: &KernelState, project_id: &str) {
     let connection = state.manager.open(project_id, "", NOW).unwrap();
+    // S0-C: fixture prose has a plain ending; keep the legacy balanced policy
+    // so these opening/signing tests exercise their own contracts. Strict
+    // quality-policy behaviour lives in its dedicated tests.
+    connection
+        .execute(
+            "INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,'qualityPolicy','\"balanced\"',?2) ON CONFLICT(project_id,setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
+            libsql_rusqlite::params![project_id, NOW],
+        )
+        .unwrap();
     let has_policy =
         NarrativeRepository::canonical_project_head_ref(&connection, project_id, "GatePolicy")
             .unwrap()
@@ -3748,6 +3757,68 @@ fn b3b_signing_evaluation_runs_after_chapter_one_used_its_whole_run_quota() {
     );
 
     assert!(evaluation["result"]["modelRunId"].as_str().is_some());
+}
+
+#[test]
+fn priced_signing_evaluation_uses_the_selected_review_model() {
+    use ai_novel_production_system_core::model_cost::{ModelPricingCatalog, ModelPricingEntry};
+
+    struct PricedReviewGateway(B02Gateway);
+
+    impl ProductionModelGateway for PricedReviewGateway {
+        fn resolve_profile(&self) -> Result<ResolvedProviderProfile, String> {
+            self.0.resolve_profile()
+        }
+
+        fn resolve_step_profile(&self, capability: &str) -> Result<ResolvedProviderProfile, String> {
+            let mut profile = self.resolve_profile()?;
+            if capability == "OPENING_SIGNING_EVALUATION" {
+                profile.model = "priced-review-model".into();
+            }
+            Ok(profile)
+        }
+
+        fn model_pricing_catalog(&self, _now: &str) -> Result<ModelPricingCatalog, String> {
+            Ok(ModelPricingCatalog {
+                version: 1,
+                entries: vec![ModelPricingEntry {
+                    provider_id: self.resolve_profile()?.provider,
+                    model_id: "priced-review-model".into(),
+                    input_price_per_million_tokens: 1.0,
+                    output_price_per_million_tokens: 1.0,
+                    cached_input_price_per_million_tokens: None,
+                }],
+                ..ModelPricingCatalog::default()
+            })
+        }
+
+        fn invoke(&self, capability: &str, input: &Value) -> Result<ProductionModelResponse, String> {
+            self.0.invoke(capability, input)
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = KernelState::with_production_gateway(
+        AppPaths::new(temp.path()),
+        Arc::new(PricedReviewGateway(B02Gateway::new(true, "A"))),
+    );
+    let project_id = create_opening_project(&state);
+    commit_three_opening_chapters(&state, &project_id);
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    connection.execute(
+        "INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,'monthlyBudget','5',?2)",
+        [&project_id, NOW],
+    ).unwrap();
+    drop(connection);
+
+    command(&state, &project_id, "priced:signing", "opening_evaluate", json!({}));
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    let model: String = connection.query_row(
+        "SELECT model FROM model_runs WHERE capability='OPENING_SIGNING_EVALUATION' AND status='COMPLETED' ORDER BY rowid DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(model, "priced-review-model");
 }
 
 /// A real run (2026-10-19) compiled chapter 4 without a scope selection: the

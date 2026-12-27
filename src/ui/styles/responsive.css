@@ -7,7 +7,9 @@
   .launch-grid,.production-layout { grid-template-columns:1fr; }
 }
 @media (min-width: 821px) and (max-width: 1180px) {
-  .reader-tools { grid-column:2; }
+  /* The tools read as one band under the text; squeezing them into the
+     manuscript column made the version and export cards look broken. */
+  .reader-tools { grid-column:1 / -1; grid-template-columns:repeat(3,minmax(0,1fr)); }
 }
 @media (max-width: 820px) {
   .app-shell { display:block; }

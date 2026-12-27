@@ -4,6 +4,36 @@ use libsql_rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 pub(crate) const NARRATIVE_REVIEW_REQUIRED: &str = "B08_NARRATIVE_REVIEW_REQUIRED";
+pub(crate) const REVISION_FACT_DECISION: &str = "CHAPTER_REVISION_FACT_REVIEW";
+pub(crate) const REVISION_DECISION_STALE_REASON: &str =
+    "这条决定对应的正文已被更新的修订取代。请回当前稿核对剧情事实。";
+
+// Older projects can contain pending decisions whose source was already
+// replaced. Treat them as historical even before the next chapter revision.
+pub(crate) const OUTDATED_REVISION_DECISION: &str = "
+    decisions.decision_type='CHAPTER_REVISION_FACT_REVIEW'
+    AND decisions.outcome IN ('OPEN','PENDING')
+    AND CASE WHEN json_valid(decisions.payload_json) THEN
+        json_extract(decisions.payload_json,'$.chapterId') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM chapters c
+        JOIN canonical_heads h ON h.project_id=c.project_id
+            AND h.artifact_type='FinalChapter' AND h.scope_level='CHAPTER'
+            AND json_extract(h.scope_key,'$.chapterId')=c.chapter_id
+            AND h.artifact_id=c.final_artifact_id AND h.version=c.final_version
+        JOIN artifacts a ON a.project_id=h.project_id AND a.artifact_id=h.artifact_id
+            AND a.version=h.version AND a.payload_hash=h.payload_hash
+            AND a.artifact_type='FinalChapter' AND a.artifact_status='COMMITTED'
+        WHERE c.project_id=decisions.project_id AND c.status='COMMITTED'
+            AND c.chapter_id=json_extract(decisions.payload_json,'$.chapterId')
+            AND h.artifact_id=decisions.source_ref
+            AND h.artifact_id=json_extract(decisions.payload_json,'$.finalRef.artifactId')
+            AND h.version=json_extract(decisions.payload_json,'$.finalRef.version')
+            AND h.payload_hash=json_extract(decisions.payload_json,'$.finalRef.payloadHash')
+    ) ELSE 0 END";
+
+/// The source the reading page stamps on a note that rewrites a chapter. Kept
+/// in step with `READER_REVISION_REWRITE_SOURCE` in the reader flow.
+const REVISION_CHANGE_SOURCE: &str = "MANUSCRIPT_READER_REWRITE";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProductionRepositoryError {
@@ -16,6 +46,16 @@ pub enum ProductionRepositoryError {
 }
 
 pub struct ProductionRepository;
+
+/// One decision row, without the shape its owner gives the payload.
+pub struct DecisionRecord {
+    pub decision_type: String,
+    pub outcome: String,
+    pub reason: String,
+    pub source_ref: String,
+    pub payload: Value,
+    pub outdated_revision: bool,
+}
 
 type ProductionJobRow = (String, String, Option<String>, String, Option<String>);
 
@@ -150,7 +190,7 @@ fn b02_phase_label(phase: &str) -> &'static str {
         "READ_OPENING_CANON" => "读取三章事实",
         "SUMMARIZE_OPENING" => "汇总开篇状态",
         "EVALUATE_SIGNING" => "校验开篇评估",
-        "COMMIT_RECEIPT" => "提交正式签约回执",
+        "COMMIT_RECEIPT" => "提交正式签约结果",
         "GENERATE_BOOK_PLAN" => "生成正式总纲",
         "VALIDATE_CONSTRAINTS" => "校验约束",
         "COMMIT_BOOK_PLAN" => "提交正式版本",
@@ -172,8 +212,14 @@ fn b02_phase_steps_with_labels(phases: &[&str], current: Option<&str>, status: &
 }
 
 /// Model runs a chapter gets per allowance; also the size of a manual reset.
-/// Owner decision (2026-10-19): 16, since each chapter is now also reviewed
-/// and rewritten.
+/// WRITE-04 (2026-12-22): 32. The 16 set on 2026-10-19 was sized for a shorter
+/// chain. 2026-12-22 cost review: do not keep raising the default to mask
+/// control-chain waste. Plan horizon fitting removes the 2 extra plan calls,
+/// observation-only plan landing no longer calls a model, verify drops three
+/// chapters of unused prose, and prompts receive only the fields they read.
+/// Normal chapter: 1 plan call + 6–10 production calls; 16 leaves room for one
+/// real retry. Cancellation/failure is topped up by hand instead of raising
+/// the default for every chapter. The monthly cost guard still caps spend.
 pub const CHAPTER_RUN_ALLOWANCE: i64 = 16;
 
 impl ProductionRepository {
@@ -191,6 +237,66 @@ impl ProductionRepository {
             "SELECT EXISTS(SELECT 1 FROM model_runs WHERE project_id=?1 AND capability='PLAN_BOOK_DIRECTION')",
             [project_id], |row| row.get(0),
         )?)
+    }
+
+    /// One decision row, as the pending-revision confirmation reads it.
+    pub(crate) fn decision_record(
+        connection: &Connection,
+        project_id: &str,
+        decision_id: &str,
+    ) -> Result<Option<DecisionRecord>, ProductionRepositoryError> {
+        connection
+            .query_row(
+                &format!("SELECT decision_type,outcome,COALESCE(reason,''),COALESCE(source_ref,''),COALESCE(payload_json,'{{}}'),({OUTDATED_REVISION_DECISION}) FROM decisions WHERE project_id=?1 AND decision_id=?2"),
+                libsql_rusqlite::params![project_id, decision_id],
+                |row| {
+                    let payload: String = row.get(4)?;
+                    Ok(DecisionRecord {
+                        decision_type: row.get(0)?,
+                        outcome: row.get(1)?,
+                        reason: row.get(2)?,
+                        source_ref: row.get(3)?,
+                        payload: serde_json::from_str(&payload).unwrap_or_else(|_| json!({})),
+                        outdated_revision: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn superseded_revision_decisions(
+        connection: &Connection,
+        project_id: &str,
+        chapter_id: &str,
+    ) -> Result<Vec<crate::generated::types::DecisionUpdate>, ProductionRepositoryError> {
+        let mut statement = connection.prepare(
+            "SELECT decision_id,source_ref,payload_json FROM decisions
+             WHERE project_id=?1 AND decision_type=?2 AND outcome IN ('OPEN','PENDING')
+             AND CASE WHEN json_valid(payload_json)
+                 THEN json_extract(payload_json,'$.chapterId')=?3 ELSE 0 END
+             ORDER BY decision_id",
+        )?;
+        let rows = statement.query_map(
+            libsql_rusqlite::params![project_id, REVISION_FACT_DECISION, chapter_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+        )?;
+        rows.map(|row| {
+            let (decision_id, source_ref, raw) = row?;
+            let mut payload: crate::generated::types::DecisionUpdatePayloadJson =
+                serde_json::from_str(&raw)
+                    .map_err(|error| ProductionRepositoryError::Serialization(error.to_string()))?;
+            payload.insert("supersededByRevision".into(), json!(true));
+            Ok(crate::generated::types::DecisionUpdate {
+                decision_id,
+                decision_type: REVISION_FACT_DECISION.into(),
+                outcome: "CANCELLED".into(),
+                reason: Some(REVISION_DECISION_STALE_REASON.into()),
+                source_ref,
+                payload_json: Some(payload),
+            })
+        })
+        .collect()
     }
 
     /// Save the uncommitted text and pause its production attempt together.
@@ -459,7 +565,6 @@ impl ProductionRepository {
             "AUDIT",
             "GATE",
             "COMMIT",
-            "RECONCILE",
             "COMPLETED",
         ];
         let stage_order = stages.iter().position(|stage| *stage == current_stage);
@@ -523,10 +628,19 @@ impl ProductionRepository {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
+        // Batch 76: a completed job for an already committed chapter must not
+        // keep the page pointing at that chapter's plan once the next chapter
+        // is prepared and planned. Failures/running revisions still belong to
+        // the chapter that job targeted.
         let active_chapter_id = job
             .as_ref()
+            .filter(|(_, _, _, status, _)| status != "COMPLETED")
             .and_then(|(_, _, chapter, _, _)| chapter.clone())
-            .or_else(|| next_chapter.as_ref().map(|row| row.0.clone()));
+            .or_else(|| next_chapter.as_ref().map(|row| row.0.clone()))
+            .or_else(|| {
+                job.as_ref()
+                    .and_then(|(_, _, chapter, _, _)| chapter.clone())
+            });
         let plan_row: Option<(String, i64, String, Value)> = if let Some(chapter_id) =
             active_chapter_id.as_ref()
         {
@@ -575,8 +689,11 @@ impl ProductionRepository {
                 }
             })
             .unwrap_or("NO_PLAN");
-        let scoped_ref = |artifact_type: &str, canonical: bool| -> Option<Value> {
-            let chapter_id = active_chapter_id.as_ref()?;
+        let scoped_ref = |chapter_id: Option<&str>,
+                          artifact_type: &str,
+                          canonical: bool|
+         -> Option<Value> {
+            let chapter_id = chapter_id?;
             let sql = if canonical {
                 "SELECT json_object('artifactId',h.artifact_id,'version',h.version,'payloadHash',h.payload_hash) FROM canonical_heads h WHERE h.project_id=?1 AND h.artifact_type=?2 AND h.scope_level='CHAPTER' AND h.scope_key=?3"
             } else {
@@ -597,10 +714,18 @@ impl ProductionRepository {
                 .flatten()
                 .and_then(|raw| serde_json::from_str(&raw).ok())
         };
-        let candidate_ref = scoped_ref("ChapterCandidate", false);
-        let final_ref = scoped_ref("FinalChapter", true);
-        let quality_ref = scoped_ref("NarrativeQualityReport", false);
-        let taste_profile_ref = scoped_ref("NarrativeTasteProfile", false);
+        let displayed_chapter_id = active_chapter_id.as_deref();
+        let latest_job_chapter_id = job
+            .as_ref()
+            .and_then(|(_, _, chapter_id, _, _)| chapter_id.as_deref());
+        let candidate_ref = scoped_ref(displayed_chapter_id, "ChapterCandidate", false);
+        let final_ref = scoped_ref(
+            latest_job_chapter_id.or(displayed_chapter_id),
+            "FinalChapter",
+            true,
+        );
+        let quality_ref = scoped_ref(displayed_chapter_id, "NarrativeQualityReport", false);
+        let taste_profile_ref = scoped_ref(displayed_chapter_id, "NarrativeTasteProfile", false);
         let payload_for_ref = |reference: &Value| -> Option<Value> {
             let artifact_id = reference.get("artifactId").and_then(Value::as_str)?;
             let version = reference.get("version").and_then(Value::as_i64)?;
@@ -781,13 +906,24 @@ impl ProductionRepository {
                 "receiptHash":payload.and_then(|value| value.get("receiptHash")).cloned().unwrap_or_else(|| json!(reference.payload_hash))
             })
         });
+        // Whether the opening chapters changed after the receipt was evaluated.
+        // A failed receipt is kept as it is; this flag only tells the author the
+        // old conclusion no longer describes the text in hand.
+        let opening_changed = signing_payload.as_ref().is_some_and(|payload| {
+            !crate::repositories::narrative::NarrativeRepository::receipt_bound_opening_finals_are_current(
+                connection, project_id, payload,
+            )
+            .unwrap_or(false)
+        });
         let mut signing = json!({
             "status":signing_status,
+            "openingChanged":opening_changed,
             "verdict":if legacy_revise {json!("历史签约评估未通过（旧版 REVISE）。")} else {signing_payload.as_ref().and_then(|payload| payload.get("verdict")).cloned().unwrap_or_else(|| json!("等待三章正式提交后开始开篇评估。"))},
             "summary":signing_payload.as_ref().and_then(|payload| payload.get("summary")).cloned().unwrap_or_else(|| json!({})),
             "coreStatus":signing_payload.as_ref().and_then(|payload| payload.get("coreStatus")).cloned().unwrap_or(Value::Null),
             "itemResults":signing_payload.as_ref().and_then(|payload| payload.get("itemResults")).cloned().unwrap_or_else(|| json!([])),
             "platformMatrix":signing_payload.as_ref().and_then(|payload| payload.get("platformMatrix")).cloned().unwrap_or_else(|| json!([])),
+            "aiDetection":signing_payload.as_ref().and_then(|payload| payload.get("aiDetection")).cloned().unwrap_or(Value::Null),
             "confirmation":signing_payload.as_ref().and_then(|payload| payload.get("confirmation")).cloned().unwrap_or(Value::Null),
             "declarationPrompt":signing_payload.as_ref().and_then(|payload| payload.get("declarationPrompt")).cloned().unwrap_or(Value::Null),
             "evaluation":signing_evaluation,
@@ -796,6 +932,53 @@ impl ProductionRepository {
             "signingEvidenceRefs":signing_payload.as_ref().and_then(|payload| payload.get("signingEvidenceRefs")).cloned().unwrap_or_else(|| json!([])),
             "receipt":signing_receipt,
             "receiptRef":signing_ref.as_ref().map(|reference| json!({"artifactId":reference.artifact_id,"version":reference.version,"payloadHash":reference.payload_hash}))
+        });
+        // Live submission checklist and production metrics: the signing
+        // receipt only saw the opening three chapters, so the 20k-word
+        // submission threshold and the cost/first-pass readings are computed
+        // from the whole manuscript at read time.
+        let (committed_chapters, committed_words) = connection
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(word_count),0) FROM chapters WHERE project_id=?1 AND status='COMMITTED'",
+                [project_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+        let actual_cost_cents = connection
+            .query_row(
+                "SELECT COALESCE(SUM(cost_cents),0) FROM model_cost_ledger WHERE project_id=?1 AND cost_type='ACTUAL'",
+                [project_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let (receipt_total, receipt_first_pass) = connection
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN COALESCE(json_extract(p.payload_json,'$.craftSkills.proseReview.editsApplied'),0)=0 AND json_extract(p.payload_json,'$.craftSkills.proseReview.discarded') IS NULL AND COALESCE(json_array_length(json_extract(p.payload_json,'$.craftSkills.continuity.unresolved')),0)=0 THEN 1 ELSE 0 END),0)
+                 FROM canonical_heads h JOIN artifact_payloads p ON p.artifact_id=h.artifact_id AND p.version=h.version
+                 WHERE h.project_id=?1 AND h.artifact_type='ProductionReceipt' AND h.scope_level='CHAPTER'",
+                [project_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+        let first_pass_rate = if receipt_total > 0 {
+            round_ratio(receipt_first_pass, receipt_total)
+        } else {
+            0.0
+        };
+        signing["submissionChecklist"] =
+            submission_checklist_for(&signing, committed_chapters, committed_words);
+        let production_metrics = json!({
+            "actualCostCents": actual_cost_cents,
+            "committedChapters": committed_chapters,
+            "committedWords": committed_words,
+            "receiptChapters": receipt_total,
+            "firstPassChapters": receipt_first_pass,
+            "firstPassRate": first_pass_rate,
+            "firstPassDefinition":"正式提交回执中未发生改写丢弃、且连续性未决项为 0 的章节占比",
+            "advisory": true,
         });
         let book_plan_ref =
             crate::repositories::narrative::NarrativeRepository::canonical_project_head_ref(
@@ -917,23 +1100,77 @@ impl ProductionRepository {
             None
         };
         let job_status = job.as_ref().map(|(_, _, _, status, _)| status.clone());
+        // Which chapter the latest job belonged to. A failed revision of an
+        // earlier chapter must not read as the next chapter's failure.
+        let active_chapter_id = job
+            .as_ref()
+            .and_then(|(_, _, chapter_id, _, _)| chapter_id.clone());
+        let active_chapter_number = match active_chapter_id.as_deref() {
+            Some(chapter_id) => connection
+                .query_row(
+                    "SELECT chapter_no FROM chapters WHERE project_id=?1 AND chapter_id=?2",
+                    libsql_rusqlite::params![project_id, chapter_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?,
+            None => None,
+        };
+        let active_chapter_title = match active_chapter_id.as_deref() {
+            Some(chapter_id) => connection
+                .query_row(
+                    "SELECT title FROM chapters WHERE project_id=?1 AND chapter_id=?2",
+                    libsql_rusqlite::params![project_id, chapter_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?,
+            None => None,
+        };
+        // A revision spends the allowance of the chapter it rewrites, so the
+        // page must be able to offer that chapter's quota — not the next one's.
+        let active_chapter_quota = match active_chapter_id.as_deref() {
+            Some(chapter_id) => Self::chapter_quota(connection, project_id, chapter_id)?,
+            None => None,
+        };
+        // A revision is started from the reading page with the author's note.
+        // The note lives on the change request, so the production page can
+        // retry the same revision instead of writing the next chapter.
+        let active_revision: Option<(String, String)> = match active_chapter_id.as_deref() {
+            Some(chapter_id) => connection
+                .query_row(
+                    "SELECT change_request_id,COALESCE(json_extract(impact_seed_json,'$.requestedChange.description'),'') FROM change_requests WHERE project_id=?1 AND json_extract(impact_seed_json,'$.requestedChange.source')=?2 AND json_extract(impact_seed_json,'$.requestedChange.targetChapter.chapterId')=?3 ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                    libsql_rusqlite::params![project_id, REVISION_CHANGE_SOURCE, chapter_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?,
+            None => None,
+        };
         let job_error = job
             .as_ref()
             .and_then(|(_, _, _, _, error_code)| error_code.clone());
         let is_active = matches!(job_status.as_deref(), Some("RUNNING" | "WAITING_MODEL"));
-        let held_draft = Self::active_continuity_hold(connection, project_id)?
-            .map(|(held_job, _)| {
-                connection.query_row(
-                    "SELECT p.payload_json FROM artifacts a JOIN artifact_payloads p USING(artifact_id,version) WHERE a.project_id=?1 AND a.artifact_type='ChapterCandidate' AND a.artifact_status='CANDIDATE' AND json_extract(a.provenance_json,'$.jobId')=?2 AND json_extract(p.payload_json,'$.continuityReview.jobId')=?2 LIMIT 1",
-                    libsql_rusqlite::params![project_id, held_job], |row| row.get::<_, String>(0),
-                ).optional().map(|raw| raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .map(|draft| json!({"jobId":held_job,"body":draft["body"],"findings":draft["continuityReview"]["findings"]})))
-            }).transpose()?.flatten();
-        let quality_held = !is_active && held_draft.is_some();
+        // Batch 71: a chapter is also held for a hard fact, an established
+        // fact or corrupted output. The page reads whichever review stopped
+        // this job; otherwise it reported a stopped job with no draft, no
+        // findings and no way to continue.
+        let continuity_hold = Self::active_continuity_hold(connection, project_id)?;
+        let held_draft = match continuity_hold.as_ref() {
+            Some((held_job, chapter_id)) => {
+                Self::held_review_draft(connection, project_id, held_job, chapter_id)?
+            }
+            None => None,
+        };
+        // A hold without a readable draft still needs an exit: the previous
+        // attempt can be retried even when its saved text cannot be shown.
+        let review_held = !is_active && continuity_hold.is_some();
+        // The page must send this job back as `retryOfJobId`, or the start is
+        // refused with the same hold it is trying to clear.
+        let held_review = continuity_hold
+            .as_ref()
+            .map(|(held_job, chapter_id)| json!({"jobId":held_job,"chapterId":chapter_id}));
         let can_retry = (matches!(job_status.as_deref(), Some("FAILED" | "PAUSED"))
-            || quality_held)
+            || review_held)
             && final_ref.is_none();
-        let gate_status = if job_status.as_deref() == Some("FAILED") || quality_held {
+        let gate_status = if job_status.as_deref() == Some("FAILED") || review_held {
             "BLOCKED"
         } else if final_ref.is_some() {
             "PASS"
@@ -954,21 +1191,113 @@ impl ProductionRepository {
             production_cost_summary(connection, project_id, cost_chapter_id, runtime.2)?;
         let new_responsibilities = Self::latest_new_responsibilities(connection, project_id)?;
         let open_foreshadows = Self::open_foreshadows(connection, project_id)?;
-        Ok(json!({
+        let mut projection = json!({
             "timeline":timeline,"tasks":task,"artifacts":{"items":artifact_items,"nextCursor":null,"total":artifact_items.len()},
             "signing":signing,"bookPlan":book_plan,"gatePolicy":gate_policy,"projectPhase":runtime.5,"activeWork":{"label":if job_status.as_deref()==Some("FAILED") { "FAILED" } else { &current_stage },"detail":active_detail},
             "runtimeOperation":b02_operation.as_ref().map(|(job_id,kind,phase,status,error_code)| json!({"jobId":job_id,"kind":kind,"phase":phase,"status":status,"errorCode":error_code,"active":matches!(status.as_str(),"RUNNING"|"WAITING_MODEL")})),
-            "productionStage":current_stage,"jobStatus":job_status,"jobError":job_error,"isActive":is_active,"canRetry":can_retry,"lastStage":current_stage,"nextChapter":next_chapter_projection,"chapterPlan":plan_projection,
+            "productionStage":current_stage,"jobStatus":job_status,"jobError":job_error,"isActive":is_active,"canRetry":can_retry,"lastStage":current_stage,"activeChapterId":active_chapter_id,"activeChapterNumber":active_chapter_number,"activeChapterTitle":active_chapter_title,"activeChapterQuota":active_chapter_quota,"activeRevision":active_revision.as_ref().map(|(change_request_id,instruction)| json!({"changeRequestId":change_request_id,"instruction":instruction})),"nextChapter":next_chapter_projection,"chapterPlan":plan_projection,
             "triggeredContinuity":plan_projection.as_ref().and_then(|plan| plan.get("continuityActions")).cloned().unwrap_or_else(|| json!([])),
             "newResponsibilities":new_responsibilities,
             "openForeshadows":open_foreshadows,
-            "gate":{"status":gate_status,"reason":if quality_held {NARRATIVE_REVIEW_REQUIRED.into()} else if job_status.as_deref()==Some("FAILED") {job_error.clone().unwrap_or_else(|| "MODEL_TRANSPORT_FAILED".into())} else if stale_status=="PLAN_STALE" {"PLAN_STALE / RECOMPILE_REQUIRED".into()} else {"".into()}},
+            "gate":{"status":gate_status,"reason":if review_held {NARRATIVE_REVIEW_REQUIRED.into()} else if job_status.as_deref()==Some("FAILED") {job_error.clone().unwrap_or_else(|| "MODEL_TRANSPORT_FAILED".into())} else if stale_status=="PLAN_STALE" {"PLAN_STALE / RECOMPILE_REQUIRED".into()} else {"".into()}},
             "stale":{"status":stale_status,"reason":if stale_status=="PLAN_STALE" {"Relevant authority changed"} else {""}},"modelRuns":model_runs,"candidateRef":candidate_ref,"finalChapterRef":final_ref,"reconciliation":reconciliation,"repair":repair,
             "creativeSkills":creative_skills,"quality":quality,"tasteProfile":taste_profile,"heldDraft":held_draft,
             "readerDesire":quality.get("softAssessment").cloned().unwrap_or(Value::Null),
             "openingProgress":opening_progress,
             "costSummary":cost_summary,"committedChapters":runtime.1,"candidateChapters":runtime.3
-        }))
+        });
+        // Set after the literal: the projection's key count is already at the
+        // macro's recursion limit.
+        projection["heldReview"] = json!(held_review);
+        projection["productionMetrics"] = production_metrics;
+        Ok(projection)
+    }
+
+    /// Batch 71: the candidate a review stopped, read from whichever review
+    /// key stopped it. Only `continuityReview` used to be read, so a hard
+    /// fact, an established fact or a corrupted body left the page with a
+    /// stopped job, no draft, no findings and no way to continue. Batch 74:
+    /// the plan gate and the text-integrity gate stop chapters too.
+    fn held_review_draft(
+        connection: &Connection,
+        project_id: &str,
+        held_job: &str,
+        chapter_id: &str,
+    ) -> Result<Option<Value>, ProductionRepositoryError> {
+        let raw: Option<String> = connection
+            .query_row(
+                "SELECT p.payload_json FROM artifacts a JOIN artifact_payloads p USING(artifact_id,version) WHERE a.project_id=?1 AND a.artifact_type='ChapterCandidate' AND a.artifact_status='CANDIDATE' AND json_extract(a.provenance_json,'$.jobId')=?2 AND (json_extract(p.payload_json,'$.continuityReview.jobId')=?2 OR json_extract(p.payload_json,'$.hardFactReview.jobId')=?2 OR json_extract(p.payload_json,'$.establishedFactReview.jobId')=?2 OR json_extract(p.payload_json,'$.bodyIntegrity.jobId')=?2 OR json_extract(p.payload_json,'$.planReview.jobId')=?2 OR json_extract(p.payload_json,'$.textIntegrity.jobId')=?2 OR json_extract(p.payload_json,'$.qualityReview.jobId')=?2) ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1",
+                libsql_rusqlite::params![project_id, held_job],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        let Ok(draft) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(None);
+        };
+        let review = [
+            "continuityReview",
+            "hardFactReview",
+            "establishedFactReview",
+            "bodyIntegrity",
+            "planReview",
+            "textIntegrity",
+            "qualityReview",
+        ]
+        .into_iter()
+        .find(|key| draft.get(*key).is_some_and(|value| !value.is_null()));
+        // A quality hold keeps its report under qualityReview.report; flatten
+        // each finding's readable evidence so the held card shows why the
+        // chapter did not pass instead of an empty list.
+        let findings = if review == Some("qualityReview") {
+            json!(draft
+                .pointer("/qualityReview/report/findings")
+                .and_then(Value::as_array)
+                .map(|findings| {
+                    findings
+                        .iter()
+                        .map(|finding| {
+                            let problem = finding["evidence"]
+                                .as_array()
+                                .map(|evidence| {
+                                    evidence
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join("；")
+                                })
+                                .filter(|text| !text.is_empty())
+                                .unwrap_or_else(|| "这一项没有通过自动核对。".into());
+                            json!({
+                                "findingId":finding["findingId"],
+                                "dimension":finding["dimension"],
+                                "problem":problem,
+                                "quote":finding["quote"],
+                                "blocking":finding["blocking"],
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default())
+        } else {
+            review
+                .and_then(|key| draft.pointer(&format!("/{key}/findings")))
+                .cloned()
+                .unwrap_or_else(|| json!([]))
+        };
+        let quality_report = if review == Some("qualityReview") {
+            draft
+                .pointer("/qualityReview/report")
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        Ok(Some(json!({
+            "jobId":held_job,"chapterId":chapter_id,"review":review,
+            "body":draft["body"],"findings":findings,
+            "qualityReport":quality_report
+        })))
     }
 
     /// Owner decision 2026-11-03: the foreshadows still open, newest first,
@@ -1039,5 +1368,253 @@ impl ProductionRepository {
             })
             .collect::<Result<Vec<_>, ProductionRepositoryError>>()?;
         Ok(json!(items))
+    }
+}
+
+fn round_ratio(part: i64, total: i64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        ((part as f64 / total as f64) * 1000.0).round() / 1000.0
+    }
+}
+
+/// Per-platform submission checklist built from the signing verdict and the
+/// whole-manuscript word count. Advisory: it tells the author what is left
+/// before submitting to a platform, it does not block writing or signing.
+fn submission_checklist_for(
+    signing: &Value,
+    committed_chapters: i64,
+    committed_words: i64,
+) -> Value {
+    let core = signing
+        .get("coreStatus")
+        .and_then(Value::as_str)
+        .unwrap_or("NOT_VERIFIED");
+    let confirmed_platform = signing
+        .pointer("/confirmation/platformId")
+        .and_then(Value::as_str);
+    let matrix = signing
+        .get("platformMatrix")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut platforms = Vec::new();
+    for platform in matrix {
+        let platform_id = platform
+            .get("platformId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mainstream = platform
+            .get("mainstream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !mainstream && confirmed_platform != Some(platform_id) {
+            continue;
+        }
+        let fit = platform
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("NOT_VERIFIED");
+        let minimum = platform
+            .pointer("/submissionWords/minimum")
+            .and_then(Value::as_i64);
+        let mut items = Vec::new();
+        items.push(json!({
+            "id":"signing-core",
+            "label":"开篇签约评估通过",
+            "status":if core == "PASS" { "PASS" } else if core == "FAIL" { "FAIL" } else { "PENDING" },
+            "detail":match core { "PASS" => "开篇核心评估通过。", "FAIL" => "开篇核心评估未通过，先按回执修订。", _ => "开篇核心评估尚未完成或仍有待核验项。" },
+        }));
+        items.push(json!({
+            "id":"platform-fit",
+            "label":"题材与平台读者向匹配",
+            "status":if fit == "PASS" { "PASS" } else if fit == "FAIL" { "FAIL" } else { "PENDING" },
+            "detail":"按平台读者定位与通用内容禁区核验，不把创作方式作为判断条件。",
+        }));
+        let words_status = match minimum {
+            Some(limit) if committed_words < limit => "PENDING",
+            _ => "PASS",
+        };
+        let words_detail = match minimum {
+            Some(limit) if committed_words < limit => format!(
+                "已提交 {} 章共 {} 字，距约 {} 字首投门槛还差 {} 字。",
+                committed_chapters,
+                committed_words,
+                limit,
+                limit - committed_words
+            ),
+            Some(limit) => format!(
+                "已提交 {} 章共 {} 字，达到约 {} 字门槛。",
+                committed_chapters, committed_words, limit
+            ),
+            None => format!(
+                "已提交 {} 章共 {} 字；该平台档案没有硬性字数门槛。",
+                committed_chapters, committed_words
+            ),
+        };
+        items.push(json!({
+            "id":"submission-words",
+            "label":"达到平台首投字数",
+            "status":words_status,
+            "minimumWords":minimum,
+            "currentWords":committed_words,
+            "detail":words_detail,
+        }));
+        items.push(json!({
+            "id":"chapters-committed",
+            "label":"黄金三章已正式提交",
+            "status":if committed_chapters >= 3 { "PASS" } else { "PENDING" },
+            "detail":format!("已正式提交 {} 章。", committed_chapters),
+        }));
+        items.push(json!({
+            "id":"ai-declaration",
+            "label":"投稿前如实声明",
+            "status":"NOTICE",
+            "detail":"按平台要求如实声明创作工具使用情况；此提示不计入签约评分。",
+        }));
+        let ready = !items
+            .iter()
+            .any(|item| matches!(item["status"].as_str(), Some("PASS" | "NOTICE")) == false);
+        platforms.push(json!({
+            "platformId":platform_id,
+            "displayName":platform.get("displayName").cloned().unwrap_or(Value::Null),
+            "mainstream":mainstream,
+            "ready":ready,
+            "items":items,
+        }));
+    }
+    json!({
+        "advisory":true,
+        "committedChapters":committed_chapters,
+        "committedWords":committed_words,
+        "platforms":platforms,
+    })
+}
+
+#[cfg(test)]
+mod held_review_tests {
+    use super::*;
+
+    fn connection() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE artifacts(project_id TEXT,artifact_id TEXT,version INTEGER,
+                    artifact_type TEXT,artifact_status TEXT,provenance_json TEXT,created_at TEXT);
+                 CREATE TABLE artifact_payloads(artifact_id TEXT,version INTEGER,payload_json TEXT);",
+            )
+            .unwrap();
+        connection
+    }
+
+    fn candidate(connection: &Connection, review: &str, payload: Value) {
+        let job_id = format!("job:{review}");
+        connection
+            .execute(
+                "INSERT INTO artifacts VALUES('p',?1,1,'ChapterCandidate','CANDIDATE',?2,'2026-12-13T00:00:00Z')",
+                libsql_rusqlite::params![format!("art:{review}"), json!({"jobId":job_id}).to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO artifact_payloads VALUES(?1,1,?2)",
+                libsql_rusqlite::params![format!("art:{review}"), payload.to_string()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn batch71_every_review_that_stopped_a_chapter_hands_its_draft_back() {
+        let connection = connection();
+        for review in [
+            "continuityReview",
+            "hardFactReview",
+            "establishedFactReview",
+            "bodyIntegrity",
+            "planReview",
+            "textIntegrity",
+        ] {
+            let job_id = format!("job:{review}");
+            candidate(
+                &connection,
+                review,
+                json!({
+                    "body":"这一章的正文",
+                    review:{"jobId":job_id,"findings":[{"quote":"原文","problem":"问题"}]}
+                }),
+            );
+            let draft = ProductionRepository::held_review_draft(&connection, "p", &job_id, "chap:1")
+                .unwrap()
+                .unwrap_or_else(|| panic!("{review} must hand its draft back"));
+            assert_eq!(draft["review"], json!(review));
+            assert_eq!(draft["chapterId"], json!("chap:1"));
+            assert_eq!(draft["body"], json!("这一章的正文"));
+            assert_eq!(draft["findings"][0]["problem"], json!("问题"));
+        }
+    }
+
+    #[test]
+    fn batch71_a_draft_stopped_by_another_job_is_not_reported() {
+        let connection = connection();
+        candidate(
+            &connection,
+            "hardFactReview",
+            json!({"body":"别的任务的正文","hardFactReview":{"jobId":"job:other","findings":[]}}),
+        );
+        assert!(ProductionRepository::held_review_draft(
+            &connection,
+            "p",
+            "job:hardFactReview",
+            "chap:1"
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn submission_checklist_tracks_the_full_manuscript_word_threshold() {
+        let signing = json!({
+            "coreStatus":"PASS",
+            "platformMatrix":[
+                {"platformId":"FANQIE","displayName":"番茄小说","mainstream":true,"status":"PASS","submissionWords":{"minimum":20000,"current":6000,"distance":14000}},
+                {"platformId":"QIDIAN","displayName":"起点中文网","mainstream":true,"status":"PASS","submissionWords":{"minimum":null,"current":6000,"distance":null}},
+                {"platformId":"JJWXC","displayName":"晋江文学城（参考）","mainstream":false,"status":"NOT_VERIFIED","submissionWords":{"minimum":null,"current":6000,"distance":null}}
+            ]
+        });
+        let short = submission_checklist_for(&signing, 3, 6000);
+        let fanqie = short["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|platform| platform["platformId"] == "FANQIE")
+            .unwrap();
+        assert_eq!(fanqie["ready"], false);
+        let words = fanqie["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "submission-words")
+            .unwrap();
+        assert_eq!(words["status"], "PENDING");
+        assert_eq!(words["currentWords"], 6000);
+        assert!(words["detail"].as_str().unwrap().contains("还差 14000"));
+
+        let ready = submission_checklist_for(&signing, 8, 24000);
+        let fanqie = ready["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|platform| platform["platformId"] == "FANQIE")
+            .unwrap();
+        assert_eq!(fanqie["items"][2]["status"], "PASS");
+        // Reference-only platforms stay out of the checklist.
+        assert!(!ready["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|platform| platform["platformId"] == "JJWXC"));
+        // QIDIAN has no word gate but still needs the three opening chapters.
+        assert_eq!(ready["platforms"][1]["items"][2]["status"], "PASS");
     }
 }

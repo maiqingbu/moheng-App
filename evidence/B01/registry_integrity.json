@@ -7,12 +7,6 @@
       "write_owner": "M3A"
     },
     {
-      "authoritative_table": "arc_plan_index",
-      "authority_key": "arc_plan_index",
-      "projection_only": 1,
-      "write_owner": "M3A"
-    },
-    {
       "authoritative_table": "artifacts",
       "authority_key": "artifact",
       "projection_only": 0,
@@ -31,12 +25,6 @@
       "write_owner": "CommitService"
     },
     {
-      "authoritative_table": "artifact_schemas",
-      "authority_key": "artifact_schemas_registry",
-      "projection_only": 0,
-      "write_owner": "M3A"
-    },
-    {
       "authoritative_table": "backup_manifests",
       "authority_key": "backup_manifest",
       "projection_only": 0,
@@ -49,28 +37,10 @@
       "write_owner": "M1"
     },
     {
-      "authoritative_table": "book_health_projection",
-      "authority_key": "book_health_projection",
-      "projection_only": 1,
-      "write_owner": "M3C"
-    },
-    {
-      "authoritative_table": "book_plan_index",
-      "authority_key": "book_plan_index",
-      "projection_only": 1,
-      "write_owner": "M1"
-    },
-    {
       "authoritative_table": "budget_reservations",
       "authority_key": "budget_reservation",
       "projection_only": 0,
       "write_owner": "BudgetService"
-    },
-    {
-      "authoritative_table": "canon_aliases",
-      "authority_key": "canon_alias",
-      "projection_only": 0,
-      "write_owner": "M3B"
     },
     {
       "authoritative_table": "canon_entities",
@@ -133,24 +103,6 @@
       "write_owner": "M3A"
     },
     {
-      "authoritative_table": "chapter_index",
-      "authority_key": "chapter_index",
-      "projection_only": 1,
-      "write_owner": "SearchService"
-    },
-    {
-      "authoritative_table": "chapter_plan_index",
-      "authority_key": "chapter_plan_index",
-      "projection_only": 1,
-      "write_owner": "M3A"
-    },
-    {
-      "authoritative_table": "character_arc_states",
-      "authority_key": "character_arc_state",
-      "projection_only": 0,
-      "write_owner": "M3B"
-    },
-    {
       "authoritative_table": "commands",
       "authority_key": "command",
       "projection_only": 0,
@@ -187,20 +139,8 @@
       "write_owner": "CommitService"
     },
     {
-      "authoritative_table": "entity_index",
-      "authority_key": "entity_index",
-      "projection_only": 1,
-      "write_owner": "SearchService"
-    },
-    {
       "authoritative_table": "foreshadows",
       "authority_key": "foreshadow",
-      "projection_only": 0,
-      "write_owner": "M3B"
-    },
-    {
-      "authoritative_table": "foreshadow_windows",
-      "authority_key": "foreshadow_window",
       "projection_only": 0,
       "write_owner": "M3B"
     },
@@ -313,20 +253,8 @@
       "write_owner": "M3B"
     },
     {
-      "authoritative_table": "narrative_taste_profile_index",
-      "authority_key": "narrative_taste_profile",
-      "projection_only": 1,
-      "write_owner": "M3C"
-    },
-    {
       "authoritative_table": "narrative_obligations",
       "authority_key": "obligation",
-      "projection_only": 0,
-      "write_owner": "M3B"
-    },
-    {
-      "authoritative_table": "obligation_dependencies",
-      "authority_key": "obligation_dependency",
       "projection_only": 0,
       "write_owner": "M3B"
     },
@@ -355,12 +283,6 @@
       "write_owner": "ProductionSupervisor"
     },
     {
-      "authoritative_table": "production_timeline_projection",
-      "authority_key": "production_timeline_projection",
-      "projection_only": 1,
-      "write_owner": "ProductionSupervisor"
-    },
-    {
       "authoritative_table": "project_meta",
       "authority_key": "project",
       "projection_only": 0,
@@ -385,12 +307,6 @@
       "write_owner": "ProjectManager"
     },
     {
-      "authoritative_table": "prompt_registry",
-      "authority_key": "prompt_registry",
-      "projection_only": 0,
-      "write_owner": "ProductionSupervisor"
-    },
-    {
       "authoritative_table": "quality_trend_projection",
       "authority_key": "quality_vector",
       "projection_only": 1,
@@ -403,34 +319,10 @@
       "write_owner": "M3B"
     },
     {
-      "authoritative_table": "reader_desire_events",
-      "authority_key": "reader_desire_event",
-      "projection_only": 0,
-      "write_owner": "M3B"
-    },
-    {
-      "authoritative_table": "reader_desire_evidence",
-      "authority_key": "reader_desire_evidence",
-      "projection_only": 0,
-      "write_owner": "M3B"
-    },
-    {
-      "authoritative_table": "reader_desire_health_projection",
-      "authority_key": "reader_desire_health_projection",
-      "projection_only": 1,
-      "write_owner": "M3C"
-    },
-    {
       "authoritative_table": "retcon_plans",
       "authority_key": "retcon_plan",
       "projection_only": 0,
       "write_owner": "M4A"
-    },
-    {
-      "authoritative_table": "retention_policies",
-      "authority_key": "retention",
-      "projection_only": 0,
-      "write_owner": "MaintenanceService"
     },
     {
       "authoritative_table": "search_documents",
@@ -469,12 +361,6 @@
       "write_owner": "M3A"
     },
     {
-      "authoritative_table": "volume_health_projection",
-      "authority_key": "volume_health_projection",
-      "projection_only": 1,
-      "write_owner": "M3C"
-    },
-    {
       "authoritative_table": "volume_plan_index",
       "authority_key": "volume_plan_index",
       "projection_only": 1,
@@ -497,12 +383,6 @@
   "missing_registered_tables": [],
   "table_family_registry": [
     {
-      "authority_key": "arc_plan_index",
-      "family": "planning_projection",
-      "retention_class": "POLICY",
-      "table_name": "arc_plan_index"
-    },
-    {
       "authority_key": "arc",
       "family": "structural",
       "retention_class": "PERMANENT",
@@ -519,12 +399,6 @@
       "family": "artifact",
       "retention_class": "POLICY",
       "table_name": "artifact_payloads"
-    },
-    {
-      "authority_key": "artifact_schemas_registry",
-      "family": "artifact",
-      "retention_class": "PERMANENT",
-      "table_name": "artifact_schemas"
     },
     {
       "authority_key": "artifact",
@@ -545,18 +419,6 @@
       "table_name": "backup_manifests"
     },
     {
-      "authority_key": "book_health_projection",
-      "family": "health_projection",
-      "retention_class": "POLICY",
-      "table_name": "book_health_projection"
-    },
-    {
-      "authority_key": "book_plan_index",
-      "family": "planning_projection",
-      "retention_class": "POLICY",
-      "table_name": "book_plan_index"
-    },
-    {
       "authority_key": "book",
       "family": "structural",
       "retention_class": "PERMANENT",
@@ -567,12 +429,6 @@
       "family": "runtime_policy",
       "retention_class": "AUDIT",
       "table_name": "budget_reservations"
-    },
-    {
-      "authority_key": "canon_alias",
-      "family": "canon",
-      "retention_class": "PERMANENT",
-      "table_name": "canon_aliases"
     },
     {
       "authority_key": "canon_entity",
@@ -629,18 +485,6 @@
       "table_name": "change_requests"
     },
     {
-      "authority_key": "chapter_index",
-      "family": "search_projection",
-      "retention_class": "POLICY",
-      "table_name": "chapter_index"
-    },
-    {
-      "authority_key": "chapter_plan_index",
-      "family": "planning_projection",
-      "retention_class": "POLICY",
-      "table_name": "chapter_plan_index"
-    },
-    {
       "authority_key": "production_budget",
       "family": "runtime_policy",
       "retention_class": "AUDIT",
@@ -651,12 +495,6 @@
       "family": "structural",
       "retention_class": "PERMANENT",
       "table_name": "chapters"
-    },
-    {
-      "authority_key": "character_arc_state",
-      "family": "narrative_control",
-      "retention_class": "PERMANENT",
-      "table_name": "character_arc_states"
     },
     {
       "authority_key": "command",
@@ -693,18 +531,6 @@
       "family": "receipt",
       "retention_class": "PERMANENT",
       "table_name": "domain_receipts"
-    },
-    {
-      "authority_key": "entity_index",
-      "family": "search_projection",
-      "retention_class": "POLICY",
-      "table_name": "entity_index"
-    },
-    {
-      "authority_key": "foreshadow_window",
-      "family": "narrative_control",
-      "retention_class": "PERMANENT",
-      "table_name": "foreshadow_windows"
     },
     {
       "authority_key": "foreshadow",
@@ -851,18 +677,6 @@
       "table_name": "narrative_obligations"
     },
     {
-      "authority_key": "narrative_taste_profile",
-      "family": "quality_evidence",
-      "retention_class": "POLICY",
-      "table_name": "narrative_taste_profile_index"
-    },
-    {
-      "authority_key": "obligation_dependency",
-      "family": "narrative_control",
-      "retention_class": "PERMANENT",
-      "table_name": "obligation_dependencies"
-    },
-    {
       "authority_key": "obligation_evidence",
       "family": "narrative_control",
       "retention_class": "PERMANENT",
@@ -879,12 +693,6 @@
       "family": "runtime",
       "retention_class": "AUDIT",
       "table_name": "production_events"
-    },
-    {
-      "authority_key": "production_timeline_projection",
-      "family": "production_projection",
-      "retention_class": "POLICY",
-      "table_name": "production_timeline_projection"
     },
     {
       "authority_key": "project_command_receipt",
@@ -911,34 +719,10 @@
       "table_name": "project_settings"
     },
     {
-      "authority_key": "prompt_registry",
-      "family": "runtime_policy",
-      "retention_class": "AUDIT",
-      "table_name": "prompt_registry"
-    },
-    {
       "authority_key": "quality_vector",
       "family": "quality_evidence",
       "retention_class": "POLICY",
       "table_name": "quality_trend_projection"
-    },
-    {
-      "authority_key": "reader_desire_event",
-      "family": "narrative_control",
-      "retention_class": "PERMANENT",
-      "table_name": "reader_desire_events"
-    },
-    {
-      "authority_key": "reader_desire_evidence",
-      "family": "narrative_control",
-      "retention_class": "PERMANENT",
-      "table_name": "reader_desire_evidence"
-    },
-    {
-      "authority_key": "reader_desire_health_projection",
-      "family": "health_projection",
-      "retention_class": "POLICY",
-      "table_name": "reader_desire_health_projection"
     },
     {
       "authority_key": "reader_desire",
@@ -951,12 +735,6 @@
       "family": "change",
       "retention_class": "PERMANENT",
       "table_name": "retcon_plans"
-    },
-    {
-      "authority_key": "retention",
-      "family": "maintenance",
-      "retention_class": "PERMANENT",
-      "table_name": "retention_policies"
     },
     {
       "authority_key": "search_documents",
@@ -993,12 +771,6 @@
       "family": "planning_audit",
       "retention_class": "AUDIT",
       "table_name": "volume_handoffs"
-    },
-    {
-      "authority_key": "volume_health_projection",
-      "family": "health_projection",
-      "retention_class": "POLICY",
-      "table_name": "volume_health_projection"
     },
     {
       "authority_key": "volume_plan_index",

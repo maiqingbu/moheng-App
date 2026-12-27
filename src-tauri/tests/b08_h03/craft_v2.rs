@@ -71,6 +71,10 @@ fn good_plan() -> Value {
 }
 
 impl ProductionModelGateway for CraftGateway {
+    fn allows_derived_story_bible(&self) -> bool {
+        false
+    }
+
     fn enforces_chapter_length(&self) -> bool {
         true
     }
@@ -187,10 +191,29 @@ fn produce(
     String,
     Result<Value, String>,
 ) {
+    produce_with_policy(gateway, project_id, "balanced")
+}
+
+fn produce_with_policy(
+    gateway: Arc<CraftGateway>,
+    project_id: &str,
+    quality_policy: &str,
+) -> (
+    tempfile::TempDir,
+    KernelState,
+    String,
+    Result<Value, String>,
+) {
     let temp = tempfile::tempdir().unwrap();
     let state = KernelState::with_production_gateway(AppPaths::new(temp.path()), gateway);
     let connection = state.manager.create(project_id, "Craft v2", NOW).unwrap();
     let chapter_id = seed_chapter_and_gate(&connection, project_id);
+    connection
+        .execute(
+            "INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,'qualityPolicy',?2,?3) ON CONFLICT(project_id,setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
+            libsql_rusqlite::params![project_id, json!(quality_policy).to_string(), NOW],
+        )
+        .unwrap();
     drop(connection);
     let result = execute_command_impl(
         &state,
@@ -251,7 +274,7 @@ fn craft_v2_guidance_reaches_the_planner_and_the_writer() {
 fn craft_v2_plan_without_a_role_is_replanned_once_with_the_reason() {
     let no_role = json!({"sceneExecution":good_plan()["sceneExecution"].clone()});
     let gateway = Arc::new(CraftGateway::new(vec![no_role, good_plan()], &[2500]));
-    let (_temp, _state, _chapter_id, result) = produce(gateway.clone(), "p-craft-replan");
+    let (_temp, state, _chapter_id, result) = produce(gateway.clone(), "p-craft-replan");
     result.unwrap();
     let plans = gateway.inputs("PLAN_STRATEGY");
     assert_eq!(plans.len(), 2);
@@ -260,6 +283,40 @@ fn craft_v2_plan_without_a_role_is_replanned_once_with_the_reason() {
         plans[1]["planFeedback"]["rejectedFor"],
         "B08_PLAN_ROLE_INVALID"
     );
+    // 2026-12-27 S0-B (A-07): the rejected first draft and its reasons are
+    // recorded in production_events, not only in the next prompt.
+    let events = state
+        .manager
+        .with_read_connection("p-craft-replan", NOW, |connection| {
+            let mut statement = connection
+                .prepare("SELECT payload_json FROM production_events WHERE event_type='PLAN_ROUND_REJECTED' ORDER BY rowid")
+                .map_err(|error| {
+                    ai_novel_production_system_core::project_db::ManagerError::ProjectCommand(
+                        error.to_string(),
+                    )
+                })?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| {
+                    ai_novel_production_system_core::project_db::ManagerError::ProjectCommand(
+                        error.to_string(),
+                    )
+                })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|error| {
+                ai_novel_production_system_core::project_db::ManagerError::ProjectCommand(
+                    error.to_string(),
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event: Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(event["round"], 1);
+    assert_eq!(event["rejectedFor"], "B08_PLAN_ROLE_INVALID");
+    assert_eq!(event["chapterId"], _chapter_id);
+    assert_eq!(event["capability"], "PLAN_STRATEGY");
+    assert!(event["instruction"].is_string(), "{event}");
+    assert_eq!(event["planDigest"].as_str().map(str::len), Some(64));
 }
 
 #[test]
@@ -1003,6 +1060,59 @@ fn craft_v2_rule_findings_go_to_the_rewrite_with_the_review() {
         .as_array()
         .unwrap()
         .contains(&json!("word_repetition")));
+}
+
+#[test]
+fn owner_20261227_strict_policy_holds_a_weak_ending_and_keeps_a_readable_report() {
+    let gateway = Arc::new(CraftGateway::new(vec![good_plan()], &[2500]));
+    let project_id = "p-craft-strict-quality";
+    let (_temp, state, chapter_id, result) = produce_with_policy(gateway, project_id, "strict");
+    let error = result.unwrap_err();
+    assert!(error.starts_with("B08_QUALITY_NOT_PASS:"), "{error}");
+    let center = ai_novel_production_system_core::commands::query_production_center_impl(
+        &state,
+        json!({"projectId":project_id}),
+    )
+    .unwrap();
+    let held = &center["heldDraft"];
+    assert_eq!(held["review"], "qualityReview");
+    let report = &held["qualityReport"];
+    assert_eq!(report["qualityPolicy"], "strict");
+    assert_eq!(report["verdict"], "REVIEW");
+    assert_eq!(report["policy"]["softGate"], "HOLD");
+    let soft_reason = report["verdictReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|reason| reason["code"] == "SOFT_WEAK_ENDING_HOOK")
+        .expect("weak ending hook reason");
+    assert_eq!(soft_reason["blocking"], true);
+    assert!(soft_reason["evidence"]
+        .as_str()
+        .unwrap()
+        .contains("结尾钩子偏弱"));
+    let findings = report["findings"].as_array().unwrap();
+    assert!(findings
+        .iter()
+        .any(|finding| finding["findingId"] == "quality:ending_hook"
+            && finding["blocking"] == true
+            && finding["policyAction"] == "HOLD"));
+    assert!(held["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|finding| finding["problem"]
+            .as_str()
+            .is_some_and(|problem| problem.contains("结尾停在"))));
+    let connection = state.manager.open(project_id, "Craft v2", NOW).unwrap();
+    let committed = connection
+        .query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE project_id=?1 AND artifact_type='FinalChapter' AND scope_key=?2",
+            libsql_rusqlite::params![project_id, json!({"chapterId":chapter_id}).to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(committed, 0);
 }
 
 #[test]

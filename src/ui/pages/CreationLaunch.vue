@@ -6,6 +6,7 @@ import BaseModal from '../components/BaseModal.vue'
 import CommandFeedback from '../components/CommandFeedback.vue'
 import { useProjectLibraryStore } from '../stores/projectLibraryStore'
 import { PLATFORM_CHAPTER_TARGETS } from '../presentation/chapterLength'
+import { sanitizeProductText } from '../presentation/productLanguage'
 
 const router = useRouter()
 const store = useProjectLibraryStore()
@@ -20,12 +21,17 @@ const selectedMarket = ref('')
 const marketSource = ref('')
 const marketMaterial = ref('')
 const showMarket = ref(false)
+const autoStartNow = ref(true)
+const autoTarget = ref('')
+const autoHandoff = ref(true)
+const autoConfigError = ref('')
 const createKey = 'project-create'
 
 const marketDiscovery = computed(() => store.market)
 const market = computed(() => store.market.opportunities)
 onMounted(() => store.loadMarket())
 const platforms = PLATFORM_CHAPTER_TARGETS
+const marketKindLabel = (value: unknown) => sanitizeProductText(value, '市场方向')
 const tags = ['武侠','悬疑','成长','志怪','群像','复仇','轻喜','慢热']
 const createState = computed(()=>store.commandState(createKey))
 const createInFlight = computed(() => ['submitting','accepted','processing'].includes(createState.value.status))
@@ -47,11 +53,27 @@ function marketMetric(value: number | null) {
 }
 
 function marketDate(value: unknown) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return new Date(value).toLocaleDateString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric' })
+  }
   const raw = typeof value === 'string' ? value.trim() : ''
   const parsed = Date.parse(raw)
   return Number.isFinite(parsed)
     ? new Date(parsed).toLocaleDateString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric' })
     : raw
+}
+
+function marketSourceDigest() {
+  const selected = selectedMarketItem.value
+  if (selected && ['READY', 'PARTIAL'].includes(marketDiscovery.value.status)
+    && selected.metricsBasis === 'OFFICIAL_PUBLICATION_SAMPLE' && selected.stale !== true) {
+    return selected.sourceDigest ?? marketDiscovery.value.source?.digest ?? null
+  }
+  return selected?.sourceDigest ?? marketDiscovery.value.source?.digest ?? null
+}
+
+function marketCollectedAt() {
+  return selectedMarketItem.value?.collectedAtEpochMs ?? selectedMarketItem.value?.collectedAt
 }
 
 function marketConfidence(value: number | null) {
@@ -70,17 +92,46 @@ function canCreateFromMarket() {
 
 const selectedMarketItem = computed(() => market.value.find(item => item.id === selectedMarket.value) ?? null)
 
+function validateAutoConfig() {
+  if (mode.value !== 'AUTO' || !autoStartNow.value) {
+    autoConfigError.value = ''
+    return true
+  }
+  const trimmed = autoTarget.value.trim()
+  if (!trimmed) {
+    autoConfigError.value = ''
+    return true
+  }
+  const num = Number(trimmed)
+  if (!Number.isInteger(num) || num < 1 || num > 999) {
+    autoConfigError.value = '目标章数请填写 1 以上的整数，留空表示按分卷一直写。'
+    return false
+  }
+  autoConfigError.value = ''
+  return true
+}
+
+function routeAfterCreate(projectId: string) {
+  if (mode.value === 'AUTO' && autoStartNow.value) {
+    const query: Record<string, string> = { autostart: '1', autoHandoff: autoHandoff.value ? '1' : '0' }
+    const trimmed = autoTarget.value.trim()
+    if (trimmed) query.targetChapters = trimmed
+    return { path: `/projects/${projectId}/production`, query }
+  }
+  return { path: `/projects/${projectId}/directions`, query: { generate: '1' } }
+}
+
 async function createFromIdea(){
-  if (!canCreateFromIdea.value) return
+  if (!canCreateFromIdea.value || !validateAutoConfig()) return
   try {
     const receipt = await store.runCommand(createKey,{type:'project_create_from_idea',payload:{title:projectTitle.value,idea:idea.value,mode:mode.value,platform:platform.value,length:length.value,forbidden:forbidden.value,tags:selectedTags.value}})
-    if (receipt.finalStatus==='committed' && receipt.projectId) router.push(`/projects/${receipt.projectId}/directions?generate=1`)
+    if (receipt.finalStatus==='committed' && receipt.projectId) router.push(routeAfterCreate(receipt.projectId))
   } catch (error) {
     console.error('[project-entry] project creation failed', error)
   }
 }
 async function createFromMarket(){
-  if (createInFlight.value || !canCreateFromMarket()) return
+  if (createInFlight.value || !canCreateFromMarket() || !validateAutoConfig()) return
   const selected = market.value.find(item => item.id === selectedMarket.value)
   const useOfficialSource = selected
     && ['READY', 'PARTIAL'].includes(marketDiscovery.value.status)
@@ -96,13 +147,15 @@ async function createFromMarket(){
   }
   if (useOfficialSource && selected) {
     payload.marketOpportunityId = selected.id
+    const digest = marketSourceDigest()
+    if (digest) payload.marketSourceDigest = digest
   } else {
     payload.marketSource = marketSource.value.trim()
     payload.marketMaterial = marketMaterial.value.trim()
   }
   try {
     const receipt = await store.runCommand(createKey,{type:'project_create_from_market',payload})
-    if (receipt.finalStatus==='committed' && receipt.projectId) { showMarket.value=false; router.push(`/projects/${receipt.projectId}/directions?generate=1`) }
+    if (receipt.finalStatus==='committed' && receipt.projectId) { showMarket.value=false; router.push(routeAfterCreate(receipt.projectId)) }
   } catch {
     // CommandFeedback keeps the typed provider failure visible in the modal.
   }
@@ -142,7 +195,16 @@ async function createFromMarket(){
           <div class="field">
             <span class="field-label">创作模式</span>
             <div class="segmented"><button :class="{active:mode==='AUTO'}" @click="mode='AUTO'">全自动</button><button :class="{active:mode==='DIRECTOR'}" @click="mode='DIRECTOR'">导演模式</button></div>
-            <span class="help">全自动模式会尽量减少询问；导演模式只在关键选择点请求你的决定。</span>
+            <span class="help">全自动模式会减少询问：自动采用系统推荐的故事方向，并自动确认写作中的常规提醒；导演模式会在关键选择点保留给你决定。</span>
+          </div>
+          <div v-if="mode==='AUTO'" class="auto-launch-config" style="display:grid;gap:12px">
+            <label class="field"><span class="field-label">创建后自动开始写作</span><span class="help"><input v-model="autoStartNow" type="checkbox" /> 创建完成后直接进入写作页开始自动创作，不用再点开始</span></label>
+            <div v-if="autoStartNow" class="setting-grid">
+              <label class="field"><span class="field-label">目标章数（留空表示按分卷一直写）</span><input v-model="autoTarget" class="input" type="number" min="1" step="1" placeholder="例如 10" /></label>
+              <label class="field"><span class="field-label">写满本卷后</span><span class="help"><input v-model="autoHandoff" type="checkbox" /> 自动交接下一卷继续写</span></label>
+            </div>
+            <p v-if="autoConfigError" class="banner warning" role="alert">{{ autoConfigError }}</p>
+            <span class="help">预算上限、暂停、继续和每一步花费可以在写作页的“自动创作”里查看和调整。</span>
           </div>
           <div class="setting-grid">
             <label class="field"><span class="field-label">目标平台（必选）</span><select v-model="platform" class="select"><option value="" disabled>请选择目标平台</option><option v-for="p in platforms" :key="p.name" :value="p.name">{{ p.name }}（每章约 {{ p.target }} 字）</option></select><span class="help">每章字数按平台目标上下浮动 10%。</span></label>
@@ -167,7 +229,7 @@ async function createFromMarket(){
       <div v-else-if="marketDiscovery.status==='PARTIAL'" class="banner warning"><div><div class="banner-title">市场资料部分可用</div><div class="banner-copy">平台规则来源索引暂不可用，机会样本不包含平台规则结论。</div></div></div>
       <div v-if="market.length" class="market-grid">
         <article v-for="item in market" :key="item.id" class="market-card" :class="{selected:selectedMarket===item.id}">
-          <div style="display:flex;justify-content:space-between;gap:8px"><span class="badge info">{{ item.kind }}</span><span class="muted" style="font-size:10px">样本 {{ item.sampleCount ?? marketDiscovery.source?.sampleCount ?? 0 }}</span></div>
+          <div style="display:flex;justify-content:space-between;gap:8px"><span class="badge info">{{ marketKindLabel(item.kind) }}</span><span class="muted" style="font-size:10px">样本 {{ item.sampleCount ?? marketDiscovery.source?.sampleCount ?? 0 }}</span></div>
           <h3>{{ item.title }}</h3><div class="market-meta">{{ item.platform }} · {{ item.direction }}</div>
           <div class="score-grid"><div class="score"><b>{{ marketMetric(item.demand) }}</b><span>需求</span></div><div class="score"><b>{{ marketMetric(item.growth) }}</b><span>增长</span></div><div class="score"><b>{{ marketMetric(item.originalitySpace) }}</b><span>原创空间</span></div></div>
           <p class="muted" style="font-size:12px;min-height:58px">{{ item.recommendWhy }}</p>
@@ -178,7 +240,7 @@ async function createFromMarket(){
       <div v-else-if="store.marketLoading" class="empty">正在读取官方公开市场来源…</div>
       <div v-else-if="marketDiscovery.status==='DEMO_ONLY'" class="empty">当前显示的是浏览器演示数据，不会进入正式作品来源链。</div>
       <div v-else class="empty">尚无可用官方展示样本。你可以在“查看来源与手动资料”中提供自己有权使用的观察资料。</div>
-      <div v-if="selectedMarketItem" class="banner info" style="margin-top:12px"><div><div class="banner-title">已选作立项参考</div><div class="banner-copy">正式提交时系统会重新验证来源并记录快照；这项选择不会直接改写作品事实或故事方向。</div></div></div>
+      <div v-if="selectedMarketItem" class="banner info" style="margin-top:12px"><div><div class="banner-title">已选作立项参考：{{ selectedMarketItem.title }}</div><div class="banner-copy">来源：{{ selectedMarketItem.source }} · 观察时间 {{ marketDate(marketCollectedAt()) }}。正式提交时系统会重新验证来源并记录快照；这项选择不会直接改写作品事实或故事方向。</div></div></div>
     </section>
 
     <BaseModal :open="showMarket" title="市场机会分析" subtitle="来源、日期与置信度都必须可追溯；低置信度数据不会冒充确定结论。" @close="showMarket=false">
@@ -189,7 +251,7 @@ async function createFromMarket(){
         <div v-if="marketDiscovery.policyReferences.length" class="card pad"><strong>官方规则来源索引</strong><div v-for="reference in marketDiscovery.policyReferences" :key="reference.url" class="muted" style="margin-top:6px"><a :href="reference.url" target="_blank" rel="noreferrer">{{ reference.title }}</a><span v-if="reference.publishedAt"> · {{ reference.publishedAt }}</span></div></div>
         <div v-if="!market.length && marketDiscovery.status!=='SOURCE_UNAVAILABLE'" class="empty">暂无可选择机会；可继续使用你有权使用的手动市场资料。</div>
         <article v-for="item in market" :key="item.id" class="card pad" :style="selectedMarket===item.id?'border-color:var(--pine-400)':''">
-          <div style="display:flex;justify-content:space-between;gap:10px"><div><span class="badge pine">{{ item.kind }}</span><h3 style="margin:8px 0 2px">{{ item.title }}</h3><div class="muted" style="font-size:11px">{{ item.source }} · {{ marketDate(item.collectedAt) }}</div></div><button class="btn small" :class="selectedMarket===item.id?'primary':''" @click="selectedMarket=item.id">{{ selectedMarket===item.id?'已选':'选择' }}</button></div>
+          <div style="display:flex;justify-content:space-between;gap:10px"><div><span class="badge pine">{{ marketKindLabel(item.kind) }}</span><h3 style="margin:8px 0 2px">{{ item.title }}</h3><div class="muted" style="font-size:11px">{{ item.source }} · {{ marketDate(item.collectedAtEpochMs ?? item.collectedAt) }}</div></div><button class="btn small" :class="selectedMarket===item.id?'primary':''" @click="selectedMarket=item.id">{{ selectedMarket===item.id?'已选':'选择' }}</button></div>
           <div class="score-grid" style="grid-template-columns:repeat(3,1fr);margin-top:14px"><div class="score"><b>{{ marketMetric(item.demand) }}</b><span>需求</span></div><div class="score"><b>{{ marketMetric(item.competition) }}</b><span>竞争</span></div><div class="score"><b>{{ marketMetric(item.homogeneityRisk) }}</b><span>同质化</span></div><div class="score"><b>{{ marketMetric(item.growth) }}</b><span>增长</span></div><div class="score"><b>{{ marketMetric(item.monetization) }}</b><span>变现</span></div><div class="score"><b>{{ marketMetric(item.newcomerDifficulty) }}</b><span>新作者难度</span></div><div class="score"><b>{{ marketMetric(item.longFormCapacity) }}</b><span>长篇容量</span></div><div class="score"><b>{{ marketMetric(item.originalitySpace) }}</b><span>原创空间</span></div><div class="score"><b>{{ marketMetric(item.aiFeasibility) }}</b><span>AI 可行性</span></div></div><p style="margin:12px 0 6px"><strong>观察说明：</strong>{{ item.recommendWhy }}</p><p class="muted" style="font-size:12px"><strong>限制：</strong>{{ item.notRecommendWhy }}</p>
           <div class="chip-row"><span v-for="e in item.evidence" :key="e" class="badge">{{ e }}</span></div>
         </article>

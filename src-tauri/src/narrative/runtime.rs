@@ -323,7 +323,13 @@ pub fn build_continuity_threads(
             "RESOLVED" | "RECOVERED" => "RESOLVED",
             "ABANDONED" => "ABANDONED",
             "APPROVED" | "PLANTED" | "PROGRESSING" => {
-                if evaluate_resume_condition(&obligation.resume_condition, resume_context)? {
+                // Storage represents a candidate without a trigger as an empty object.
+                let candidate_without_trigger = obligation.authority_level == "C"
+                    && obligation.obligation_type == "CONTINUITY_CANDIDATE"
+                    && obligation.resume_condition.as_object().is_some_and(serde_json::Map::is_empty);
+                if candidate_without_trigger
+                    || evaluate_resume_condition(&obligation.resume_condition, resume_context)?
+                {
                     "OPEN"
                 } else {
                     "SUSPENDED"
@@ -1864,6 +1870,36 @@ mod b2_context_tests {
             .collect::<Vec<_>>();
         threads.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
         threads
+    }
+
+    #[test]
+    fn active_continuity_candidate_without_resume_condition_remains_readable() {
+        let mut candidate = fx1_obligation(None);
+        candidate.obligation_type = "CONTINUITY_CANDIDATE".into();
+        candidate.authority_level = "C".into();
+        candidate.lifecycle = "PROGRESSING".into();
+        candidate.resume_condition = json!({});
+
+        let threads = build_continuity_threads(
+            std::slice::from_ref(&candidate),
+            &[],
+            &[],
+            &[],
+            &ResumeContext::default(),
+        )
+        .unwrap();
+        assert_eq!(threads[0].logical_status, "OPEN");
+        assert_eq!(threads[0].authority_level, "C");
+
+        candidate.resume_condition = json!({"value":3});
+        assert!(build_continuity_threads(
+            &[candidate],
+            &[],
+            &[],
+            &[],
+            &ResumeContext::default(),
+        )
+        .is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! chapter is written with is recalled from the work's memory by what the
 //! chapter plans, not only by how recent it is. Offline and deterministic.
 
-use ai_novel_production_system_core::work_memory::{recall, Memory, RecallQuery};
+use ai_novel_production_system_core::work_memory::{local_vector_similarity, recall, Memory, RecallQuery};
 use std::time::Instant;
 
 fn memory(chapter: i64, subject: &str, kind: &str, detail: &str) -> Memory {
@@ -193,4 +193,48 @@ fn wm1_three_thousand_chapters_of_memory_are_recalled_quickly() {
     let took = started.elapsed();
     assert_eq!(recalled[0]["detail"], "钥匙柄上刻着一只缺耳的猫");
     assert!(took.as_millis() < 1000, "recall took {took:?}");
+}
+
+#[test]
+fn later02_local_vector_recall_brings_related_domain_detail_without_exact_pairs() {
+    let memories = vec![
+        memory(1, "周敏", "PREFERENCE", "对花生过敏，不能吃饼干"),
+        memory(2, "周敏", "PREFERENCE", "对花生过敏，不能吃饼干"),
+        memory(3, "赵刚", "OBJECT", "渡轮的登记簿放在铁皮柜里"),
+        memory(4, "赵刚", "OBJECT", "渡轮的登记簿放在铁皮柜里"),
+    ];
+    let empty = Vec::<String>::new();
+    let query = RecallQuery {
+        on_stage: &empty,
+        people: &empty,
+        text: "他拿起一块饼干",
+    };
+    let recalled = recall(&memories, &query, 1);
+    assert_eq!(details(&recalled), vec!["对花生过敏，不能吃饼干"]);
+    assert!(
+        local_vector_similarity("对花生过敏，不能吃饼干", "他拿起一块饼干") >= 0.35,
+        "同一语义域的饼干与花生过敏应达到向量阈值"
+    );
+    assert!(
+        local_vector_similarity("对花生过敏，不能吃饼干", "渡轮在凌晨封存") < 0.35,
+        "无关内容不应误触发向量召回"
+    );
+}
+
+#[test]
+fn later02_local_vector_does_not_elevate_unrelated_memory_over_exact_match() {
+    let memories = vec![
+        memory(1, "周敏", "PREFERENCE", "对花生过敏，不能吃饼干"),
+        memory(2, "周敏", "PREFERENCE", "对花生过敏，不能吃饼干"),
+        memory(3, "赵刚", "OBJECT", "渡轮的登记簿放在铁皮柜里"),
+        memory(4, "赵刚", "OBJECT", "渡轮的登记簿放在铁皮柜里"),
+    ];
+    let empty = Vec::<String>::new();
+    let query = RecallQuery {
+        on_stage: &empty,
+        people: &empty,
+        text: "渡轮的登记簿放在铁皮柜里",
+    };
+    let recalled = recall(&memories, &query, 1);
+    assert_eq!(details(&recalled), vec!["渡轮的登记簿放在铁皮柜里"]);
 }

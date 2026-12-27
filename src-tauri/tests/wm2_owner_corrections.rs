@@ -62,6 +62,19 @@ fn listed(state: &KernelState, project_id: &str) -> Vec<Value> {
 }
 
 #[test]
+fn writing_rules_can_be_saved_during_an_existing_production_writer_lease() {
+    let (_temp, state, project_id) = project();
+    let production = state.manager.open(&project_id, "", NOW).unwrap();
+    let before = state.manager.project_revision(&project_id).unwrap();
+    command(&state, &project_id, "wm2:parallel-rule", "writing_rule_add",
+        json!({"content":"避免倒叙"}));
+    assert_eq!(listed(&state, &project_id)[0]["content"], "避免倒叙");
+    assert_eq!(state.manager.project_revision(&project_id).unwrap(), before);
+    assert!(state.manager.writer_is_held(&project_id).unwrap());
+    drop(production);
+}
+
+#[test]
 fn wm2a_a_writing_rule_and_a_remembered_reminder_are_kept_until_revoked() {
     let (_temp, state, project_id) = project();
     let rule = command(
@@ -154,6 +167,42 @@ fn wm2a_the_planner_and_the_writer_are_given_the_corrections() {
     assert_eq!(
         without["ownerCorrections"],
         json!([{"subject":null,"content":"不写主角吐血"}])
+    );
+}
+
+#[test]
+fn wm2a_a_similar_character_name_does_not_receive_another_characters_correction() {
+    let (_temp, state, project_id) = project();
+    command(
+        &state,
+        &project_id,
+        "wm2:similar-rule",
+        "writing_rule_add",
+        json!({"content":"每场交代人物的行动"}),
+    );
+    command(
+        &state,
+        &project_id,
+        "wm2:similar-person",
+        "memory_correction_add",
+        json!({"subject":"老董","content":"老董只称林满为掌柜"}),
+    );
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    let chapter_id: String = connection
+        .query_row(
+            "SELECT chapter_id FROM chapters WHERE project_id=?1 ORDER BY chapter_no LIMIT 1",
+            [&project_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let writer =
+        WritingContext::for_chapter(&connection, &project_id, &chapter_id, Some(1), true).unwrap();
+    let mut render_input =
+        json!({"chapterPlan":{"craft":{"scenes":[{"people":[person("老董生")]}]}}});
+    writer.extend_render_input(&mut render_input, &[]);
+    assert_eq!(
+        render_input["ownerCorrections"],
+        json!([{"subject":null,"content":"每场交代人物的行动"}])
     );
 }
 

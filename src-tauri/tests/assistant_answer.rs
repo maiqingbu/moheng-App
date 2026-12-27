@@ -147,3 +147,50 @@ fn a_separate_verification_rejects_a_draft_that_disagrees_with_its_returned_reco
     assert_eq!(session["finding"]["supportStatus"], "INSUFFICIENT");
     assert_eq!(session["answer"]["sentences"], json!([]));
 }
+
+#[test]
+fn premise_query_cites_the_confirmed_story_core_without_a_story_bible() {
+    use ai_novel_production_system_core::commands::RepositoryReadAdapter;
+    use ai_novel_production_system_core::harness::{ReadCapabilityAdapter, RequestedBounds};
+    use ai_novel_production_system_core::hash::sha256_canonical;
+    let temp = tempfile::tempdir().unwrap();
+    let state = KernelState::new(AppPaths::new(temp.path()));
+    let conn = state.manager.create("p1", "助手故事核心", NOW).unwrap();
+    let body = json!({"storyCore":{"protagonist":"沈砚","desire":"找回姐姐"}});
+    let digest = sha256_canonical(&body).unwrap();
+    conn.execute(
+        "INSERT INTO artifacts(artifact_id, project_id, artifact_type, scope_level, scope_key, version, schema_version, artifact_status, payload_hash, provenance_json, created_at)
+         VALUES ('story:core','p1','StoryConstitution','PROJECT','{}',1,'r1','COMMITTED',?1,'{}',?2)",
+        [&digest, NOW],
+    ).unwrap();
+    conn.execute("INSERT INTO artifact_payloads(artifact_id,version,payload_json,payload_hash) VALUES ('story:core',1,?1,?2)",[&body.to_string(), &digest]).unwrap();
+    conn.execute("INSERT INTO canonical_heads(project_id,artifact_type,scope_level,scope_key,artifact_id,version,payload_hash) VALUES ('p1','StoryConstitution','PROJECT','{}','story:core',1,?1)",[&digest]).unwrap();
+    let adapter = RepositoryReadAdapter { connection: &conn, project_id: "p1" };
+    let (result, sources, _) = adapter.invoke(
+        "query_story_premise", &json!({}), &RequestedBounds { max_results: 5, max_serialized_bytes: 8192 },
+    ).unwrap();
+    assert_eq!(result["items"][0]["premise"]["storyCore"]["desire"], "找回姐姐");
+    assert!(sources.iter().any(|source| source == "story:core"));
+}
+
+#[test]
+fn project_question_without_a_chapter_still_returns_a_support_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = KernelState::new(AppPaths::new(temp.path()));
+    let connection = state.manager.create("empty-project", "新作品", NOW).unwrap();
+    let body = json!({"storyCore":{"protagonist":"周梨"}});
+    let digest = ai_novel_production_system_core::hash::sha256_canonical(&body).unwrap();
+    connection.execute("INSERT INTO artifacts(artifact_id,project_id,artifact_type,scope_level,scope_key,version,schema_version,artifact_status,payload_hash,provenance_json,created_at) VALUES ('story:core','empty-project','StoryConstitution','PROJECT','{}',1,'r1','COMMITTED',?1,'{}',?2)", [&digest,NOW]).unwrap();
+    connection.execute("INSERT INTO artifact_payloads(artifact_id,version,payload_json,payload_hash) VALUES ('story:core',1,?1,?2)", [&body.to_string(),&digest]).unwrap();
+    connection.execute("INSERT INTO canonical_heads(project_id,artifact_type,scope_level,scope_key,artifact_id,version,payload_hash) VALUES ('empty-project','StoryConstitution','PROJECT','{}','story:core',1,?1)", [&digest]).unwrap();
+    drop(connection);
+    let response = support_session_impl(&state, json!({
+        "projectId":"empty-project",
+        "question":"全文搜索找不到已有的稿件",
+        "mode":"DIAGNOSE",
+        "requestedAt":NOW
+    })).unwrap();
+    assert!(response["receipt"]["capabilitiesInvoked"].as_array().is_some());
+    assert_eq!(response["finding"]["supportStatus"], "INSUFFICIENT");
+    assert_ne!(response["finding"]["claim"], "全文搜索找不到已有的稿件");
+}

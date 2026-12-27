@@ -1,7 +1,7 @@
 # 墨衡数据表地图与死表台账（Living Doc）
 
-最后更新：2026-12-09（表治理批次 T50）
-维护规则：每次新增迁移、改表、接/断读写前必须更新本文件；新增或修改表必须同时更新 `CODE_MAP.md` 的数据表所有者一节。行号会漂移，优先按“迁移文件 + 表名 + 仓储文件/函数”定位。本文状态以 2026-12-09 对 `src-tauri/src` 的全量扫描为准。
+最后更新：2026-12-28（S1-A 无新增表/迁移；AutoPilot 审计复用既有 `production_events`，由 `repositories/runtime.rs::persist_autopilot_event/load_autopilot_events` 与 `repositories/ui_projection.rs::history` 读写，仅同步新鲜度头）
+维护规则：每次新增迁移、改表、接/断读写前必须更新本文件；新增或修改表必须同时更新 `CODE_MAP.md` 的数据表所有者一节。行号会漂移，优先按“迁移文件 + 表名 + 仓储文件/函数”定位。本文状态以 2026-12-09 全量扫描为基线、2026-12-22 P1-07 冻结/回归核对为最新变更（`table-map-freeze.test.mjs`）。
 
 相关文档：
 - 代码与排查：`docs/development/CODE_MAP.md`
@@ -122,7 +122,7 @@
 | `volume_plan_index` | 卷路线当前版本投影 | `volume_lifecycle.rs`、`commands.rs`（B03 卷计划提交后写） | `health.rs`、`ui_projection.rs` | ACTIVE |
 | `arc_plan_index` | Arc 规划投影 | 无 | 无 | DROPPED（Arc 非必需） |
 | `chapter_plan_index` | 章规划投影 | 无 | 无 | DROPPED（章纲走 Artifact，实时编译） |
-| `planning_state_ledger_index` | 卷运行进度投影（义务/伏笔/证据/修复态） | `ops.rs`、`volume_lifecycle.rs` | `ops.rs`、`ui_projection.rs` | HALF（`obligation_ids_json`/`foreshadow_ids_json` 恒为 `'[]'`） |
+| `planning_state_ledger_index` | 卷运行进度投影（任务/覆盖/修复态；义务/伏笔 ID 字段留空） | `ops.rs`、`volume_lifecycle.rs` | `ops.rs`、`ui_projection.rs` | FROZEN（`obligation_ids_json`/`foreshadow_ids_json` 明确冻结为空数组，权威范围读义务/伏笔原表；见 §11.2） |
 
 ### 5.4 Canon 叙事状态（权威）
 
@@ -135,7 +135,7 @@
 | `canon_knowledge` | 谁知道什么 | `commit/deltas.rs` | 多处 | ACTIVE |
 | `canon_events` | 已发生事件（含 story_time） | `commit/deltas.rs`、`commit/mod.rs`、`narrative.rs` | 广泛 | ACTIVE |
 | `canon_evidence` | 事实/事件的正文证据 | `commit/mod.rs` | 多处 | ACTIVE |
-| `canon_timepoints` | 独立世界时间点 | 无 | `narrative.rs`（仅 COALESCE 兜底） | HALF（0 INSERT，时间存于 `canon_events.story_time`） |
+| `canon_timepoints` | 独立世界时间点 | 无 | `narrative.rs`（仅 COALESCE 兼容兜底） | FROZEN（明确冻结：生产时间只走 `canon_events.story_time`，0 INSERT；见 §11.2） |
 
 ### 5.5 义务 / 伏笔 / 谜题 / 读者期待
 
@@ -144,7 +144,7 @@
 | `narrative_obligations` | 长期剧情义务 | `commit/deltas.rs`、`narrative.rs`、`ops.rs` | 多处 | ACTIVE |
 | `obligation_dependencies` | 义务间依赖边 | 无 | 无 | DROPPED（依赖写在义务 payload / `dependency_edges`） |
 | `obligation_evidence` | 义务完成/推进证据 | `commit/mod.rs` | — | ACTIVE（只写审计） |
-| `foreshadows` | 伏笔（含回收窗口字段） | `commit/deltas.rs`、`ops.rs` | 多处 | ACTIVE |
+| `foreshadows` | 伏笔（含回收窗口字段） | `commit/deltas.rs`、`ops.rs`、`production.rs`（章纲钩子 `foreshadow:plan:<sha16>`） | 多处、`ui_projection.rs::canon`（含历史章纲只读派生，不写库） | ACTIVE |
 | `foreshadow_windows` | 伏笔 PLANT/REINFORCE/RECOVER 窗口表 | 无 | 无 | DROPPED（窗口内联在 `foreshadows` 字段） |
 | `character_arc_states` | 人物弧状态 | 无 | 无 | DROPPED（依赖 `arcs`，Arc 非必需） |
 | `mystery_states` | 谜题状态 | `commit/deltas.rs`（`MYSTERY` 义务写入/更新时同步） | `endgame.rs`、`narrative.rs` | ACTIVE |
@@ -191,7 +191,7 @@
 | `book_health_projection` | 书健康投影 | 无 | 无 | DROPPED（同上） |
 | `production_timeline_projection` | 生产时间线投影 | 无 | 无 | DROPPED（事件在 `production_events`/`jobs`） |
 | `reader_desire_health_projection` | 期待健康投影 | 无 | 无 | DROPPED（同上，健康现算） |
-| `quality_trend_projection` | 质量趋势投影 | 无 | `health.rs` | HALF（只读，健康现算不落表） |
+| `quality_trend_projection` | 旧质量趋势样本兼容 | 无 | `health.rs`（仅当前回执无样本时兜底） | FROZEN（明确冻结：健康现读 `ProductionReceipt`；旧表只读兼容，不再写入；见 §11.2） |
 | `copy_policy_registry` | 每表复制策略（REMAP/CLEAR） | 迁移种子（0004–0020） | `project_db/mod.rs` | ACTIVE |
 
 ---
@@ -201,7 +201,7 @@
 | 表 | 作用 | 写入 | 读取 | 状态 |
 | --- | --- | --- | --- | --- |
 | `state_deltas` | 每次提交的状态增量（权威运行现实） | `commit/deltas.rs` | 多处 | ACTIVE |
-| `decisions` | 决策记录 | `commit/deltas.rs`、`production.rs`、`change_retcon.rs`、`runtime.rs` | 多处 | ACTIVE；自批次 54 起 `repositories/ui_projection::decisions` 对已处理的内部审计提醒（`heldBack` 无 plan/continuity/具体 missing）做投影过滤，表内记录不删 |
+| `decisions` | 决策记录 | `commit/deltas.rs`、`production.rs`、`change_retcon.rs`、`runtime.rs` | 多处 | ACTIVE；自批次 54 起 `repositories/ui_projection::decisions` 对已处理的内部审计提醒（`heldBack` 无 plan/continuity/具体 missing）做投影过滤，表内记录不删；批次 60 起 `CHAPTER_REVISION_FACT_REVIEW` 用本表承载修订的事实待确认清单（`payload_json.deltas`），确认后 `production::confirm_chapter_revision` 以独立 CommitBundle 结算 |
 | `gate_certificates` | FinalGate 证书 | `commit/mod.rs` | `commit/*` | ACTIVE |
 | `domain_receipts` | 领域回执 | `commit/mod.rs` | 多处 | ACTIVE |
 
@@ -228,7 +228,7 @@
 
 | 表 | 作用 | 写入 | 读取 | 状态 |
 | --- | --- | --- | --- | --- |
-| `volume_planning_state_projection` | 卷规划状态投影 | `volume_lifecycle.rs` | `health.rs`、`volume_lifecycle.rs` | ACTIVE |
+| `volume_planning_state_projection` | 卷规划状态投影 | `volume_lifecycle.rs` | `health.rs`、卷工作区及项目助手经 `VolumeLifecycleOwner::read_planning_state` | ACTIVE |
 | `volume_route_replans` | 卷路线重规划记录 | `volume_lifecycle.rs` | `health.rs`、`volume_lifecycle.rs` | ACTIVE |
 | `volume_close_records` | 卷关闭记录 | `volume_lifecycle.rs` | `volume_lifecycle.rs` | ACTIVE |
 | `volume_handoffs` | 跨卷交接 | `volume_lifecycle.rs` | `volume_lifecycle.rs` | ACTIVE |
@@ -259,7 +259,7 @@
 | `style_samples` | 文风样本文本 | `repositories/craft.rs` | `craft.rs` | ACTIVE |
 | `work_memory` | 每章回执派生的连贯细节 | `repositories/work_memory.rs` | `work_memory.rs` | ACTIVE |
 | `work_memory_sources` | 每章记忆来源 hash（防重算） | `work_memory.rs` | `work_memory.rs` | ACTIVE |
-| `owner_corrections` | 作者纠正/写作规矩 | `work_memory.rs` | `work_memory.rs` | ACTIVE |
+| `owner_corrections` | 作者纠正/写作规矩（设置页可撤销；阅读页「只影响后面」也写这里） | `work_memory.rs` | `work_memory.rs` | ACTIVE |
 | `work_memory_sync_state` | 记忆同步状态（WM-G4 快筛） | `work_memory.rs` | `work_memory.rs` | ACTIVE |
 
 ---
@@ -301,9 +301,9 @@
 
 | 表 | 半接表现 | 影响 | 建议 |
 | --- | --- | --- | --- |
-| `canon_timepoints` | 0 INSERT；仅 `narrative.rs` 在取时间时 COALESCE 兜底 | 世界时间实际存于 `canon_events.story_time` | 二选一：要么把时间点真正写表，要么在文档明确“时间只走 canon_events” |
-| `planning_state_ledger_index` | 两处 INSERT 的 `obligation_ids_json`/`foreshadow_ids_json` 恒为 `'[]'`（`volume_lifecycle.rs`、`ops.rs`） | 投影看不出本章挂了哪些义务/伏笔 | 由活跃义务/伏笔确定性填充；不得成为权威 |
-| `quality_trend_projection` | 只读不写；`health.rs` 现算质量趋势 | 趋势不落表，无法跨进程复用 | 要么在健康刷新时落表，要么标记为纯现算并移除读表 |
+| `canon_timepoints` | 0 INSERT；仅 `narrative.rs` 在取时间时 COALESCE 兜底 | 世界时间实际存于 `canon_events.story_time` | **已冻结（2026-12-22 P1-07）**：时间只走 `canon_events.story_time`；保留空表兼容旧查询；回归 `tests/table-map-freeze.test.mjs` 禁止新增写入 |
+| `planning_state_ledger_index` | 两处 INSERT 的 `obligation_ids_json`/`foreshadow_ids_json` 恒为 `'[]'`（`volume_lifecycle.rs`、`ops.rs`） | 投影看不出本章挂了哪些义务/伏笔 | **已冻结（2026-12-22 P1-07）**：两字段仅为完整性检查兼容占位，不声称权威；义务/伏笔范围读取 `narrative_obligations`/`foreshadows` 原表；回归 `tests/table-map-freeze.test.mjs` |
+| `quality_trend_projection` | 只读不写；`health.rs` 现算质量趋势 | 趋势不落表，无法跨进程复用 | **已冻结（2026-12-22 P1-07）**：健康质量以 `ProductionReceipt` 为唯一现行口径，旧表只在当前回执无样本时兼容兜底，不再写入；回归 `tests/table-map-freeze.test.mjs` |
 
 ### 11.3 治理目录（3，非死表）
 
@@ -330,3 +330,107 @@
 - 改复制策略：同步 `copy_policy_registry` 种子与第 5.8 行。
 - 改健康投影：同步第 9 节与 `B13_HEALTH_POLICY_R1.md`。
 - 改记忆表：同步第 10 节与 `WORK_MEMORY_DESIGN.md`、`CODE_MAP.md` 第 10 节。
+
+
+## 13. 本次桌面取证补充（2026-12-17）
+
+本次仅复核临时测试作品，没有修改迁移或表结构。数据表原有状态继续适用，以下记录本次实际观察范围。
+
+| 表 | 写入与读取 | 本次观察 |
+| --- | --- | --- |
+| `projects` | `catalog/` 管目录，作品库查询读取 | 复制后有两个活动作品 |
+| `project_meta` | `project_db/` 管作品库元数据 | 原作品修订号为 3，副本为 0 |
+| `project_command_receipts` | `commit/mod.rs` 写入并核验回执 | 原作品五条回执的摘要均匹配 |
+| `owner_corrections` | `repositories/work_memory.rs` 添加、撤销并查询活动规矩 | 留存一条记录，活动记录为零 |
+| `commit_receipts` | `commit/mod.rs` 保存事务回执 | 原作品两条回执摘要匹配 |
+
+操作步骤、证据范围与限制见[详细功能说明](./COMPLETED_FEATURES_VERIFIED_20261217.md)。
+
+
+### P0-02 当前卷摘要读点（2026-12-17）
+
+首页通过 `repositories/ui_projection.rs::current_volume_summary` 读取 `volumes` 及 `chapters` 中已正式提交的章。该查询只派生当前卷和进度。项目全部关卷时沿用现有选卷顺序。迁移、数据写入和表归属保持原设计。
+
+
+### P0 续轮
+
+P0 续轮未新增数据表。审计拒绝原因保存在现有 `ReviewReport` 的制品负载中。作者待办仍通过 `decisions` 存放可执行提醒。
+
+
+### P1 续轮
+
+- 助手前提通过已有制品表读取已提交的故事核心。恢复后写作规矩沿 `owner_corrections` 的现有权威查询重读。设置的恢复和完整性检查有 `project_command_receipts` 记录。
+- 隔离夹具复验 `volume_handoffs` 的 1→2 和 2→3 卷交接。终局夹具的 `books.status` 为 `COMPLETED`，正式制品含 `EndgameContract` 与 `BookCompletionReport`。
+- 第 4 章两份 `FinalChapter` 保存在各自制品记录，`chapters` 指向当前正文。稿件页按该章正式历史显示 v1 和 v2。十章 `ProductionReceipt` 的正式正文、章纲、上下文、审读及质量报告引用已复算。见[本轮脱敏验收证据](verification/2026-12-18-p1.json)。
+
+### P1-03 收口
+
+- 故事方向选择检查正式候选的最新代次。方向、核心、底稿和风格仍从现有制品与权威头读取。
+- 按卷导出在既有正式章快照中用 `chapters.volume_id` 限定。导出范围随文件回执存盘。
+- 事实修订用真实桌面确认后，`retcon_plans` 与 `change_requests` 为 `APPLIED`。旧 `canon_facts` 记录经 `superseded_by` 指向新事实，正式提交凭证可从 `commit_receipts` 核对。
+
+- `narrative_obligations.resume_condition_json` 的默认空对象可表示 C 级连续性候选尚无续接条件。投影兼容该存量状态，完结检查仍从已有权威表和正式制品读取。
+
+### P2-01 作者纠正
+
+- P2-01 沿用 `owner_corrections.subject` 与 `revoked_at`。写作阶段结合场景角色名单筛选对象级规则，作品级规矩仍以空对象保存。
+
+### 合并批次 1–2
+
+- 未知模型结果继续读取 `decisions.outcome`，已标记失败在投影中显示为对应作者语义。
+- 修订影响清单读取后章权威 `ChapterPlan` 的载荷和已提交状态。实际样本核对了六份后续正文与章纲引用。
+
+### 批次 4 治理结论
+
+- `canon_timepoints` 兼容旧时间点记录，生产时间走正文证据关联的 `canon_events.story_time`。有关联的明确时间才进入知情投影。
+- `planning_state_ledger_index` 的现行卷状态和更新时间由卷生命周期写入。义务、伏笔 ID 字段供完整性检查兼容，当前生产不生成列表。正式范围继续从义务、伏笔、任务及卷的原有权威记录读取。
+- `quality_trend_projection` 保留旧样本兼容。长篇健康查询优先读取 `ProductionReceipt` 的当前正式质量分，按章去重并最多取 20 条。
+
+### 批次 7/R06 独立章纲调用
+
+model_runs 的章纲记录通过既有 context_manifest_ref 关联章节。作者确认中断时更新调用状态并使用 decisions 记录待处理事项，预算责任仍由 budget_reservations 跟踪。沿用现有表与所有者。
+
+### 独立架构审查修复 · 运行读写点
+
+- 启动恢复沿用 jobs、job_leases、model_runs、model_responses、budget_reservations 和 decisions，以一个事务登记待核对的结果。正式生产回执在既有制品载荷内保存原命令摘要和评分口径。
+- quality_trend_projection 保留兼容读取。健康仓储从 ProductionReceipt 读取评分口径并使用同口径样本。owner_corrections 使用现有仓储与短事务，维护时不移动正在更新规矩的作品目录。本批未新增迁移。
+
+### 2026-12-21 创作链 WRITE-01
+
+- `decisions` 的修订事实项沿用 `CANCELLED` 记录被取代的旧稿及原因。新正文与旧待决定取消由同一 CommitBundle 保存。确认、待决定投影与作品待处理计数均检查 `chapters`、`canonical_heads` 及 `artifacts` 中的当前正文引用。保留旧决定的历史。
+
+### 2026-12-21 创作链 WRITE-02A
+
+- 签约评估的 `model_runs`、`budget_reservations`、`model_usage` 与 `model_cost_ledger` 使用实际审核模型身份，价格与正文生产共享目录库中同一价表，仍按现有作品预算扣减。
+
+### 2026-12-21 创作链 WRITE-02B
+
+- 签约的证据补查复用原模型运行、价格记录和签约回执表。每项签约结论沿用对应运行引用。没有改变权威表结构或章节范围。
+
+### 2026-12-23 P5（无新增/无结构变更）
+
+- 本轮未新增表、未改表结构；仍为冻结的 107 张表。卷章数扩展写入既有 `volumes`/`artifact_payloads`/`artifact_versions` 与 `volume_planning_state_projection`；谜团判定只读 `narrative_obligations`；LATER-02 向量计算完全在内存完成，不落库、不建向量表；LATER-03 只读记忆查询结果。验证记录见 `docs/development/verification/2026-12-23-p1-05-real.json`。
+
+### 2026-12-24 P6（无新增/无结构变更）
+
+- 本轮仅调整 `provider.rs` 正文/改写/字数提示词并通过朱雀官方页面复测，无新增表、无表结构或读写归属变化；仍为冻结的 107 张表。真实测试生成第 26 章使用既有作品副本库（`chapters`/`artifact_payloads`/`model_runs`/`model_cost_ledger`），主隔离库未改。证据 `docs/development/verification/2026-12-24-p106-zhuque.json`。
+
+### 2026-12-24 P4-07（无新增/无结构变更）
+
+- 本轮仅修改前端映射、验证器、测试与两处正文质量规则，无新增表、无表结构或读写归属变化；仍为冻结的 107 张表。真实作品第49–55章提交只写既有 `chapters`、`artifact_payloads`、`artifact_versions`、`model_runs`、`model_responses`、`model_cost_ledger`、`jobs`、`chapter_production_budgets` 与规划投影表；完结真实验收按负责人指示暂缓。
+
+### 2026-12-24 P8（LATER-01：无新增/无结构变更）
+
+- 导演/全自动模式复用既有 `project_settings` 表，新增使用已有键 `mode`（值 `"AUTO"`/`"DIRECTOR"`，默认 `DIRECTOR`），不新增表、不修改表结构；全自动模式在既有 `decisions` 表把常规 `AUDIT_REMINDER` 的 `outcome` 写为 `ACKNOWLEDGED` 并在 `payload_json` 追加 `autoAcknowledged`/`acknowledgedBy`；仍为冻结的 107 张表。
+
+### 2026-12-24 P9（证明补强：无新增/无结构变更）
+
+- 本轮仅补强前端内部 token 过滤规则、运行时 DOM 回归测试与证明文件，无新增表、无结构/归属变更，仍为 107 张表。
+
+### 2026-12-24 P10（JARVIS-01：无新增/无结构变更）
+
+- 本轮 Jarvis 项目助手仅读取既有作品概览投影与作品库投影/列表（经前端 store，不新增查询或写入），无新增表、无结构/归属/读写点变更，仍为冻结的 107 张表；未调用真实模型，无费用记账。
+
+### 2026-12-24 P11（JARVIS-02：无表结构变更）
+
+- APP 内真实验证与缺陷修复仅涉及前端展示/意图与只读 `loadSettings()` 查询；未新增/修改表、归属或写入点，仍为冻结的 107 张表。临时副本禁用模型未产生费用记账；原隔离数据 SHA-256 未变。

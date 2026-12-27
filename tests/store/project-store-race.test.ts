@@ -199,7 +199,7 @@ describe('projectStore workspace race on project switch (B01-T06)', () => {
     const store = useProjectStore()
 
     await store.openProject('A')
-    const aCommand = store.runCommand('market-pulse', { type: 'market_pulse_refresh', projectId: 'A' })
+    const aCommand = store.runCommand('market-pulse', { type: 'market_refresh', projectId: 'A' })
     await store.openProject('B')
     commands[0].onStatus?.('processing', 'A 的迟到进度')
     expect(store.commandState('market-pulse').status).toBe('idle')

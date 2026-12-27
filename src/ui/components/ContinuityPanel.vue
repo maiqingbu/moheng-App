@@ -25,10 +25,6 @@ function responsibilityLevelLabel(level: string): string {
   return ({ A: '全书必须交代', B: '后面必须接着写', C: '先记下' } as Record<string, string>)[level] ?? '待确认'
 }
 
-function rawSourceRefs(thread: ContinuityThreadViewProjection): string {
-  return JSON.stringify(thread.sourceRefs)
-}
-
 function rangeLabel(evidence: ContinuityThreadViewProjection['evidenceRefs'][number]): string {
   if (evidence.rangeStart === null || evidence.rangeStart === undefined || evidence.rangeEnd === null || evidence.rangeEnd === undefined) return '未记录字符范围'
   return `字符 ${evidence.rangeStart}–${evidence.rangeEnd}`
@@ -40,7 +36,7 @@ function rangeLabel(evidence: ContinuityThreadViewProjection['evidenceRefs'][num
     <div class="card-head">
       <div>
         <h2 class="card-title">未完成剧情线</h2>
-        <p class="card-subtitle">只读呈现已记录的剧情责任、来源和当前处置。</p>
+        <p class="card-subtitle">这里列出尚未交代完的剧情线、来源和当前安排。</p>
       </div>
       <span class="badge">当前记录</span>
     </div>
@@ -64,12 +60,12 @@ function rangeLabel(evidence: ContinuityThreadViewProjection['evidenceRefs'][num
         <blockquote v-for="(evidence, index) in thread.evidenceRefs" :key="`${evidence.artifactId}:${evidence.version}:${index}`">
           <p v-if="evidence.quote">“{{ evidence.quote }}”</p>
           <p v-else class="muted">未提供可展示的引文。</p>
-          <small v-if="advanced" class="muted">{{ evidence.artifactId }} · v{{ evidence.version }} · {{ rangeLabel(evidence) }}</small>
+          <small v-if="advanced" class="muted">第 {{ evidence.version }} 版 · {{ rangeLabel(evidence) }}</small>
         </blockquote>
       </details>
       <dl v-if="advanced" class="pitch-kv advanced-continuity-refs">
-        <div><dt>sourceEventRef</dt><dd><code>{{ thread.sourceEventRef ?? '未提供' }}</code></dd></div>
-        <div><dt>sourceRefs</dt><dd><code>{{ rawSourceRefs(thread) }}</code></dd></div>
+        <div><dt>来源事件记录</dt><dd>{{ thread.sourceEventRef ? '已记录' : '未提供' }}</dd></div>
+        <div><dt>来源依据条数</dt><dd>{{ thread.sourceRefs?.length ?? 0 }} 条</dd></div>
       </dl>
       <div v-if="['A', 'B'].includes(thread.authorityLevel)" class="actions">
         <button class="btn" type="button" @click="emit('request-change', thread)">发起变更</button>

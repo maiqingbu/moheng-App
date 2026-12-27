@@ -29,6 +29,7 @@ export type BlockReason =
   | 'RETRY_EXHAUSTED'
   | 'PERSISTENCE_FAILURE'
   | 'UNKNOWN_REMOTE_OUTCOME'
+  | 'NARRATIVE_REVIEW_REQUIRED'
 
 export type SigningStatus = 'NOT_STARTED' | 'IN_REVIEW' | 'REVISE' | 'REJECTED' | 'PASS' | 'FAIL' | 'NOT_VERIFIED' | 'STALE'
 export type CommandStatus = 'idle' | 'submitting' | 'accepted' | 'processing' | 'committed' | 'blocked' | 'failed'
@@ -497,6 +498,7 @@ export type DecisionCategory =
   | 'Retcon'
   | '大规模修复'
   | '完结冲突'
+  | '剧情事实'
   | '审计提醒'
   | '计划提醒'
   | '规划提醒'
@@ -504,6 +506,10 @@ export type DecisionCategory =
 export interface DecisionItem {
   id: string
   decisionType?: string
+  /** 修订事实决定对应的正式章节；仅这类事项提供。 */
+  chapterId?: string
+  /** 新正文提交后，旧修订事实决定是否已被取代（历史仍可读，但不能确认或放弃）。 */
+  supersededByRevision?: boolean
   title: string
   summary: string
   category: DecisionCategory
@@ -515,6 +521,21 @@ export interface DecisionItem {
   allowedActions?: Array<'RETRY_REMOTE' | 'MARK_FAILED' | 'CANCEL_JOB' | 'ACKNOWLEDGE'>
   /** WM-2a: a plan or continuity reminder the owner may keep as a correction. */
   rememberable?: boolean
+  /** 修订留下的后续章节影响：只报告，不自动改写。 */
+  impacts?: Array<{
+    chapterId: string
+    chapterNumber: number
+    chapterTitle: string
+    committed: boolean
+    detail: string
+    quotes: string[]
+  }> | null
+  impactSummary?: {
+    laterChapters: number
+    /** 后面已有章纲、能真正参与比对的章节数。 */
+    plannedLaterChapters?: number
+    affected: number
+  } | null
 }
 
 /** WM-2a: one of the owner's corrections; no subject for a writing rule of the whole work. */
@@ -524,6 +545,36 @@ export interface OwnerCorrection {
   content: string
   sourceDecisionId: string | null
   createdAt: string
+}
+
+export interface WorkMemoryEntry {
+  chapter: number
+  subject: string
+  kind: string
+  memoryType: string
+  detail: string
+  established: boolean
+}
+
+export interface WorkMemoryEvent {
+  chapterNo: number
+  eventType: string
+  subject: string
+  outcome: string
+}
+
+export interface WorkMemoryView {
+  memories: WorkMemoryEntry[]
+  worn: string[]
+  corrections: OwnerCorrection[]
+  events: WorkMemoryEvent[]
+  counts: {
+    memories: number
+    established: number
+    staging: number
+    worn: number
+    events: number
+  }
 }
 
 export interface ChapterListItem {
@@ -575,6 +626,7 @@ export interface ExportReceiptProjection {
   requestId: string
   projectId: string
   format: 'TXT'
+  volumeId?: string
   fileName: string
   finalPath: string
   createdAtEpochMs: number
@@ -601,8 +653,32 @@ export interface VersionProjection {
   current: boolean
 }
 
+/** 一次正式提交的完整正文；「上一版」用于对照改前改后。 */
+export interface ChapterVersionDetail {
+  id: string
+  chapterId: string
+  chapterNumber: number
+  chapterTitle: string
+  label: string
+  version: number
+  reason: string
+  createdAt: string
+  body: string
+  wordCount: number
+  current: boolean
+  previous?: { id: string; label: string; version: number; reason: string; body: string } | null
+}
+
+export interface ChapterVersionExport {
+  fileName: string
+  finalPath: string
+  chapterNumber: number
+  label: string
+}
+
 export interface SigningProjection {
   status: SigningStatus
+  openingChanged?: boolean
   score?: number
   verdict: string
   dimensions?: { label: string; score: number; note: string }[]
@@ -632,6 +708,25 @@ export interface SigningProjection {
     items: Array<{ itemId: string; result: 'PASS' | 'FAIL' | 'NOT_VERIFIED'; reason: string }>
     submissionWords?: { minimum: number | null; current: number; distance: number | null }
   }>
+  aiDetection?: {
+    ruleVersion?: string
+    advisory?: boolean
+    policy?: string
+    status: 'HUMAN_LIKE' | 'SUSPECTED_AI' | 'AI_LIKE' | 'INSUFFICIENT'
+    chapters?: Array<{ chapterNo: number; chapterId?: string; status: string; score: number; notes?: string[] }>
+  } | null
+  submissionChecklist?: {
+    advisory?: boolean
+    committedChapters: number
+    committedWords: number
+    platforms: Array<{
+      platformId: string
+      displayName?: string | null
+      mainstream?: boolean
+      ready?: boolean
+      items: Array<{ id: string; label: string; status: string; detail: string; minimumWords?: number | null; currentWords?: number }>
+    }>
+  } | null
   confirmation?: { confirmed: boolean; confirmedBy?: string | null; confirmedAt?: string | null; platformId?: string | null }
   declarationPrompt?: string
   receiptRef?: { artifactId: string; version: number; payloadHash: string }
@@ -698,11 +793,14 @@ export interface NarrativeQualityProjection {
   ref?: { artifactId: string; version: number; payloadHash: string }
   softOnly?: boolean
   verdict?: 'PASS' | 'REVIEW' | 'BLOCK'
+  qualityPolicy?: 'strict' | 'balanced'
+  verdictReasons?: Array<{ code: string; blocking: boolean; policy: string; action: string; evidence: string }>
   overallScore?: number
+  planFulfillmentStatus?: 'MEASURED' | 'OBSERVATION_ONLY'
   ruleVersion?: string
   tasteProfileVersion?: string
   dimensions?: Record<string, { score: number; severity: string; evidence: string[] }>
-  findings?: Array<{ findingId: string; dimension: string; severity: string; evidence: string[]; repairable: boolean }>
+  findings?: Array<{ findingId: string; dimension: string; severity: string; evidence: string[]; repairable: boolean; blocking?: boolean; advisory?: boolean; policyAction?: string; quote?: string | null }>
   repairableDimensions?: string[]
   evaluatorKind?: string
   modelProvenance?: { evaluator?: string; evaluatorCalls?: number; provider?: string; model?: string }
@@ -725,6 +823,16 @@ export interface ProductionCenterProjection {
   tasks: ProductionTask[]
   artifacts: PageResult<ArtifactSummary>
   signing: SigningProjection
+  productionMetrics?: {
+    actualCostCents: number
+    committedChapters: number
+    committedWords: number
+    receiptChapters: number
+    firstPassChapters: number
+    firstPassRate: number
+    firstPassDefinition?: string
+    advisory?: boolean
+  } | null
   bookPlan?: {
     status: 'PENDING' | 'APPROVED'
     ref?: { artifactId: string; version: number; payloadHash: string } | null
@@ -766,12 +874,20 @@ export interface ProductionCenterProjection {
     monthlyBudget?: number | null
     monthRemaining?: number | null
   }
-  productionStage?: 'CONTEXT' | 'PLAN' | 'RENDER' | 'CANDIDATE' | 'AUDIT' | 'GATE' | 'COMMIT' | 'RECONCILE' | 'COMPLETED' | 'IDLE'
+  productionStage?: 'CONTEXT' | 'PLAN' | 'RENDER' | 'CANDIDATE' | 'AUDIT' | 'GATE' | 'COMMIT' | 'COMPLETED' | 'IDLE'
   jobStatus?: string | null
   jobError?: string | null
   isActive?: boolean
   canRetry?: boolean
   lastStage?: string
+  /** The chapter the latest production job belonged to. */
+  activeChapterId?: string | null
+  activeChapterNumber?: number | null
+  activeChapterTitle?: string | null
+  /** 最近这个任务所属章的模型调用额度；修订用的是这一章的额度。 */
+  activeChapterQuota?: { used: number; limit: number; allowance: number } | null
+  /** 正在修订这一章时，阅读页留下的那句意见；失败的修订按它重试。 */
+  activeRevision?: { changeRequestId: string; instruction: string } | null
   committedChapters?: number
   candidateChapters?: number
   nextChapter?: {
@@ -815,7 +931,17 @@ export interface ProductionCenterProjection {
   stale?: { status: 'NO_PLAN' | 'PLAN_STALE' | 'VALID' | 'RECHECK_REQUIRED' | 'VALID_OR_REQUIRES_RELEVANT_RECHECK'; reason: string }
   modelRuns?: Array<{ modelRunId: string; capability: string; provider: string; model: string; status: string }>
   candidateRef?: { artifactId: string; version: number; payloadHash: string } | null
-  heldDraft?: { jobId: string; body: string; findings: Array<{ quote: string; problem: string }> } | null
+  heldDraft?: {
+    jobId: string
+    chapterId?: string
+    /** Which review stopped this chapter: continuity, hard fact, established fact or body integrity. */
+    review?: string | null
+    body: string
+    findings: Array<{ quote: string; problem: string; blocking?: boolean }>
+    qualityReport?: NarrativeQualityProjection | null
+  } | null
+  /** A chapter stopped by a review, whether or not its draft can be read. */
+  heldReview?: { jobId: string; chapterId: string } | null
   finalChapterRef?: { artifactId: string; version: number; payloadHash: string } | null
   reconciliation?: 'NO_ACTION' | 'RECOMPILE_NEXT_CHAPTER' | 'RECOMPILE_ROLLING_WINDOW' | 'REPLAN_VOLUME_ROUTE' | 'CHANGE_REQUEST' | null
   repair?: RepairWorkflowProjection | null
@@ -913,7 +1039,13 @@ export interface SettingsProjection {
   sendDraftOnly: boolean
   /** FX-18: the work's default chapter length range (project settings only). */
   chapterLengthRange?: { min: number; max: number }
+  /** S0-C: the work's quality policy (project settings only; strict is default). */
+  qualityPolicy?: 'strict' | 'balanced'
+  /** S1-B: the work's creation mode, written through settings_save. */
+  mode?: 'AUTO' | 'DIRECTOR'
   exportFormat: 'DOCX' | 'Markdown' | 'TXT' | 'EPUB'
+  /** Full path of the author's default export folder (app settings). */
+  exportDirectory?: string
   platform: string
   theme: 'light' | 'system' | 'dark'
   providerId?: string
@@ -1029,6 +1161,7 @@ export interface VolumeLifecycleProjection {
   latestHandoff: Record<string, unknown> | null
   volumeDirectionRetryAvailable?: boolean
   routeReplans: Record<string, unknown>[]
+  unfinishedChapterPlans?: Array<{ modelRunId: string; chapterId: string; chapterNumber: number; status: 'RUNNING' | 'UNKNOWN_REMOTE_OUTCOME' }>
   owner: string
 }
 
@@ -1040,12 +1173,12 @@ export type BookHealthProjection = LongFormHealthProjectionR1
 
 export interface HistoryEntry {
   id: string
-  kind: 'VERSION' | 'CHANGE_REQUEST' | 'RETCON'
+  kind: 'VERSION' | 'CHANGE_REQUEST' | 'RETCON' | 'AUTOPILOT'
   source?: string | null
   targetClass?: string | null
   authorityType?: string | null
   title: string
-  status: 'draft' | 'impact_ready' | 'approved' | 'applied' | 'rejected'
+  status: 'draft' | 'impact_ready' | 'approved' | 'applied' | 'rejected' | 'stopped'
   createdAt: string
   summary: string
   impact: string
@@ -1055,7 +1188,7 @@ export interface HistoryEntry {
 
 export interface HistoryProjection {
   entries: PageResult<HistoryEntry>
-  stats: { versions: number; changes: number; retcons: number; pending: number }
+  stats: { versions: number; changes: number; retcons: number; pending: number; autopilot?: number }
 }
 
 export interface SearchHit {
@@ -1085,6 +1218,75 @@ export interface ProjectBundle {
   signing: SigningProjection
   canon: CanonData
   settings: SettingsProjection
+}
+
+/** S1-B: one recorded autopilot action or failure, mirrored from production_events. */
+export interface AutopilotActionRecord {
+  action: string
+  target?: string | null
+  commandType?: string | null
+  commandId?: string | null
+  finalStatus?: string | null
+  replayed?: boolean
+  at?: string
+  reason?: string
+  error?: string
+  failureClass?: string
+  failure?: Record<string, unknown> | null
+  [key: string]: unknown
+}
+
+export interface AutopilotPendingDecision {
+  id?: string
+  title?: string
+  summary?: string
+  decisionType?: string
+  status?: string
+  [key: string]: unknown
+}
+
+export interface AutopilotStatusProjection {
+  projectId: string
+  mode: string
+  runState: string
+  phase?: string | null
+  signingStatus?: string | null
+  committedChapters: number
+  nextChapter?: { id?: string; number?: number; title?: string; executionMode?: string; [key: string]: unknown } | null
+  productionStage?: string | null
+  waiting: boolean
+  canResume: boolean
+  pendingDecisions: AutopilotPendingDecision[]
+  requiresAuthor: boolean
+  actions: AutopilotActionRecord[]
+  lastFailure?: AutopilotActionRecord | null
+}
+
+export type AutopilotRunStatus = 'WAITING' | 'STOPPED' | 'COMPLETED' | 'TARGET_REACHED' | 'STEP_LIMIT'
+
+export interface AutopilotRunReport {
+  projectId: string
+  status: AutopilotRunStatus
+  reason?: string
+  failureClass?: string
+  failure?: Record<string, unknown> | null
+  stepsExecuted?: number
+  actions?: AutopilotActionRecord[]
+  export?: Record<string, unknown> | null
+}
+
+export interface AutopilotRunInput {
+  projectId?: string
+  creation?: Record<string, unknown>
+  maxSteps?: number
+  maxChapterAttempts?: number
+  targetChapters?: number
+  endingSummary?: string
+  autoHandoff?: boolean
+  requestedAt?: string
+  commandId?: string
+  idempotencyKey?: string
+  expectedRevision?: number
 }
 
 export interface CommandReceipt {
@@ -1123,7 +1325,6 @@ export type CommandType =
   | 'project_rename'
   | 'market_refresh'
   | 'market_opportunity_select'
-  | 'market_pulse_refresh'
   | 'story_directions_generate'
   | 'pitch_regenerate'
   | 'pitch_select'
@@ -1138,13 +1339,15 @@ export type CommandType =
   | 'memory_correction_revoke'
   | 'opening_ready'
   | 'opening_start_creating'
-  | 'book_plan_create'
   | 'book_plan_revise'
   | 'planning_create_volume_intent'
   | 'planning_create_volume_plan'
   | 'planning_prepare_next_chapter'
   | 'planning_compile_chapter_plan'
+  | 'autopilot_run'
+  | 'planning_confirm_interrupted'
   | 'production_start'
+  | 'chapter_revision_confirm'
   | 'production_pause'
   | 'production_resume'
   | 'production_cancel'
@@ -1152,9 +1355,6 @@ export type CommandType =
   | 'repair_plan_create'
   | 'repair_authorize'
   | 'repair_execute'
-  | 'volume_plan_build'
-  | 'volume_production_start'
-  | 'volume_production_pause'
   | 'volume_close'
   | 'volume_replan_route'
   | 'volume_handoff'
@@ -1163,7 +1363,6 @@ export type CommandType =
   | 'thread_responsibility_adjust'
   | 'thread_withdraw_decide'
   | 'gate_policy_update'
-  | 'revision_request'
   | 'change_request_create'
   | 'impact_preflight'
   | 'impact_expand'
@@ -1208,6 +1407,7 @@ export interface FrontendPort {
   queryStorySetup(request: ProjectQueryRequest): Promise<StorySetupProjection>
   queryCraftSetup(request: ProjectQueryRequest): Promise<CraftSetupProjection>
   queryOwnerCorrections(request: ProjectQueryRequest): Promise<{ items: OwnerCorrection[] }>
+  queryMemoryView(request: ProjectQueryRequest): Promise<WorkMemoryView>
   queryOpeningReady(request: ProjectQueryRequest): Promise<OpeningReadyProjection>
   queryAssistantRepairPlan(request: ProjectQueryRequest & { question: string }): Promise<AssistantRepairPlan>
   queryBackups(request: ProjectQueryRequest): Promise<{ projectId: string; backups: BackupEntry[] }>
@@ -1221,30 +1421,31 @@ export interface FrontendPort {
   queryChapterList(request: ProjectQueryRequest & { volumeId: string }): Promise<PageResult<ChapterListItem>>
   queryChapterFinal(request: ProjectQueryRequest & { chapterId: string }): Promise<ChapterProjection>
   queryChapterVersions(request: ProjectQueryRequest & { chapterId: string }): Promise<PageResult<VersionProjection>>
+  queryChapterVersion(request: ProjectQueryRequest & { chapterId: string; versionId: string }): Promise<ChapterVersionDetail>
+  exportChapterVersion(request: { projectId: string; chapterId: string; versionId: string; outputDir?: string }): Promise<ChapterVersionExport>
   queryExportCapability(request: ProjectQueryRequest): Promise<ExportCapabilityProjection>
-  createExport(request: { projectId: string; requestId: string; format: 'TXT' }): Promise<ExportReceiptProjection>
+  createExport(request: { projectId: string; requestId: string; format: 'TXT'; volumeId?: string; outputDir?: string }): Promise<ExportReceiptProjection>
   queryExportReceipt(request: { projectId: string; requestId: string }): Promise<ExportQueryProjection>
   queryLatestExportReceipt(request: ProjectQueryRequest): Promise<ExportQueryProjection>
+  queryExportDirectory(): Promise<{ defaultDirectory: string; source: 'SAVED' | 'SYSTEM_DEFAULT' }>
+  setExportDirectory(request: { directory: string }): Promise<{ defaultDirectory: string; source: 'SAVED' }>
+  pickExportDirectory(request?: { startDirectory?: string }): Promise<{ cancelled: boolean; directory: string | null }>
   queryCanon(request: ProjectQueryRequest): Promise<CanonProjection>
   queryRetconContext(request: ProjectQueryRequest & { query?: string }): Promise<RetconContextProjection>
   queryDependencySummaryBootstrap(request: ProjectQueryRequest): Promise<DependencySummaryBootstrapProjection>
   queryBookHealth(request: ProjectQueryRequest): Promise<BookHealthProjection>
   queryBookHealthFactorSources(request: ProjectQueryRequest & { factorCode: string }): Promise<HealthSourcePage>
-  queryHistory(request: ProjectQueryRequest & { kind?: 'all' | 'VERSION' | 'CHANGE_REQUEST' | 'RETCON' }): Promise<HistoryProjection>
+  queryHistory(request: ProjectQueryRequest & { kind?: 'all' | 'VERSION' | 'CHANGE_REQUEST' | 'RETCON' | 'AUTOPILOT' }): Promise<HistoryProjection>
+  queryAutopilotStatus(request: ProjectQueryRequest): Promise<AutopilotStatusProjection>
   queryChangeRequest(request: ProjectQueryRequest & { changeRequestId: string }): Promise<Record<string, unknown>>
   queryProjectSettings(request: ProjectQueryRequest): Promise<SettingsProjection>
   searchFulltext(request: ProjectQueryRequest & { text: string }): Promise<PageResult<SearchHit>>
   queryMarketOpportunities(): Promise<MarketDiscoveryProjection>
   queryGlobalSettings(): Promise<SettingsProjection>
-  queryNarrativeState(request: NarrativeRuntimeQueryRequest): Promise<NarrativeStateProjection>
   queryContinuity(request: NarrativeRuntimeQueryRequest): Promise<ContinuityProjection>
   queryPendingWithdrawRequests(request: ProjectQueryRequest): Promise<PendingWithdrawRequestsProjection>
-  queryVolumeProgress(request: NarrativeRuntimeQueryRequest & { volumeId: string; taskIds?: string[] }): Promise<import('../generated/contracts').VolumeProgressProjection>
-  queryContextManifest(request: NarrativeRuntimeQueryRequest & { executionMode?: 'OPENING_BOOTSTRAP' | 'LONG_FORM' }): Promise<NarrativeContextProjection>
-  queryPlanStale(request: NarrativeRuntimeQueryRequest & { compiledFromProjectRevision: number; compiledFromStateDigest: string; currentStateDigest?: string }): Promise<PlanStaleProjection>
   queryPlanRoute(request: Omit<NarrativeRuntimeQueryRequest, 'currentChapter'> & { volumeId: string }): Promise<PlanningRouteProjection>
   queryVolumeLifecycle(request: ProjectQueryRequest & { volumeId: string }): Promise<VolumeLifecycleProjection>
-  queryEndgameStatus(request: ProjectQueryRequest): Promise<CompletionStatusProjection>
   queryCompletionStatus(request: ProjectQueryRequest): Promise<CompletionStatusProjection>
   queryEndgameMappingOptions(request: ProjectQueryRequest): Promise<EndgameMappingWorkflowProjection>
   queryEndgameAdvice(request: ProjectQueryRequest): Promise<SoftCreativeAdviceProjection>
@@ -1252,6 +1453,12 @@ export interface FrontendPort {
   supportSession(request: { projectId: string; question: string; mode?: 'INSPECT' | 'DIAGNOSE'; scope?: string } & NarrativeRuntimeQueryRequest): Promise<SupportSessionProjection>
   supportCheckpointResume(request: { projectId: string; checkpointId: string }): Promise<SupportCheckpointProjection>
   executeCommand(request: CommandRequest, onStatus?: (status: CommandStatus, message: string) => void): Promise<CommandReceipt>
+  /**
+   * S1-B: autopilot_run is an orchestration write command. Its reply is the
+   * run report itself (status/reason/actions/export), not a single-entity
+   * command receipt, so it travels through its own port method.
+   */
+  runAutopilot(request: AutopilotRunInput): Promise<AutopilotRunReport>
   testProvider(settings: ProviderSettingsInput, onStatus?: (status: CommandStatus, message: string) => void): Promise<CommandReceipt>
   listProviderModels(settings: ProviderSettingsInput): Promise<ProviderModelList>
 }

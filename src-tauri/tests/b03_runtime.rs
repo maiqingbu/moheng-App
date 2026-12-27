@@ -5,8 +5,8 @@ use ai_novel_production_system_core::project_db::paths::AppPaths;
 use ai_novel_production_system_core::project_db::{ManagerError, ProjectHandle, ProjectManager};
 use ai_novel_production_system_core::runtime::{
     lease_expiry, DurableJobService, DurableModelRunner, FakeModelTransport, JobSpec,
-    MemorySecretStore, ModelRunSpec, ModelTransport, ModelTransportDiagnostic, RuntimeError,
-    SecretStore, TransportFailure, TransportResponse, TransportUsage,
+    MemorySecretStore, ModelRunSpec, ModelRunStart, ModelTransport, ModelTransportDiagnostic,
+    RuntimeError, SecretStore, TransportFailure, TransportResponse, TransportUsage,
 };
 use libsql_rusqlite::Connection;
 use serde_json::{json, Value};
@@ -307,6 +307,434 @@ fn b03_model_run_and_budget_reservation_exist_before_transport_send() {
             )
             .unwrap(),
         "COMPLETED"
+    );
+}
+
+#[test]
+fn b03_three_phase_registration_is_durable_before_send_and_records_after() {
+    let (_temp, _manager, connection) = project();
+    DurableJobService::start_job(&connection, &job_spec(), NOW).unwrap();
+    DurableJobService::transition(
+        &connection,
+        "p1",
+        "job:111111111111111111111111",
+        "RUNNING",
+        NOW,
+    )
+    .unwrap();
+    let spec = model_spec();
+    let mut transport = FakeModelTransport::success(json!({"draft":"hello"}));
+    let plan = match DurableModelRunner::register(&connection, &mut transport, &spec, NOW).unwrap() {
+        ModelRunStart::Ready(plan) => plan,
+        ModelRunStart::Completed(_) => panic!("fresh run must not replay"),
+    };
+    // Phase A has persisted the send boundary; phase B has not run yet.
+    assert_eq!(transport.send_calls(), 0);
+    assert_eq!(
+        connection
+            .query_row::<String, _, _>(
+                "SELECT status FROM model_runs WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "RUNNING"
+    );
+    assert_eq!(
+        connection
+            .query_row::<String, _, _>(
+                "SELECT status FROM budget_reservations WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "RESERVED"
+    );
+    let response = DurableModelRunner::send(&mut transport, &spec, &plan).unwrap();
+    assert_eq!(transport.send_calls(), 1);
+    let outcome =
+        DurableModelRunner::record(&connection, &mut transport, &spec, &plan, Ok(response), NOW)
+            .unwrap();
+    assert_eq!(outcome.status, "COMPLETED");
+    assert_eq!(
+        connection
+            .query_row::<String, _, _>(
+                "SELECT status FROM model_runs WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "COMPLETED"
+    );
+}
+
+#[test]
+fn b03_staged_response_is_imported_once_and_removed_before_restart_recovery() {
+    let (temp, _manager, connection) = project();
+    let project_dir = AppPaths::new(temp.path()).project_dir("p1").unwrap();
+    DurableJobService::start_job(&connection, &job_spec(), NOW).unwrap();
+    DurableJobService::transition(
+        &connection,
+        "p1",
+        "job:111111111111111111111111",
+        "RUNNING",
+        NOW,
+    )
+    .unwrap();
+    let spec = model_spec();
+    let mut transport = FakeModelTransport::success(json!({"draft":"staged"}));
+    assert!(matches!(
+        DurableModelRunner::register(&connection, &mut transport, &spec, NOW).unwrap(),
+        ModelRunStart::Ready(_)
+    ));
+    let response = TransportResponse {
+        raw_response: json!({"draft":"staged"}).to_string(),
+        usage: TransportUsage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cached_tokens: None,
+            provider_reported_cost_cents: Some(3),
+            latency_ms: 5,
+            provider_request_id: Some("req:staged".into()),
+        },
+    };
+    let staged =
+        DurableModelRunner::stage_pending_response(&project_dir, &spec, &response, NOW).unwrap();
+    assert!(staged.is_file());
+
+    let imported =
+        DurableModelRunner::import_pending_responses(&connection, &project_dir, "p1", NOW).unwrap();
+    assert_eq!(imported, 1);
+    assert!(!staged.is_file());
+    assert_eq!(
+        connection
+            .query_row::<String, _, _>(
+                "SELECT status FROM model_runs WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "COMPLETED"
+    );
+    assert_eq!(
+        connection
+            .query_row::<i64, _, _>(
+                "SELECT total_cost_cents FROM project_runtime_state WHERE project_id = 'p1'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        3
+    );
+
+    DurableJobService::recover_after_restart(&connection, "p1", NOW).unwrap();
+    assert_eq!(
+        connection
+            .query_row::<String, _, _>(
+                "SELECT status FROM model_runs WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "COMPLETED"
+    );
+    assert_eq!(
+        connection
+            .query_row::<String, _, _>(
+                "SELECT status FROM jobs WHERE job_id = 'job:111111111111111111111111'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "PAUSED"
+    );
+}
+
+#[test]
+fn b03_pending_response_import_settles_cost_only_once() {
+    let (temp, _manager, connection) = project();
+    let project_dir = AppPaths::new(temp.path()).project_dir("p1").unwrap();
+    DurableJobService::start_job(&connection, &job_spec(), NOW).unwrap();
+    DurableJobService::transition(
+        &connection,
+        "p1",
+        "job:111111111111111111111111",
+        "RUNNING",
+        NOW,
+    )
+    .unwrap();
+    let spec = model_spec();
+    let mut transport = FakeModelTransport::success(json!({"draft":"staged"}));
+    assert!(matches!(
+        DurableModelRunner::register(&connection, &mut transport, &spec, NOW).unwrap(),
+        ModelRunStart::Ready(_)
+    ));
+    let response = TransportResponse {
+        raw_response: json!({"draft":"staged"}).to_string(),
+        usage: TransportUsage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cached_tokens: None,
+            provider_reported_cost_cents: Some(3),
+            latency_ms: 5,
+            provider_request_id: Some("req:staged".into()),
+        },
+    };
+    DurableModelRunner::stage_pending_response(&project_dir, &spec, &response, NOW).unwrap();
+    let pending = DurableModelRunner::read_pending_response(&project_dir, &spec.model_run_id)
+        .unwrap()
+        .expect("staged response");
+    DurableModelRunner::record_pending_response(&connection, &pending, NOW).unwrap();
+    // A crash between commit and file removal replays the same staged file.
+    DurableModelRunner::record_pending_response(&connection, &pending, NOW).unwrap();
+    assert_eq!(
+        connection
+            .query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM model_usage WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        connection
+            .query_row::<i64, _, _>(
+                "SELECT total_cost_cents FROM project_runtime_state WHERE project_id = 'p1'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn b03_paused_writer_lets_another_writer_save_and_resumes_after() {
+    let (_temp, manager, handle) = project();
+    handle.pause_writer();
+    let writer_manager = manager.clone();
+    let writer = std::thread::spawn(move || {
+        let other = writer_manager
+            .open("p1", "", NOW)
+            .expect("a paused handle must not block another writer");
+        other
+            .execute("UPDATE project_meta SET updated_at=?1", [NOW])
+            .expect("save succeeds while the model call is in flight");
+        drop(other);
+    });
+    writer.join().unwrap();
+    // A-01: dropping a short command's handle must not clear the production
+    // handle's pause marker; pause/cancel still see the chapter as running.
+    assert!(manager.production_is_running("p1", NOW).unwrap());
+    assert!(manager.writer_is_held("p1").unwrap());
+    // Even a short handle opened and dropped on the same thread must not clear
+    // another handle's marker (ownership is per pause token, not per thread).
+    {
+        let same_thread = manager
+            .open("p1", "", NOW)
+            .expect("paused project stays openable for a short save");
+        same_thread
+            .execute("UPDATE project_meta SET updated_at=?1", [NOW])
+            .expect("same-thread save succeeds");
+    }
+    assert!(manager.production_is_running("p1", NOW).unwrap());
+    handle
+        .resume_writer()
+        .expect("the writer is free again after the save");
+    // The resumed handle keeps working on the same connection.
+    assert_eq!(
+        handle
+            .query_row::<i64, _, _>("SELECT COUNT(*) FROM project_meta", [], |row| row
+                .get(0))
+            .unwrap(),
+        1
+    );
+    drop(handle);
+    assert!(!manager.production_is_running("p1", NOW).unwrap());
+}
+
+#[test]
+fn b03_dropped_paused_handle_releases_only_its_own_marker() {
+    let (_temp, manager, handle) = project();
+    handle.pause_writer();
+    assert!(manager.production_is_running("p1", NOW).unwrap());
+    drop(handle);
+    assert!(!manager.production_is_running("p1", NOW).unwrap());
+    let reopened = manager.open("p1", "", NOW).expect("project can be reopened");
+    drop(reopened);
+}
+
+#[test]
+fn b03_same_session_retry_imports_staged_response_without_unknown() {
+    let (temp, _manager, connection) = project();
+    let project_dir = AppPaths::new(temp.path()).project_dir("p1").unwrap();
+    DurableJobService::start_job(&connection, &job_spec(), NOW).unwrap();
+    DurableJobService::transition(
+        &connection,
+        "p1",
+        "job:111111111111111111111111",
+        "RUNNING",
+        NOW,
+    )
+    .unwrap();
+    let spec = model_spec();
+    let mut transport = FakeModelTransport::success(json!({"draft":"staged"}));
+    assert!(matches!(
+        DurableModelRunner::register(&connection, &mut transport, &spec, NOW).unwrap(),
+        ModelRunStart::Ready(_)
+    ));
+    let response = TransportResponse {
+        raw_response: json!({"draft":"staged"}).to_string(),
+        usage: TransportUsage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cached_tokens: None,
+            provider_reported_cost_cents: Some(3),
+            latency_ms: 5,
+            provider_request_id: Some("req:staged".into()),
+        },
+    };
+    let staged =
+        DurableModelRunner::stage_pending_response(&project_dir, &spec, &response, NOW).unwrap();
+    assert!(staged.is_file());
+
+    let outcome = DurableModelRunner::complete_staged_response(
+        &connection,
+        &project_dir,
+        &spec,
+        NOW,
+    )
+    .unwrap()
+    .expect("a same-session retry must replay the staged reply");
+    assert_eq!(outcome.status, "COMPLETED");
+    assert!(outcome.replayed);
+    assert!(outcome.parsed.is_none());
+    assert_eq!(
+        DurableModelRunner::persisted_parsed_response(
+            &connection,
+            "mr:aaaaaaaaaaaaaaaaaaaaaaaa"
+        )
+        .unwrap(),
+        Some(json!({"draft":"staged"}))
+    );
+    assert!(!staged.is_file());
+    assert_eq!(
+        connection
+            .query_row::<String, _, _>(
+                "SELECT status FROM model_runs WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "COMPLETED"
+    );
+    assert_eq!(
+        connection
+            .query_row::<i64, _, _>(
+                "SELECT total_cost_cents FROM project_runtime_state WHERE project_id = 'p1'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        connection
+            .query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM model_runs WHERE status = 'UNKNOWN_REMOTE_OUTCOME'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        0
+    );
+    // A second retry has no staged file and keeps the completed run intact.
+    assert!(DurableModelRunner::complete_staged_response(
+        &connection,
+        &project_dir,
+        &spec,
+        NOW
+    )
+    .unwrap()
+    .is_none());
+    DurableJobService::recover_after_restart(&connection, "p1", NOW).unwrap();
+    assert_eq!(
+        connection
+            .query_row::<String, _, _>(
+                "SELECT status FROM model_runs WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "COMPLETED"
+    );
+    assert_eq!(
+        connection
+            .query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM model_usage WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn b03_import_pending_responses_discards_stale_non_running_residue() {
+    let (temp, _manager, connection) = project();
+    let project_dir = AppPaths::new(temp.path()).project_dir("p1").unwrap();
+    DurableJobService::start_job(&connection, &job_spec(), NOW).unwrap();
+    DurableJobService::transition(
+        &connection,
+        "p1",
+        "job:111111111111111111111111",
+        "RUNNING",
+        NOW,
+    )
+    .unwrap();
+    let spec = model_spec();
+    let mut transport = FakeModelTransport::success(json!({"draft":"stale"}));
+    assert!(matches!(
+        DurableModelRunner::register(&connection, &mut transport, &spec, NOW).unwrap(),
+        ModelRunStart::Ready(_)
+    ));
+    let response = TransportResponse {
+        raw_response: json!({"draft":"stale"}).to_string(),
+        usage: TransportUsage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cached_tokens: None,
+            provider_reported_cost_cents: Some(3),
+            latency_ms: 5,
+            provider_request_id: Some("req:stale".into()),
+        },
+    };
+    let staged =
+        DurableModelRunner::stage_pending_response(&project_dir, &spec, &response, NOW).unwrap();
+    assert!(staged.is_file());
+    // The run already moved out of RUNNING: this staged reply is stale.
+    connection
+        .execute(
+            "UPDATE model_runs SET status='UNKNOWN_REMOTE_OUTCOME' WHERE model_run_id='mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+            [],
+        )
+        .unwrap();
+
+    let imported =
+        DurableModelRunner::import_pending_responses(&connection, &project_dir, "p1", NOW).unwrap();
+    assert_eq!(imported, 0);
+    assert!(!staged.is_file());
+    assert_eq!(
+        connection
+            .query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM model_usage WHERE model_run_id = 'mr:aaaaaaaaaaaaaaaaaaaaaaaa'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        0
     );
 }
 
@@ -1206,6 +1634,25 @@ fn b03_restart_recovery_projects_unknown_decision_state() {
         "WAITING_DECISION"
     );
     assert_eq!(connection.query_row::<i64, _, _>("SELECT COUNT(*) FROM decisions WHERE decision_type='UNKNOWN_REMOTE_OUTCOME' AND outcome='OPEN'", [], |row| row.get(0)).unwrap(), 1);
+
+    use ai_novel_production_system_core::repositories::ui_projection::decisions;
+    let pending = decisions(&connection, "p1", Some("pending"), None, 10).unwrap();
+    assert_eq!(pending["items"][0]["title"], "模型调用结果待确认");
+    DurableModelRunner::resolve_unknown_terminal(
+        &connection,
+        "mr:aaaaaaaaaaaaaaaaaaaaaaaa",
+        "MARK_FAILED",
+        "2026-08-27T00:02:01Z",
+    )
+    .unwrap();
+    let resolved = decisions(&connection, "p1", Some("resolved"), None, 10).unwrap();
+    assert_eq!(resolved["items"][0]["id"], pending["items"][0]["id"]);
+    assert_eq!(resolved["items"][0]["title"], "模型调用已标记失败");
+    assert_eq!(resolved["items"][0]["summary"], "这次结果未确认的模型调用已标记失败。");
+    assert_eq!(
+        connection.query_row::<i64, _, _>("SELECT COUNT(*) FROM model_runs", [], |row| row.get(0)).unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -2387,4 +2834,67 @@ fn b03_tampering_with_control_result_fails_receipt_digest_verification() {
             .find_project_command_receipt("p1", "b03-tamper-pause-key"),
         Err(ManagerError::ProjectCommandReceiptDigestMismatch)
     ));
+}
+
+#[test]
+fn late_standalone_planning_response_does_not_override_an_unknown_result_decision() {
+    struct LateReply;
+    impl ModelTransport for LateReply {
+        fn before_raw_persist(&mut self, connection: &Connection, spec: &ModelRunSpec) -> Result<(), RuntimeError> {
+            ai_novel_production_system_core::repositories::runtime::confirm_interrupted_chapter_plan(
+                connection, "p1", "chapter-late", &spec.model_run_id, NOW,
+            )?;
+            Ok(())
+        }
+
+        fn send(&mut self, _: &ModelRunSpec, _: &str) -> Result<TransportResponse, TransportFailure> {
+            Ok(TransportResponse {
+                raw_response: json!({"draft":"late"}).to_string(),
+                usage: TransportUsage::default(),
+            })
+        }
+    }
+
+    let (_temp, _manager, connection) = project();
+    connection.execute(
+        "INSERT INTO artifacts(artifact_id,project_id,artifact_type,scope_level,scope_key,version,schema_version,artifact_status,payload_hash,provenance_json,created_at) VALUES ('context:late','p1','ContextManifest','CHAPTER',?1,1,'r1','COMMITTED',?2,'{}',?3)",
+        libsql_rusqlite::params![json!({"level":"CHAPTER","chapterId":"chapter-late"}).to_string(), "a".repeat(64), NOW],
+    ).unwrap();
+    let mut spec = model_spec();
+    spec.job_id = None;
+    spec.step_id = None;
+    spec.capability = "PLAN_CHAPTER_CRAFT".into();
+    spec.context_manifest_ref = Some("context:late".into());
+    let result = DurableModelRunner::execute(&connection, &mut LateReply, &spec, NOW);
+    assert!(matches!(result, Err(RuntimeError::UnknownRemoteOutcome)));
+    let status: String = connection.query_row(
+        "SELECT status FROM model_runs WHERE model_run_id=?1",
+        [&spec.model_run_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(status, "UNKNOWN_REMOTE_OUTCOME");
+}
+
+#[test]
+fn restart_keeps_uncommitted_standalone_planner_reply_and_opens_one_decision() {
+    let (temp, _manager, connection) = project();
+    let model_run_id = "mr:restart-standalone";
+    connection.execute(
+        "INSERT INTO model_runs(model_run_id,project_id,provider,model,idempotency_key,capability,status,created_at,updated_at) VALUES (?1,'p1','fake','fake','restart-key','PLAN_CHAPTER_CRAFT','RUNNING',?2,?2)",
+        libsql_rusqlite::params![model_run_id,NOW],
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO model_responses(response_id,project_id,model_run_id,raw_response,response_digest,received_at) VALUES ('response:restart','p1',?1,'{}',?2,?3)",
+        libsql_rusqlite::params![model_run_id,"a".repeat(64),NOW],
+    ).unwrap();
+    drop(connection);
+    let reopened = ProjectManager::new(AppPaths::new(temp.path()));
+    for _ in 0..2 {
+        reopened.recover_interrupted_production().unwrap();
+    }
+    let connection = reopened.open("p1", "", NOW).unwrap();
+    let actual: (String, String, i64) = connection.query_row(
+        "SELECT m.status,r.raw_response,(SELECT COUNT(*) FROM decisions d WHERE d.source_ref=m.model_run_id AND d.outcome='OPEN') FROM model_runs m JOIN model_responses r USING (model_run_id) WHERE m.model_run_id=?1",
+        [model_run_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).unwrap();
+    assert_eq!(actual, ("UNKNOWN_REMOTE_OUTCOME".into(), "{}".into(), 1));
 }

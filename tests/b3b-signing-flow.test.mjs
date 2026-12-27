@@ -9,7 +9,7 @@ const read = path => readFileSync(resolve(root, path), 'utf8')
 test('signing evaluation uses durable model execution and separate confirmation', () => {
   const signing = read('src-tauri/src/signing.rs')
   const commands = read('src-tauri/src/commands.rs')
-  assert.match(signing, /execute_production_model\(/)
+  assert.match(signing, /execute_production_model_with_profile_once\(/)
   assert.match(signing, /SIGNING_EVALUATION_CAPABILITY/)
   assert.match(signing, /confirm_signing_platform/)
   assert.match(commands, /"signing_confirm"\s*=>/)

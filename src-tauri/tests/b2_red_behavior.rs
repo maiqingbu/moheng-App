@@ -131,6 +131,10 @@ impl BehaviorGateway {
 }
 
 impl ProductionModelGateway for BehaviorGateway {
+    fn allows_derived_story_bible(&self) -> bool {
+        false
+    }
+
     fn enforces_chapter_length(&self) -> bool {
         self.enforce_length.load(Ordering::SeqCst)
     }
@@ -704,6 +708,20 @@ fn create_story_setup_seed(state: &KernelState, prefix: &str) -> String {
     )
     .expect("create project");
     let project_id = created["projectId"].as_str().unwrap().to_owned();
+    // S0-C: fixture prose ends in plain CJK filler with no hook cue; keep the
+    // legacy balanced policy here so these behaviour tests exercise their own
+    // contracts. Strict policy is covered by dedicated quality tests.
+    let connection = state
+        .manager
+        .open(&project_id, "b2-support", NOW)
+        .expect("open fixture project");
+    connection
+        .execute(
+            "INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,'qualityPolicy','\"balanced\"',?2) ON CONFLICT(project_id,setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
+            libsql_rusqlite::params![&project_id, NOW],
+        )
+        .expect("fixture quality policy");
+    drop(connection);
     install_opening_fixture_gate_rules(state, &project_id, prefix);
     command(
         state,
@@ -2864,6 +2882,83 @@ fn p1_the_approved_book_plan_records_each_mystery_layer() {
 }
 
 #[test]
+fn p105_mystery_is_resolved_reads_the_recorded_obligation_lifecycle() {
+    let (state, _temp, _gateway) = state_with(true, false);
+    let (project_id, _) = create_approved_book_plan(&state);
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    use ai_novel_production_system_core::repositories::narrative::NarrativeRepository;
+    assert!(!NarrativeRepository::mystery_is_resolved(&connection, &project_id, Some("mystery:book:1")).unwrap());
+    assert!(!NarrativeRepository::mystery_is_resolved(&connection, &project_id, Some("mystery:book:2")).unwrap());
+    connection.execute(
+        "UPDATE narrative_obligations SET lifecycle='RESOLVED' WHERE project_id=?1 AND obligation_id='mystery:book:1'",
+        [&project_id],
+    ).unwrap();
+    assert!(NarrativeRepository::mystery_is_resolved(&connection, &project_id, Some("mystery:book:1")).unwrap());
+    assert!(!NarrativeRepository::mystery_is_resolved(&connection, &project_id, Some("mystery:book:2")).unwrap());
+    connection.execute(
+        "INSERT INTO narrative_obligations(obligation_id,project_id,scope,obligation_type,authority_level,source_artifact_id,source_version,description,lifecycle,last_touched_chapter_id,aging_score,created_at,updated_at) SELECT 'resolved-promise',project_id,scope,'CONTINUITY_CANDIDATE',authority_level,source_artifact_id,source_version,'promise','RESOLVED','',0,'2026-12-23T00:00:00Z','2026-12-23T00:00:00Z' FROM narrative_obligations WHERE project_id=?1 LIMIT 1",
+        [&project_id],
+    ).unwrap();
+    assert!(!NarrativeRepository::mystery_is_resolved(&connection, &project_id, Some("resolved-promise")).unwrap());
+}
+
+#[test]
+fn p105_open_threads_always_include_book_mysteries_even_when_many_threads_are_open() {
+    let (state, _temp, _gateway) = state_with(true, false);
+    let (project_id, _) = create_approved_book_plan(&state);
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    // Busy continuity threads, newer than the mystery, used to fill the
+    // eight-item window and push the book's mystery out.
+    let (source_artifact_id, source_version): (String, i64) = connection
+        .query_row(
+            "SELECT source_artifact_id,source_version FROM narrative_obligations WHERE project_id=?1 AND obligation_type='MYSTERY' LIMIT 1",
+            [&project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    for index in 0..20 {
+        connection
+            .execute(
+                "INSERT INTO narrative_obligations (obligation_id,project_id,scope,obligation_type,authority_level,source_artifact_id,source_version,description,lifecycle,last_touched_chapter_id,aging_score,created_at,updated_at) VALUES (?1,?2,'BOOK','CONTINUITY_CANDIDATE','C',?5,?6,?3,'PROGRESSING','',0,'2026-12-23T00:00:00Z',?4)",
+                libsql_rusqlite::params![
+                    format!("busy-thread-{index:02}"),
+                    project_id,
+                    format!("未收束线索 {index}"),
+                    format!("2026-12-23T00:00:{index:02}Z"),
+                    source_artifact_id,
+                    source_version,
+                ],
+            )
+            .unwrap();
+    }
+    use ai_novel_production_system_core::repositories::narrative::NarrativeRepository;
+    let open = NarrativeRepository::open_candidate_threads(&connection, &project_id, 8).unwrap();
+    assert_eq!(open.len(), 8, "{open:?}");
+    assert!(
+        open.iter()
+            .any(|thread| thread["threadRef"] == "thread:mystery:book:1"),
+        "{open:?}"
+    );
+    assert!(
+        open.iter().any(|thread| thread["threadRef"] == "thread:busy-thread-19"),
+        "{open:?}"
+    );
+    // Without any mystery the window still returns the recent threads only.
+    connection
+        .execute(
+            "UPDATE narrative_obligations SET lifecycle='RESOLVED' WHERE obligation_type='MYSTERY'",
+            [],
+        )
+        .unwrap();
+    let open_without_mystery =
+        NarrativeRepository::open_candidate_threads(&connection, &project_id, 8).unwrap();
+    assert_eq!(open_without_mystery.len(), 8, "{open_without_mystery:?}");
+    assert!(open_without_mystery
+        .iter()
+        .all(|thread| thread["threadRef"] != "thread:mystery:book:1"));
+}
+
+#[test]
 fn p2_the_setup_and_direction_steps_are_given_their_skills() {
     // P2: story directions and the book and volume directions never called
     // a skill (the story bible: craft_v3_setup).
@@ -3099,15 +3194,15 @@ fn a_chapter_whose_audit_marks_no_event_does_not_fabricate_one() {
 }
 
 #[test]
-fn a_chapter_whose_audit_marks_no_event_records_a_reminder() {
+fn a_chapter_whose_audit_marks_no_event_keeps_the_diagnostic() {
     let (state, _temp, _gateway) = state();
     let (project_id, _) = create_approved_book_plan(&state);
     let connection = state.manager.open(&project_id, "", NOW).unwrap();
     let count: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM decisions d, json_each(d.payload_json,'$.heldBack') h WHERE d.project_id=?1 AND d.decision_type='AUDIT_REMINDER' AND json_extract(h.value,'$.reason')='QC1_MAIN_EVENT_MISSING'",
+        "SELECT COUNT(*) FROM artifacts a JOIN artifact_payloads p USING(artifact_id,version), json_each(p.payload_json,'$.audit.normalization.heldBack') h WHERE a.project_id=?1 AND a.artifact_type='ReviewReport' AND a.artifact_status='COMMITTED' AND json_extract(h.value,'$.reason')='QC1_MAIN_EVENT_MISSING'",
         [&project_id], |row| row.get(0)
     ).unwrap();
-    assert!(count > 0, "缺少有证据的事件必须留提醒");
+    assert!(count > 0, "审计报告必须保留事件缺少证据的诊断");
 }
 
 #[test]
@@ -3149,7 +3244,7 @@ fn a_main_event_is_selected_from_final_prose_and_committed_with_its_model_run() 
 }
 
 #[test]
-fn an_unbound_thread_update_leaves_an_audit_reminder_and_keeps_the_committed_story_event() {
+fn an_unbound_thread_update_keeps_the_diagnostic_and_committed_story_event() {
     let (state, _temp, gateway) = state();
     gateway.select_main_event.store(true, Ordering::SeqCst);
     gateway.audit_unbound_thread.store(true, Ordering::SeqCst);
@@ -3160,8 +3255,8 @@ fn an_unbound_thread_update_leaves_an_audit_reminder_and_keeps_the_committed_sto
             "SELECT
           (SELECT COUNT(*) FROM canon_events e JOIN chapters c ON c.chapter_id=e.chapter_id
            WHERE e.project_id=?1 AND c.chapter_no=1 AND c.status='COMMITTED'),
-          (SELECT COUNT(*) FROM decisions d, json_each(d.payload_json,'$.heldBack') item
-           WHERE d.project_id=?1 AND d.decision_type='AUDIT_REMINDER'
+          (SELECT COUNT(*) FROM artifacts a JOIN artifact_payloads p USING(artifact_id,version), json_each(p.payload_json,'$.audit.normalization.heldBack') item
+           WHERE a.project_id=?1 AND a.artifact_type='ReviewReport' AND a.artifact_status='COMMITTED'
              AND json_extract(item.value,'$.reason')='B08_THREAD_AUTHORITY_UNBOUND')",
             [&project_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -3203,7 +3298,7 @@ fn an_unsupported_audit_event_type_does_not_replace_the_evidenced_outcome() {
 }
 
 #[test]
-fn an_invalid_main_event_selection_preserves_facts_and_leaves_a_reminder() {
+fn an_invalid_main_event_selection_preserves_facts_and_keeps_the_diagnostic() {
     let (state, _temp, gateway) = state();
     gateway.select_main_event.store(true, Ordering::SeqCst);
     gateway.invalid_main_event.store(true, Ordering::SeqCst);
@@ -3216,7 +3311,7 @@ fn an_invalid_main_event_selection_preserves_facts_and_leaves_a_reminder() {
     assert!(facts > 0);
     assert_eq!(events, 0);
     let reminders: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM decisions d, json_each(d.payload_json,'$.heldBack') h WHERE d.project_id=?1 AND d.decision_type='AUDIT_REMINDER' AND json_extract(h.value,'$.reason')='QC1_MAIN_EVENT_SELECTION_FAILED'",
+        "SELECT COUNT(*) FROM artifacts a JOIN artifact_payloads p USING(artifact_id,version), json_each(p.payload_json,'$.audit.normalization.heldBack') h WHERE a.project_id=?1 AND a.artifact_type='ReviewReport' AND a.artifact_status='COMMITTED' AND json_extract(h.value,'$.reason')='QC1_MAIN_EVENT_SELECTION_FAILED'",
         [&project_id], |row| row.get(0)
     ).unwrap();
     assert!(reminders > 0);

@@ -5,7 +5,7 @@ import PageHeader from '../components/PageHeader.vue'
 import MetricCard from '../components/MetricCard.vue'
 import { useProjectStore } from '../stores/projectStore'
 import { destinationLabel, factorLabel, healthEvidenceProjection, healthIssueLocation, healthLevelLabel, issueKey, severityLabel, statusLabel, truthClassLabel } from '../presentation/healthLanguage'
-import { isProductUxEvidenceDemoEnabled } from '../presentation/productLanguage'
+import { isProductUxEvidenceDemoEnabled, sanitizeProductText } from '../presentation/productLanguage'
 
 const store = useProjectStore()
 const route = useRoute()
@@ -142,8 +142,8 @@ function openDestination(destination: string) {
         <div class="workspace-cards">
           <article v-for="factor in health.factors" :key="factor.factorCode" class="card pad">
             <div class="card-head"><div><span class="badge" :class="factor.severity === 'risk' ? 'danger' : factor.severity === 'attention' ? 'warning' : 'success'">{{ severityLabel(factor.severity) }}</span><h3 style="margin:8px 0 4px">{{ factorLabel(factor.factorCode) }}</h3></div><small class="muted">{{ truthClassLabel(factor.truthClass) }}</small></div>
-            <p class="card-subtitle">{{ factor.summary }}</p>
-            <p class="muted" style="font-size:12px">{{ factor.detail }}</p>
+            <p class="card-subtitle">{{ sanitizeProductText(factor.summary, '当前暂无检查说明。') }}</p>
+            <p class="muted" style="font-size:12px">{{ sanitizeProductText(factor.detail) }}</p>
             <p v-if="factorSourceCount(factor) > 0" class="muted health-source-count">
               依据：{{ factorSourceCount(factor) }} 条记录
               <span v-if="factor.sourceRefsTruncated">（当前列出前 {{ factor.sourceRefs.length }} 项，完整来源可按页查看）</span>
@@ -156,7 +156,7 @@ function openDestination(destination: string) {
                 <summary>查看来源</summary>
                 <ul>
                   <li v-for="item in factor.sourceRefs" :key="`${item.kind}:${item.ref}`">
-                    <span>{{ sourceKindLabel(item.kind) }}</span><code v-if="store.advancedMode">{{ item.ref }}</code>
+                    <span>{{ sourceKindLabel(item.kind) }}</span>
                   </li>
                 </ul>
               </details>
@@ -164,7 +164,7 @@ function openDestination(destination: string) {
               <div v-if="factorSourcePages[factor.factorCode]" class="health-source-page">
                 <ul>
                   <li v-for="item in factorSourcePages[factor.factorCode].items" :key="`${item.kind}:${item.ref}`">
-                    <span>{{ sourceKindLabel(item.kind) }}</span><code v-if="store.advancedMode">{{ item.ref }}</code>
+                    <span>{{ sourceKindLabel(item.kind) }}</span>
                   </li>
                 </ul>
                 <div class="health-factor-foot">
@@ -189,7 +189,7 @@ function openDestination(destination: string) {
         </div>
         <div v-if="filteredIssues.length" style="display:grid;gap:10px">
           <article v-for="issue in filteredIssues" :key="issueKey(issue)" class="card pad">
-            <div class="card-head"><div><span class="badge" :class="issue.severity === 'risk' ? 'danger' : issue.severity === 'attention' ? 'warning' : 'info'">{{ factorLabel(issue.factorCode) }} · {{ severityLabel(issue.severity) }}</span><h3 style="margin:8px 0 4px">{{ issue.title }}</h3><p class="muted">{{ issue.detail }}</p></div><button class="btn small" @click="openDestination(issue.recommendedDestination)">{{ destinationLabel(issue.recommendedDestination) }}</button></div>
+            <div class="card-head"><div><span class="badge" :class="issue.severity === 'risk' ? 'danger' : issue.severity === 'attention' ? 'warning' : 'info'">{{ factorLabel(issue.factorCode) }} · {{ severityLabel(issue.severity) }}</span><h3 style="margin:8px 0 4px">{{ sanitizeProductText(issue.title, '需要关注的事项') }}</h3><p class="muted">{{ sanitizeProductText(issue.detail, '请打开相关位置核对。') }}</p></div><button class="btn small" @click="openDestination(issue.recommendedDestination)">{{ destinationLabel(issue.recommendedDestination) }}</button></div>
             <div class="banner info"><div><div class="banner-title">相关位置</div><div class="banner-copy">{{ healthIssueLocation(issue) }}<span v-if="issue.dueChapter"> · 预定第 {{ issue.dueChapter }} 章</span></div></div></div>
           </article>
         </div>

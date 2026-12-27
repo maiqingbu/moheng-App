@@ -507,6 +507,29 @@ fn archetype_style_cards_follow_the_project_genre_and_can_be_confirmed() {
 }
 
 #[test]
+fn style_card_confirmation_rejects_an_inverted_target_range() {
+    let fixture = project_with_story_setup();
+    command(
+        &fixture,
+        "style_card_generate",
+        "craft:style-range",
+        json!({"source":"MARKET_ARCHETYPE"}),
+    )
+    .unwrap();
+    let mut edited = setup(&fixture)["styleCard"]["candidates"][0].clone();
+    edited["targets"]["avgParagraphChars"]["min"] = json!(80);
+    edited["targets"]["avgParagraphChars"]["max"] = json!(20);
+    let error = command(
+        &fixture,
+        "style_card_confirm",
+        "craft:style-range-confirm",
+        json!({"candidateId":edited["id"],"card":edited}),
+    )
+    .unwrap_err();
+    assert!(error.starts_with("STYLE_CARD_TARGET_RANGE_INVALID"), "{error}");
+}
+
+#[test]
 fn explicit_archetype_pair_overrides_the_recommendation() {
     let fixture = project_with_story_setup();
     command(

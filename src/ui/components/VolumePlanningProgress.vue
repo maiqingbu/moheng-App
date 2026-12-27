@@ -43,13 +43,13 @@ const stepMarker = (status: StepStatus) => status === 'done' ? '✓' : status ==
 
 <template>
   <section v-if="visible" class="card pad section" data-volume-planning-progress>
-    <div class="card-head"><div><h2 class="card-title">当前卷规划进度</h2><p class="card-subtitle">阶段来自后端持久化运行回执，页面只轮询投影。</p></div><span class="badge" :class="badgeClass">{{ badgeLabel }}</span></div>
+    <div class="card-head"><div><h2 class="card-title">当前卷规划进度</h2><p class="card-subtitle">规划正在分步进行，完成后这里会自动更新进度。</p></div><span class="badge" :class="badgeClass">{{ badgeLabel }}</span></div>
     <div v-if="operation" class="timeline">
       <div v-for="step in steps" :key="step.id" class="timeline-item" :class="step.status">
         <div class="timeline-marker">{{ stepMarker(step.status) }}</div>
         <div><strong>{{ step.label }}</strong><div class="muted" style="font-size:12px">{{ stepStatusLabel(step.status) }}</div></div>
       </div>
     </div>
-    <div v-else class="muted">正在等待后端规划阶段…</div>
+    <div v-else class="muted">正在等待规划继续…</div>
   </section>
 </template>

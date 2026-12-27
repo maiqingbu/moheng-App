@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import type {
+  AutopilotRunReport,
+  AutopilotStatusProjection,
   BookHealthProjection,
   HealthSourcePage,
   CanonProjection,
@@ -30,14 +32,19 @@ import type {
   StorySetupProjection,
   CraftSetupProjection,
   SetupDraftTarget,
+  SupportCheckpointProjection,
   SupportSessionProjection,
   StoryDirectionProjection,
   VersionProjection,
+  ChapterVersionDetail,
+  ChapterVersionExport,
   VolumeDetailProjection,
   VolumeSummary,
-  VolumeLifecycleProjection
+  VolumeLifecycleProjection,
+  WorkMemoryView
 } from '../../application/contracts'
 import { getFrontendPort } from '../../app/providers/runtimePort'
+import { withChapterLengthRange } from '../presentation/chapterLength'
 import {
   isInFlight,
   parseContextHardBudgetFailure,
@@ -68,7 +75,8 @@ export interface CommandBinding {
 }
 
 const emptyPage = <T>(): PageResult<T> => ({ items: [], nextCursor: null, total: 0 })
-type HistoryKind = 'all' | 'VERSION' | 'CHANGE_REQUEST' | 'RETCON'
+type HistoryKind = 'all' | 'VERSION' | 'CHANGE_REQUEST' | 'RETCON' | 'AUTOPILOT'
+export type AutopilotControlState = 'IDLE' | 'RUNNING' | 'PAUSE_REQUESTED' | 'PAUSED' | 'CANCEL_REQUESTED' | 'CANCELLED'
 type RepairOutcomeIdentity = { projectId: string; repairPlanId: string; authorizationId: string }
 type RepairOutcomeRead =
   | { kind: 'receipt'; receipt: CommandReceipt }
@@ -85,6 +93,7 @@ type PendingCommandConfirmation = {
 
 const isFormalWriteCommand = (type: string) =>
   type === 'opening_ready'
+  || type === 'chapter_revision_confirm'
   || ['production_', 'planning_', 'opening_', 'volume_', 'change_request_', 'retcon_', 'repair_', 'thread_'].some(prefix => type.startsWith(prefix))
 
 const isTransportFailure = (error: unknown) => {
@@ -101,6 +110,7 @@ export const useProjectStore = defineStore('project-projection', () => {
   const craftSetup = ref<CraftSetupProjection | null>(null)
   const openingReady = ref<OpeningReadyProjection | null>(null)
   const assistantSession = ref<SupportSessionProjection | null>(null)
+  const assistantCheckpoint = ref<SupportCheckpointProjection | null>(null)
   const production = ref<ProductionCenterProjection | null>(null)
   const volumes = ref<PageResult<VolumeSummary> | null>(null)
   const volumeDetail = ref<VolumeDetailProjection | null>(null)
@@ -114,20 +124,37 @@ export const useProjectStore = defineStore('project-projection', () => {
   const chapterLists = ref<Record<string, PageResult<ChapterListItem>>>({})
   const activeChapter = ref<ChapterProjection | null>(null)
   const chapterVersions = ref<PageResult<VersionProjection>>(emptyPage())
+  const chapterVersionDetail = ref<ChapterVersionDetail | null>(null)
+  const chapterVersionExport = ref<ChapterVersionExport | null>(null)
   const canon = ref<CanonProjection | null>(null)
+  const memoryView = ref<WorkMemoryView | null>(null)
   const health = ref<BookHealthProjection | null>(null)
   const healthFactorSourcePages = ref<Record<string, HealthSourcePage>>({})
   const healthError = ref('')
   const history = ref<HistoryProjection | null>(null)
   const historyKind = ref<HistoryKind | null>(null)
   const settings = ref<SettingsProjection | null>(null)
+  const autopilotStatus = ref<AutopilotStatusProjection | null>(null)
+  const autopilotRunning = ref(false)
+  const autopilotControl = ref<AutopilotControlState>('IDLE')
+  const autopilotLastReport = ref<AutopilotRunReport | null>(null)
+  const autopilotError = ref('')
+  const autopilotMessage = ref('')
+  const autopilotResumingChapter = ref(false)
+  const autopilotTargetChapters = ref<number | null>(null)
+  const autopilotAutoHandoff = ref(true)
+  const autopilotMaxChapterAttempts = ref(3)
   const searchResults = ref<PageResult<SearchHit>>(emptyPage())
   const loading = ref(false)
   const workspaceLoading = ref<Record<string, boolean>>({})
   const loadError = ref('')
   const commandStates = ref<Record<string, CommandUiState>>({})
   const advancedMode = ref(false)
+  function setAdvancedMode(value: boolean) {
+    advancedMode.value = value
+  }
   let loadSequence = 0
+  let requestedAssistantAuthorization: string | undefined
   const pendingConfirmations = new Map<string, PendingCommandConfirmation>()
   const workspaceSequences = new Map<string, number>()
   const inFlightCommands = new Map<string, Promise<CommandReceipt>>()
@@ -137,7 +164,7 @@ export const useProjectStore = defineStore('project-projection', () => {
   // this work's writer; writes are refused up front instead of waiting to fail.
   function isProjectWriteLocked(projectId: string | null) {
     return projectId !== null && (
-      (currentProjectId.value === projectId && production.value?.isActive === true)
+      (currentProjectId.value === projectId && (production.value?.isActive === true || (autopilotRunning.value && !autopilotResumingChapter.value)))
       || (busyProjectCounts.value.get(projectId) ?? 0) > 0
     )
   }
@@ -182,12 +209,14 @@ export const useProjectStore = defineStore('project-projection', () => {
   }
 
   function resetWorkspaces() {
+    requestedAssistantAuthorization = undefined
     marketStrategy.value = null
     directions.value = null
     storySetup.value = null
     craftSetup.value = null
     openingReady.value = null
     assistantSession.value = null
+    assistantCheckpoint.value = null
     production.value = null
     volumes.value = null
     volumeDetail.value = null
@@ -200,7 +229,10 @@ export const useProjectStore = defineStore('project-projection', () => {
     chapterLists.value = {}
     activeChapter.value = null
     chapterVersions.value = emptyPage()
+    chapterVersionDetail.value = null
+    chapterVersionExport.value = null
     canon.value = null
+    memoryView.value = null
     health.value = null
     healthFactorSourcePages.value = {}
     healthError.value = ''
@@ -208,6 +240,12 @@ export const useProjectStore = defineStore('project-projection', () => {
     historyKind.value = null
     settings.value = null
     searchResults.value = emptyPage()
+    autopilotStatus.value = null
+    autopilotLastReport.value = null
+    autopilotError.value = ''
+    autopilotMessage.value = ''
+    autopilotResumingChapter.value = false
+    if (!autopilotRunning.value) autopilotControl.value = 'IDLE'
   }
 
   async function bootstrap(projectId?: string) {
@@ -244,6 +282,22 @@ export const useProjectStore = defineStore('project-projection', () => {
 
   async function refresh() {
     if (currentProjectId.value) await openProject(currentProjectId.value)
+  }
+
+  // Batch 71: a write is refused when the work changed after this page read
+  // its revision (a long job finished, a decision was taken elsewhere). That
+  // refusal writes nothing, so the same request can go once more with the
+  // fresh revision instead of making the author restart the application.
+  async function refreshProjectRevision(projectId: string): Promise<number | null> {
+    if (currentProjectId.value !== projectId) return null
+    try {
+      const next = await frontendPort.queryProjectOverview({ projectId, scope:'overview', cursor:null, pageSize:8 })
+      if (currentProjectId.value !== projectId) return null
+      overview.value = next
+      return next.project?.revision ?? null
+    } catch {
+      return null
+    }
   }
 
   function clearProject() {
@@ -373,7 +427,7 @@ export const useProjectStore = defineStore('project-projection', () => {
       return receipt
     }
     if (outcome.kind === 'not_executed') {
-      const message = '当前作品没有这项修复的执行回执，且授权尚未消费。请到写作页核对后，再由你明确确认是否执行。'
+      const message = '当前作品没有这项修复的执行结果记录，且授权尚未使用。请到写作页核对后，再由你明确确认是否执行。'
       for (const stateKey of keys) {
         commandStates.value[stateKey] = {
           status: 'blocked',
@@ -386,7 +440,7 @@ export const useProjectStore = defineStore('project-projection', () => {
       }
       return null
     }
-    const message = '修复执行结果待确认，当前无法读取匹配的正式回执。请重新读取；系统不会自动再次执行。'
+    const message = '修复执行结果待确认，当前无法读取匹配的正式结果记录。请重新读取；系统不会自动再次执行。'
     commandStates.value[key] = {
       status: 'processing',
       commandId: commandStates.value[key]?.commandId,
@@ -461,12 +515,33 @@ export const useProjectStore = defineStore('project-projection', () => {
   async function loadChapterVersions(chapterId:string) {
     return withWorkspace('chapter-versions', () => frontendPort.queryChapterVersions({ ...queryBase(`history:chapter:${chapterId}`, 30), chapterId }), v => { chapterVersions.value=v })
   }
+  /// 历史版本是只读的：看哪一版就读哪一版，不会改动当前正文。
+  async function loadChapterVersion(chapterId:string, versionId:string) {
+    chapterVersionExport.value = null
+    return withWorkspace('chapter-version', () => frontendPort.queryChapterVersion({ ...queryBase(`history:chapter:${chapterId}:${versionId}`, 1), chapterId, versionId }), v => { chapterVersionDetail.value=v })
+  }
+  async function exportChapterVersion(chapterId:string, versionId:string, outputDir?: string) {
+    const projectId = currentProjectId.value
+    if (!projectId) throw new Error('当前没有打开的作品。')
+    const exported = await frontendPort.exportChapterVersion({ projectId, chapterId, versionId, ...(outputDir ? { outputDir } : {}) })
+    chapterVersionExport.value = exported
+    return exported
+  }
   async function loadExportCapability(projectId = currentProjectId.value) {
     return frontendPort.queryExportCapability(queryBase('reader:export-capability', 1, projectId))
   }
-  async function createExport(requestId:string, format:'TXT'='TXT', projectId = currentProjectId.value) {
+  async function createExport(requestId:string, format:'TXT'='TXT', projectId = currentProjectId.value, volumeId?: string, outputDir?: string) {
     if (!projectId) throw new Error('当前没有打开的作品。')
-    return frontendPort.createExport({ projectId, requestId, format })
+    return frontendPort.createExport({ projectId, requestId, format, ...(volumeId ? { volumeId } : {}), ...(outputDir ? { outputDir } : {}) })
+  }
+  async function queryExportDirectory() {
+    return frontendPort.queryExportDirectory()
+  }
+  async function setExportDirectory(directory: string) {
+    return frontendPort.setExportDirectory({ directory })
+  }
+  async function pickExportDirectory(startDirectory?: string) {
+    return frontendPort.pickExportDirectory(startDirectory ? { startDirectory } : undefined)
   }
   async function queryExportReceipt(requestId:string, projectId = currentProjectId.value):Promise<ExportQueryProjection> {
     if (!projectId) throw new Error('当前没有打开的作品。')
@@ -478,6 +553,10 @@ export const useProjectStore = defineStore('project-projection', () => {
   async function loadCanon(force=false) {
     if (canon.value && !force) return canon.value
     return withWorkspace('graph', () => frontendPort.queryCanon(queryBase('graph:overview', 60)), v => { canon.value=v })
+  }
+  async function loadMemory(force=false) {
+    if (memoryView.value && !force) return memoryView.value
+    return withWorkspace('memory', () => frontendPort.queryMemoryView(queryBase('memory:view', 80)), v => { memoryView.value=v })
   }
   async function loadHealth(force=false, cursor: string | null = null) {
     if (health.value && !force && cursor === null) return health.value
@@ -529,13 +608,213 @@ export const useProjectStore = defineStore('project-projection', () => {
     if (settings.value && !force) return settings.value
     return withWorkspace('settings', () => frontendPort.queryProjectSettings(queryBase('settings', 1)), v => { settings.value=v })
   }
+  async function loadAutopilot(force=false) {
+    if (!currentProjectId.value) return null
+    if (autopilotStatus.value && !force) return autopilotStatus.value
+    return withWorkspace('autopilot', () => frontendPort.queryAutopilotStatus(queryBase('autopilot', 1)), v => {
+      if (v.projectId === currentProjectId.value) autopilotStatus.value = v
+    })
+  }
+
+  async function refreshAutopilotViews() {
+    await Promise.allSettled([
+      refresh(),
+      loadProduction(true),
+      loadDecisions('all', true),
+      loadAutopilot(true),
+    ])
+  }
+
+  async function resumePausedChapterIfNeeded() {
+    const center = await loadProduction(true)
+    const status = center?.jobStatus ?? null
+    if (!center || !nextUnitResumable(status)) return
+    const jobId = center.tasks?.[0]?.id
+    const next = center.nextChapter
+    if (!jobId || !next) return
+    let range = settings.value?.chapterLengthRange ?? null
+    if (!range) {
+      try { range = (await loadSettings()).chapterLengthRange ?? null } catch { range = null }
+    }
+    const payload = withChapterLengthRange({
+      chapterId: next.id,
+      volumeId: next.volumeId,
+      executionMode: next.executionMode,
+      entityIds: [],
+      references: [],
+      skillsEnabled: false,
+      retryOfJobId: jobId,
+    }, next.executionMode === 'LONG_FORM' ? null : range)
+    autopilotResumingChapter.value = true
+    try {
+      await runCommand('autopilot-resume-chapter', {
+        type: 'production_start',
+        projectId: currentProjectId.value ?? undefined,
+        expectedRevision: overview.value?.project.revision,
+        payload,
+      })
+    } finally {
+      autopilotResumingChapter.value = false
+    }
+  }
+
+  function nextUnitResumable(status: string | null | undefined) {
+    return status === 'PAUSED' || status === 'CANCELLED'
+  }
+
+  function readAutopilotControl(): AutopilotControlState {
+    return autopilotControl.value
+  }
+
+  /**
+   * S1-B: the author's auto-writing loop. Each request runs exactly one
+   * autopilot step (maxSteps=1), so the panel can pause/cancel between steps
+   * while every projection still comes from the backend. The backend flow
+   * stays the single source of truth; this loop only schedules steps.
+   */
+  async function runAutopilot(options: { targetChapters?: number | null; autoHandoff?: boolean; maxChapterAttempts?: number } = {}) {
+    const projectId = currentProjectId.value
+    if (!projectId) throw new Error('当前没有打开的作品。')
+    if (autopilotRunning.value) return autopilotLastReport.value
+    if (options.targetChapters !== undefined) autopilotTargetChapters.value = options.targetChapters
+    if (options.autoHandoff !== undefined) autopilotAutoHandoff.value = options.autoHandoff
+    if (options.maxChapterAttempts !== undefined) autopilotMaxChapterAttempts.value = options.maxChapterAttempts
+    autopilotRunning.value = true
+    autopilotControl.value = 'RUNNING'
+    autopilotError.value = ''
+    autopilotMessage.value = ''
+    autopilotLastReport.value = null
+    let report: AutopilotRunReport | null = null
+    let steps = 0
+    const stepCeiling = 400
+    try {
+      await resumePausedChapterIfNeeded()
+      while (currentProjectId.value === projectId && autopilotControl.value === 'RUNNING' && steps < stepCeiling) {
+        steps += 1
+        report = await frontendPort.runAutopilot({
+          projectId,
+          maxSteps: 1,
+          maxChapterAttempts: autopilotMaxChapterAttempts.value,
+          ...(autopilotTargetChapters.value != null ? { targetChapters: autopilotTargetChapters.value } : {}),
+          autoHandoff: autopilotAutoHandoff.value,
+        })
+        if (currentProjectId.value !== projectId) break
+        autopilotLastReport.value = report
+        await refreshAutopilotViews()
+        if (report.status !== 'STEP_LIMIT') break
+        await new Promise<void>(resolve => setTimeout(resolve, 0))
+      }
+      const settled: AutopilotControlState = autopilotControl.value
+      if (settled === 'RUNNING') {
+        if (steps >= stepCeiling) {
+          autopilotControl.value = 'PAUSED'
+          autopilotMessage.value = '本次已推进很多步，系统先停下来；确认后可以继续。'
+        } else {
+          autopilotControl.value = 'IDLE'
+        }
+      } else if (settled === 'PAUSE_REQUESTED') {
+        autopilotControl.value = 'PAUSED'
+      } else if (settled === 'CANCEL_REQUESTED') {
+        autopilotControl.value = 'CANCELLED'
+      }
+    } catch {
+      autopilotError.value = '自动创作中断了。点击继续会从当前进度接着写，不会重复生成已完成章节。'
+      autopilotControl.value = readAutopilotControl() === 'CANCEL_REQUESTED' ? 'CANCELLED' : 'PAUSED'
+    } finally {
+      autopilotRunning.value = false
+      await refreshAutopilotViews()
+    }
+    return report
+  }
+
+  async function freshProductionForControl(projectId: string) {
+    try {
+      const center = await frontendPort.queryProductionCenter(queryBase('production', 20, projectId))
+      if (currentProjectId.value === projectId) production.value = center
+      return center
+    } catch {
+      return currentProjectId.value === projectId ? production.value : null
+    }
+  }
+
+  async function pauseAutopilot() {
+    const projectId = currentProjectId.value
+    if (!autopilotRunning.value || autopilotControl.value !== 'RUNNING' || !projectId) return
+    autopilotControl.value = 'PAUSE_REQUESTED'
+    const center = await freshProductionForControl(projectId)
+    const jobId = center?.tasks?.[0]?.id
+    if (center?.isActive && jobId && currentProjectId.value === projectId) {
+      try {
+        await runCommand('autopilot-pause', { type: 'production_pause', projectId, payload: { jobId } })
+      } catch { /* the current step ends at its boundary; the loop stops after it */ }
+    }
+  }
+
+  async function cancelAutopilot() {
+    if (!autopilotRunning.value) {
+      autopilotControl.value = 'IDLE'
+      return
+    }
+    const projectId = currentProjectId.value
+    autopilotControl.value = 'CANCEL_REQUESTED'
+    if (!projectId) return
+    const center = await freshProductionForControl(projectId)
+    const jobId = center?.tasks?.[0]?.id
+    if (center?.isActive && jobId && currentProjectId.value === projectId) {
+      try {
+        await runCommand('autopilot-cancel', { type: 'production_cancel', projectId, payload: { jobId } })
+      } catch { /* the loop still stops after the in-flight step returns */ }
+    }
+  }
+
+  async function switchProjectMode(mode: 'AUTO' | 'DIRECTOR') {
+    const projectId = currentProjectId.value
+    if (!projectId) return false
+    if (autopilotRunning.value) {
+      autopilotMessage.value = '自动创作进行中，请先暂停或取消，再切换创作模式。'
+      return false
+    }
+    await runCommand('autopilot-mode', {
+      type: 'settings_save',
+      projectId,
+      expectedRevision: overview.value?.project.revision,
+      payload: { settings: { mode } },
+    })
+    await Promise.allSettled([loadAutopilot(true), loadSettings(true)])
+    return true
+  }
+
+  async function saveAutopilotBudget(monthlyBudget: number | null, chapterBudget: number | null) {
+    const projectId = currentProjectId.value
+    if (!projectId) return false
+    await runCommand('autopilot-budget', {
+      type: 'settings_save',
+      projectId,
+      expectedRevision: overview.value?.project.revision,
+      payload: { settings: { monthlyBudget, chapterBudget } },
+    })
+    await Promise.allSettled([loadSettings(true), loadProduction(true), loadAutopilot(true)])
+    return true
+  }
+
   async function search(text:string) {
     return withWorkspace('search', () => frontendPort.searchFulltext({ ...queryBase('search', 30), text }), v => { searchResults.value=v })
   }
 
-  async function supportSession(question: string, mode: 'INSPECT'|'DIAGNOSE' = 'DIAGNOSE') {
-    const request = { ...queryBase('assistant', 12), question, mode, requestedAt: new Date().toISOString() } as Parameters<FrontendPort['supportSession']>[0]
+  async function supportSession(question: string, mode: 'INSPECT'|'DIAGNOSE' = 'DIAGNOSE', volumeId?: string) {
+    const request = { ...queryBase('assistant', 12), question, mode, volumeId, requestedAt: new Date().toISOString() } as Parameters<FrontendPort['supportSession']>[0]
+    assistantCheckpoint.value = null
     return withWorkspace('assistant', () => frontendPort.supportSession(request), value => { assistantSession.value = value })
+  }
+  async function resumeAssistantCheckpoint() {
+    const session = assistantSession.value
+    const projectId = currentProjectId.value
+    const checkpointId = typeof session?.receipt?.checkpointRef === 'string' ? session.receipt.checkpointRef : ''
+    if (!projectId || !checkpointId) return null
+    const result = await frontendPort.supportCheckpointResume({ projectId, checkpointId })
+    if (currentProjectId.value !== projectId) return null
+    assistantCheckpoint.value = result
+    return result
   }
 
   /** FX-22: the current work's backups, newest first. */
@@ -560,9 +839,14 @@ export const useProjectStore = defineStore('project-projection', () => {
   }
 
   async function prepareAssistantRepair(question: string): Promise<AssistantRepairPlan> {
+    const projectId = currentProjectId.value
+    if (!projectId) throw new Error('当前没有打开的作品。')
     commandStates.value['assistant-plan'] = { status: 'submitting', message: '正在核对修复范围…' }
     try {
       const plan = await queryAssistantRepairPlan(question)
+      if (currentProjectId.value !== projectId || plan.projectId !== projectId) {
+        throw new Error('作品已切换，请在当前作品重新核对修复范围。')
+      }
       if (plan.action !== 'EXECUTABLE') {
         commandStates.value['assistant-plan'] = {
           status: 'committed',
@@ -572,19 +856,20 @@ export const useProjectStore = defineStore('project-projection', () => {
       }
       const receipt = await runCommand('assistant-plan', {
         type: 'repair_plan_create',
-        projectId: currentProjectId.value ?? undefined,
+        projectId,
         expectedRevision: plan.basedOnProjectRevision,
         payload: {
           findingRefs: plan.findingRefs,
           requestedOperationKinds: plan.proposedOperations.map(operation => String(operation.operation)),
         },
       })
+      if (currentProjectId.value !== projectId) throw new Error('作品已切换。')
       if (receipt.finalStatus !== 'committed') throw new Error(receipt.message || '修复方案未保存。')
       const generatedPlan = receipt.result?.repairPlan
-      if (!generatedPlan || typeof generatedPlan !== 'object') throw new Error('后端没有返回已保存的修复方案。')
+      if (!generatedPlan || typeof generatedPlan !== 'object') throw new Error('系统没有返回已保存的修复方案。')
       return generatedPlan as AssistantRepairPlan
     } catch (error) {
-      commandStates.value['assistant-plan'] = {
+      if (currentProjectId.value === projectId) commandStates.value['assistant-plan'] = {
         status: 'failed',
         message: error instanceof Error ? error.message : '无法核对修复范围。',
       }
@@ -596,9 +881,14 @@ export const useProjectStore = defineStore('project-projection', () => {
     if (plan.action !== 'EXECUTABLE') throw new Error('当前方案不可执行。')
     const projectId = currentProjectId.value
     if (!projectId) throw new Error('当前没有打开的作品。')
+    if (plan.projectId !== projectId) throw new Error('作品已切换，请重新生成修复方案。')
     const authorizationId = `assistant-authorization:${plan.repairPlanId}`
+    const authorizationKey = JSON.stringify([projectId, plan.repairPlanId, plan.operationDigest, plan.basedOnProjectRevision])
     const priorAuthorization = commandStates.value['assistant-authorize']
-    if (priorAuthorization?.confirmation !== 'confirmed' || priorAuthorization.status !== 'committed') {
+    if (requestedAssistantAuthorization !== authorizationKey
+      || priorAuthorization?.confirmation !== 'confirmed'
+      || priorAuthorization.status !== 'committed') {
+      requestedAssistantAuthorization = authorizationKey
       const authorization = await runCommand('assistant-authorize', {
         type: 'repair_authorize',
         projectId,
@@ -607,6 +897,7 @@ export const useProjectStore = defineStore('project-projection', () => {
       })
       if (authorization.finalStatus !== 'committed') throw new Error(authorization.message || '授权未保存。')
     }
+    if (currentProjectId.value !== projectId) throw new Error('作品已切换。')
     const receipt = await runCommand('assistant-execute', {
       type: 'repair_execute',
       projectId,
@@ -620,6 +911,7 @@ export const useProjectStore = defineStore('project-projection', () => {
     if (plan.action !== 'EXECUTABLE') throw new Error('当前方案没有可重新核对的正式修复。')
     const projectId = currentProjectId.value
     if (!projectId) throw new Error('当前没有打开的作品。')
+    if (plan.projectId !== projectId) throw new Error('作品已切换，请在原作品核对修复。')
     const authorizationId = `assistant-authorization:${plan.repairPlanId}`
     const receipt = await runCommand('assistant-reverify', {
       type: 'repair_execute',
@@ -637,6 +929,7 @@ export const useProjectStore = defineStore('project-projection', () => {
     if (plan.action !== 'EXECUTABLE') throw new Error('当前方案没有可重新读取的正式修复。')
     const projectId = currentProjectId.value
     if (!projectId) throw new Error('当前没有打开的作品。')
+    if (plan.projectId !== projectId) throw new Error('作品已切换，请在原作品核对修复。')
     return requeryRepairOutcome(key, {
       projectId,
       repairPlanId: plan.repairPlanId,
@@ -663,6 +956,7 @@ export const useProjectStore = defineStore('project-projection', () => {
     if (health.value) jobs.push(loadHealth(true))
     if (history.value) jobs.push(loadHistory('all', true))
     if (settings.value) jobs.push(loadSettings(true))
+    if (autopilotStatus.value) jobs.push(loadAutopilot(true))
     const results = await Promise.allSettled(jobs)
     const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
     if (failure) throw failure.reason
@@ -701,7 +995,7 @@ export const useProjectStore = defineStore('project-projection', () => {
             commandId: receipt.commandId,
             receiptId: receipt.receiptId,
             confirmation: 'pending',
-            message: '正式回执已找到，但当前作品展示尚未完成重新读取；结果待确认。请只重新读取，不要重复提交。',
+            message: '正式结果记录已找到，但当前作品展示尚未完成重新读取；结果待确认。请只重新读取，不要重复提交。',
           }
           return
         }
@@ -711,7 +1005,7 @@ export const useProjectStore = defineStore('project-projection', () => {
           commandId: receipt.commandId,
           receiptId: receipt.receiptId,
           confirmation: 'confirmed',
-          message: '正式回执已找到，当前作品展示已重新读取。',
+          message: '正式结果记录已找到，当前作品展示已重新读取。',
         }
         pendingConfirmations.delete(key)
         return
@@ -728,7 +1022,7 @@ export const useProjectStore = defineStore('project-projection', () => {
         commandId: pending.commandId ?? pending.receipt?.commandId,
         receiptId: pending.receipt?.receiptId,
         confirmation: 'pending',
-        message: '尚未找到匹配的正式回执；结果待确认。请只重新读取，系统不会再次提交。',
+        message: '尚未找到匹配的正式结果记录；结果待确认。请只重新读取，系统不会再次提交。',
       }
       return
     }
@@ -751,12 +1045,12 @@ export const useProjectStore = defineStore('project-projection', () => {
       commandStates.value[key] = {
         status: pending.receipt.finalStatus, commandId: pending.receipt.commandId,
         receiptId: pending.receipt.receiptId, confirmation: 'pending',
-        message: '正式回执已返回，但重新查询未完成，结果待确认。请只重新读取，不要重复提交。',
+        message: '正式结果记录已返回，但重新查询未完成，结果待确认。请只重新读取，不要重复提交。',
       }
     }
   }
 
-  async function executeCommand(key: string, request: CommandRequest) {
+  async function executeCommand(key: string, request: CommandRequest, attempt = 0) {
     const commandId = request.commandId ?? `CMD-${Date.now()}-${Math.floor(Math.random() * 1000)}`
     const binding: CommandBinding = {
       commandId,
@@ -791,11 +1085,24 @@ export const useProjectStore = defineStore('project-projection', () => {
     let receipt: CommandReceipt
     try {
       receipt = await frontendPort.executeCommand(envelope, (status, message) => {
-        setStateIfCurrent({ ...commandStates.value[key], commandId, status: status === 'committed' ? 'processing' : status, message: status === 'committed' ? '回执已返回，正在读取当前作品状态。' : message })
+        setStateIfCurrent({ ...commandStates.value[key], commandId, status: status === 'committed' ? 'processing' : status, message: status === 'committed' ? '结果记录已返回，正在读取当前作品状态。' : message })
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const contextBudget = parseContextHardBudgetFailure(error)
+      // Nothing was written under a revision conflict: read the current
+      // revision and re-send the same request once, so a stale page is not a
+      // dead end. A second conflict is reported like any other failure.
+      if (attempt === 0
+        && projectScoped
+        && binding.sourceProjectId
+        && isCurrentBinding()
+        && /\bREVISION_CONFLICT\b/.test(message)) {
+        const freshRevision = await refreshProjectRevision(binding.sourceProjectId)
+        if (freshRevision !== null) {
+          return executeCommand(key, { ...request, expectedRevision: freshRevision }, attempt + 1)
+        }
+      }
       if (request.type === 'repair_execute') {
         const repairPlanId = request.payload?.repairPlanId
         const authorizationId = request.payload?.authorizationId
@@ -815,7 +1122,7 @@ export const useProjectStore = defineStore('project-projection', () => {
             commandType: request.type,
             idempotencyKey: envelope.idempotencyKey,
           })
-          setStateIfCurrent({ status: 'processing', confirmation: 'pending', message: '修复执行结果待确认；请重新读取正式回执，系统不会自动再次执行。', commandId, repairOutcome: 'unknown' })
+          setStateIfCurrent({ status: 'processing', confirmation: 'pending', message: '修复执行结果待确认；请重新读取正式结果记录，系统不会自动再次执行。', commandId, repairOutcome: 'unknown' })
         }
         throw error
       }
@@ -871,7 +1178,7 @@ export const useProjectStore = defineStore('project-projection', () => {
     commandStates.value[key] = { status: receipt.finalStatus, message: receiptSummary(receipt).detail, commandId: receipt.commandId }
     if (receipt.finalStatus === 'committed') {
       pendingConfirmations.set(key, { projectId: binding.sourceProjectId, receipt, commandId, commandType: request.type })
-      commandStates.value[key] = { status: 'committed', message: '回执已返回，正在读取当前作品状态。', commandId: receipt.commandId, receiptId: receipt.receiptId, confirmation: 'pending' }
+      commandStates.value[key] = { status: 'committed', message: '结果记录已返回，正在读取当前作品状态。', commandId: receipt.commandId, receiptId: receipt.receiptId, confirmation: 'pending' }
       await confirmCommandResult(key)
     }
     void useProjectLibraryStore().refresh()
@@ -943,6 +1250,10 @@ export const useProjectStore = defineStore('project-projection', () => {
         && (pendingKey === key || pending.commandType === request.type),
       )
     if (unresolvedWrite || pendingConfirmations.get(key)?.projectId === projectId) {
+      commandStates.value[key] = {
+        status: 'failed',
+        message: '上一条正式写入的结果尚未确认；请先重新读取，系统不会重复提交。',
+      }
       throw new Error('COMMAND_RESULT_UNCONFIRMED')
     }
     const dedupeKey = inFlightCommandKey(request)
@@ -967,14 +1278,14 @@ export const useProjectStore = defineStore('project-projection', () => {
   }
 
   async function testProvider(key:string, nextSettings:ProviderSettingsInput) {
-    commandStates.value[key]={status:'submitting',message:nextSettings.apiKey?'正在测试 Provider…':'正在等待系统钥匙串授权'}
+    commandStates.value[key]={status:'submitting',message:nextSettings.apiKey?'正在测试模型服务…':'正在等待系统钥匙串授权'}
     try {
       const receipt=await frontendPort.testProvider(nextSettings,(status,message)=>{commandStates.value[key]={...commandStates.value[key],status,message}})
       commandStates.value[key]={status:receipt.finalStatus,message:receipt.message,commandId:receipt.commandId}
       return receipt
     } catch (error) {
       const message=error instanceof Error ? error.message : typeof error === 'string' ? error : error && typeof error === 'object' && 'message' in error ? String(error.message) : JSON.stringify(error) || String(error)
-      commandStates.value[key]={status:'failed',message:message || 'Provider 测试未完成。'}
+      commandStates.value[key]={status:'failed',message:message || '模型服务测试未完成。'}
       throw error
     }
   }
@@ -984,13 +1295,14 @@ export const useProjectStore = defineStore('project-projection', () => {
   function isWorkspaceLoading(key:string){ return !!workspaceLoading.value[key] }
 
   return {
-    currentProjectId, overview, marketStrategy, directions, storySetup, craftSetup, openingReady, assistantSession, production, volumes, volumeDetail, planningRoute, continuityProjection, continuityVolumeId, withdrawRequests, writeLocked, decisions,
-    readerVolumes, chapterLists, activeChapter, chapterVersions, canon, health, healthFactorSourcePages, healthError, history, historyKind, settings, searchResults, volumeLifecycle,
-    loading, loadError, project, activity, pendingDecisionCount, pendingDecisions, recentOfficialChapters, advancedMode,
-    bootstrap, openProject, refresh, clearProject, loadMarket, loadDirections, loadStorySetup, loadCraftSetup, loadOpeningReady, loadProduction, loadVolumes,
-    loadVolumeDetail, loadPlanningRoute, loadContinuity, loadWithdrawRequests, decideWithdrawRequest, loadVolumeLifecycle, loadDecisions, loadReaderVolumes, loadChapterList, loadChapter, loadChapterVersions,
+    currentProjectId, overview, marketStrategy, directions, storySetup, craftSetup, openingReady, assistantSession, assistantCheckpoint, production, volumes, volumeDetail, planningRoute, continuityProjection, continuityVolumeId, withdrawRequests, writeLocked, decisions,
+    readerVolumes, chapterLists, activeChapter, chapterVersions, chapterVersionDetail, chapterVersionExport, canon, memoryView, health, healthFactorSourcePages, healthError, history, historyKind, settings, searchResults, volumeLifecycle, autopilotStatus, autopilotRunning, autopilotControl, autopilotLastReport, autopilotError, autopilotMessage, autopilotTargetChapters, autopilotAutoHandoff, autopilotMaxChapterAttempts,
+    loading, loadError, project, activity, pendingDecisionCount, pendingDecisions, recentOfficialChapters, advancedMode, setAdvancedMode,
+    bootstrap, openProject, refresh, refreshProjectRevision, clearProject, loadMarket, loadDirections, loadStorySetup, loadCraftSetup, loadOpeningReady, loadProduction, loadVolumes,
+    loadVolumeDetail, loadPlanningRoute, loadContinuity, loadWithdrawRequests, decideWithdrawRequest, loadVolumeLifecycle, loadDecisions, loadReaderVolumes, loadChapterList, loadChapter, loadChapterVersions, loadChapterVersion, exportChapterVersion,
     loadExportCapability, createExport, queryExportReceipt, loadLatestExportReceipt,
-    loadCanon, loadHealth, loadHealthFactorSources, loadHistory, queryChangeRequest, queryRetconContext, queryDependencySummaryBootstrap, loadSettings, loadCorrections, search, supportSession, classifyAssistantIntent, draftSetupChange, loadBackups, queryAssistantRepairPlan, prepareAssistantRepair, authorizeAssistantRepair, reverifyAssistantRepair, requeryAssistantRepair, runCommand, retryCommand, withProjectBusy, testProvider, commandState,
+    queryExportDirectory, setExportDirectory, pickExportDirectory,
+    loadCanon, loadMemory, loadHealth, loadHealthFactorSources, loadHistory, queryChangeRequest, queryRetconContext, queryDependencySummaryBootstrap, loadSettings, loadCorrections, loadAutopilot, runAutopilot, pauseAutopilot, cancelAutopilot, switchProjectMode, saveAutopilotBudget, search, supportSession, resumeAssistantCheckpoint, classifyAssistantIntent, draftSetupChange, loadBackups, queryAssistantRepairPlan, prepareAssistantRepair, authorizeAssistantRepair, reverifyAssistantRepair, requeryAssistantRepair, runCommand, retryCommand, withProjectBusy, testProvider, commandState,
     clearCommandState, confirmCommandResult, isWorkspaceLoading
   }
 })

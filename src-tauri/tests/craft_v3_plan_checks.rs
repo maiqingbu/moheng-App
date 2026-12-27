@@ -43,7 +43,11 @@ fn plan() -> Value {
         "spine":{"goal":"林满要查清彭三调包的两箱货","change":"林满当众扣下调包货单，彭三的人开始盯他","cost":"姑妈的面馆被贴上借据"},
         "openLoops":[{"id":"L1-1","question":"少的两箱货去了哪里","openedChapter":1,"dueChapter":8}],
         "closedLoopIds":[],
-        "conflictSignature":{"place":"江边码头","people":["林满","老董"],"action":"为少了两箱货争起来"}
+        "conflictSignature":{"place":"江边码头","people":["林满","老董"],"action":"为少了两箱货争起来"},
+        "landmarks":[
+            {"scene":1,"action":"把调包的货单拍在老董面前的船板上"},
+            {"scene":2,"action":"把借据从门板上揭下来折进袖口"}
+        ]
     }});
     // QC-1.2: a first chapter carries its imminent threat.
     plan["craft"]["scenes"][0]["conflict"] =
@@ -576,9 +580,42 @@ fn batch34_a_plan_change_is_stored_in_the_contract_win_field() {
     assert!(problems.is_empty(), "{problems:?}");
 }
 
+/// Owner decision 2026-12-12: chapters 1-3 must state the protagonist's
+/// change. A plan that states it in the required spine satisfies the opening
+/// gate instead of failing on an optional beat it left out.
 #[test]
-fn batch34_a_blank_change_does_not_replace_the_win() {
+fn batch69_the_opening_change_named_in_the_spine_fills_the_win() {
     let mut raw = plan();
+    raw["craft"].as_object_mut().unwrap().remove("protagonistWin");
+    let normalized = ai_novel_production_system_core::planning::normalize_chapter_plan_model_output(
+        raw,
+        &[],
+        &json!({"chapterNumber":1}),
+    );
+    assert_eq!(
+        normalized["craft"]["protagonistWin"],
+        normalized["craft"]["spine"]["change"]
+    );
+    let problems = plan_problems(&normalized, 1, &bible(), &creation_ledger(&[], &bible()));
+    assert!(!has(&problems, "主角的具体变化没写"), "{problems:?}");
+}
+
+/// The same fallback stays out of later chapters: the change beat is theirs
+/// to choose, so a plan there keeps the field it wrote.
+#[test]
+fn batch69_a_later_chapter_keeps_its_own_change_beat() {
+    let mut raw = plan();
+    raw["craft"].as_object_mut().unwrap().remove("protagonistWin");
+    let normalized = ai_novel_production_system_core::planning::normalize_chapter_plan_model_output(
+        raw,
+        &[],
+        &json!({"chapterNumber":4}),
+    );
+    assert!(normalized["craft"].get("protagonistWin").is_none(), "{normalized}");
+}
+
+#[test]
+fn batch34_a_blank_change_does_not_replace_the_win() {    let mut raw = plan();
     raw["craft"]["protagonistChange"] = json!(" ");
     let normalized = ai_novel_production_system_core::planning::normalize_chapter_plan_model_output(
         raw,
@@ -881,7 +918,11 @@ fn batch31_a_relationship_chapter_passes_without_mystery_material() {
         "spine":{"goal":"许知遥要把母亲留下的照片带回家","change":"她决定面对照片背面的字","cost":"她把程述一个人留在合租屋"},
         "openLoops":[{"id":"L8-1","question":"照片背面写了什么","openedChapter":8,"dueChapter":10}],
         "closedLoopIds":[],
-        "conflictSignature":{"place":"巷口便利店","people":["许知遥","周叔"],"action":"为一张旧照片推来推去"}
+        "conflictSignature":{"place":"巷口便利店","people":["许知遥","周叔"],"action":"为一张旧照片推来推去"},
+        "landmarks":[
+            {"scene":1,"action":"把旧照片推回周叔手边"},
+            {"scene":2,"action":"把照片压进抽屉又拿出来"}
+        ]
     }});
     let problems = plan_problems(&plan, 8, &bible, &creation_ledger(&[], &bible));
     assert!(problems.is_empty(), "{problems:?}");
@@ -914,7 +955,11 @@ fn batch31_a_cultivation_chapter_passes_without_a_mystery_case() {
         "spine":{"goal":"顾长宁要查清剑骨里的封印","change":"他第一次听见剑骨里的封印","cost":"他欠下铁叔一个人情"},
         "openLoops":[{"id":"L8-1","question":"剑骨里封着谁","openedChapter":8,"dueChapter":10}],
         "closedLoopIds":[],
-        "conflictSignature":{"place":"铁叔的剑庐","people":["顾长宁","铁叔"],"action":"为能不能在剑庐拔剑争执"}
+        "conflictSignature":{"place":"铁叔的剑庐","people":["顾长宁","铁叔"],"action":"为能不能在剑庐拔剑争执"},
+        "landmarks":[
+            {"scene":1,"action":"握住剑柄听铁里的回声"},
+            {"scene":2,"action":"在石阶上看见剑庐方向的火光"}
+        ]
     }});
     let problems = plan_problems(&plan, 8, &bible, &creation_ledger(&[], &bible));
     assert!(problems.is_empty(), "{problems:?}");

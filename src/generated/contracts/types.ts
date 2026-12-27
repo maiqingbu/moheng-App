@@ -236,7 +236,7 @@ export interface ChapterPlanR2 {
   "knowledgeBoundaries": Array<string>
   "reservationRefs": Array<string>
   "horizonPreview": Array<HorizonSlot>
-  "craft": { "bigTurn"?: string; "smallDiscovery"?: string; "protagonistWin"?: string; "device"?: { "name": string; "status": "NEW" | "ESCALATED"; "howUsed": string }; "warmth"?: string; "emotionalBeat"?: string; "situationChange": { "before": string; "after": string }; "scenes": Array<{ "place": string; "sceneType"?: string; "people": Array<{ "name": string; "wants": string; "hides": string; "whyHere": string }>; "conflict": string; "events": Array<string>; "readerQuestion": string; "estimatedCharacters"?: number }>; "newLosses"?: Array<string>; "endHook": string; "spine"?: { "goal": string; "change": string; "cost": string }; "openLoops"?: Array<{ "id": string; "question": string; "openedChapter": number; "dueChapter": number }>; "closedLoopIds"?: Array<string>; "conflictSignature"?: { "place": string; "people": Array<string>; "action": string } }
+  "craft": { "bigTurn"?: string; "smallDiscovery"?: string; "protagonistWin"?: string; "device"?: { "name": string; "status": "NEW" | "ESCALATED"; "howUsed": string }; "warmth"?: string; "emotionalBeat"?: string; "situationChange": { "before": string; "after": string }; "scenes": Array<{ "place": string; "sceneType"?: string; "people": Array<{ "name": string; "wants": string; "hides": string; "whyHere": string }>; "conflict": string; "events": Array<string>; "readerQuestion": string; "estimatedCharacters"?: number }>; "newLosses"?: Array<string>; "endHook": string; "spine"?: { "goal": string; "change": string; "cost": string }; "openLoops"?: Array<{ "id": string; "question": string; "openedChapter": number; "dueChapter": number }>; "closedLoopIds"?: Array<string>; "conflictSignature"?: { "place": string; "people": Array<string>; "action": string }; "landmarks"?: Array<{ "scene": number; "action": string }> }
 }
 
 export interface StoryBibleR1 {
@@ -380,6 +380,356 @@ export interface CommandEnvelope {
   "idempotencyKey": OpaqueId
   "payload": {  }
   "contractVersion": CommandContractVersion
+}
+
+export interface EmptyPayload {
+
+}
+
+export interface AutoPilotRunPayload {
+  "projectId"?: string | null
+  "creation"?: {  } | null
+  "maxSteps"?: number | null
+  "maxChapterAttempts"?: number | null
+  "targetChapters"?: number | null
+  "endingSummary"?: string | null
+  "autoHandoff"?: boolean | null
+  "requestedAt"?: string | null
+}
+
+export interface SettingsSavePayload {
+  "settings"?: {  } | null
+}
+
+export interface ModelPricingSavePayload {
+  "entries"?: Array<unknown> | null
+}
+
+export interface ProductionResetChapterQuotaPayload {
+  "chapterId"?: string | null
+}
+
+export interface DecisionSubmitPayload {
+  "decisionId": string | null
+  "choice"?: string | null
+  "note"?: string | null
+}
+
+export interface ThreadResponsibilityAdjustPayload {
+  "threadRef"?: string | null
+  "action"?: string | null
+  "authorityLevel"?: string | null
+  "intent"?: string | null
+  "fulfillmentObject"?: string | null
+  "resumeCondition"?: {  } | null
+}
+
+export interface ThreadWithdrawDecidePayload {
+  "changeRequestId"?: string | null
+  "decision"?: string | null
+}
+
+export interface GatePolicyUpdatePayload {
+  "action": string | null
+  "rule"?: {  } | null
+  "predicate"?: string | null
+}
+
+export interface StoryDirectionsGeneratePayload {
+
+}
+
+export interface PitchRegeneratePayload {
+  "adjustment"?: string | null
+  "regeneratePitches"?: boolean | null
+}
+
+export interface PitchSelectPayload {
+  "pitchIds"?: Array<string> | null
+  "mode"?: string | null
+}
+
+export interface StorySetupSavePayload {
+  "storyCore"?: {  } | null
+}
+
+export interface StoryBibleGeneratePayload {
+  "adjustment"?: string | null
+}
+
+export interface StoryBibleConfirmPayload {
+  "candidateId"?: string | null
+  "bible"?: {  } | null
+}
+
+export interface StyleCardGeneratePayload {
+  "source"?: string | null
+  "primary"?: string | null
+  "secondary"?: string | null
+}
+
+export interface StyleCardConfirmPayload {
+  "candidateId"?: string | null
+  "card"?: {  } | null
+}
+
+export interface StyleSampleSavePayload {
+  "text"?: string | null
+}
+
+export interface OpeningReadyPayload {
+  "approved"?: boolean | null
+}
+
+export interface OwnerCorrectionPayload {
+  "content"?: string | null
+  "subject"?: string | null
+  "decisionId"?: string | null
+}
+
+export interface MemoryCorrectionRevokePayload {
+  "correctionId": string | null
+}
+
+export interface MarketOpportunitySelectPayload {
+  "marketOpportunityId"?: string | null
+}
+
+export interface OpeningEvaluatePayload {
+  "platformId"?: string | null
+  "signingEvaluationItems"?: Array<unknown> | null
+  "openingCanonRefs"?: Array<string> | null
+  "signingEvidenceRefs"?: Array<string> | null
+}
+
+export interface SigningConfirmPayload {
+  "platformId"?: string | null
+  "signingEvaluationItems"?: Array<unknown> | null
+  "openingCanonRefs"?: Array<string> | null
+  "signingEvidenceRefs"?: Array<string> | null
+}
+
+export interface PlanningConfirmInterruptedPayload {
+  "chapterId"?: string | null
+  "modelRunId"?: string | null
+}
+
+export interface BookPlanRevisePayload {
+  "reason"?: string | null
+}
+
+export interface PlanningCreateVolumeIntentPayload {
+  "volumeId"?: string | null
+}
+
+export interface PlanningCreateVolumePlanPayload {
+  "volumeId"?: string | null
+}
+
+export interface PlanningCompileChapterPlanPayload {
+  "chapterId"?: string | null
+  "chapterGoalHint"?: string | null
+  "scopeSelection"?: {  } | null
+  "chapterLengthRange"?: {  } | null
+  "plan"?: {  } | null
+}
+
+export interface PlanningPrepareNextChapterPayload {
+  "volumeId"?: string | null
+}
+
+export interface ChapterRevisionConfirmPayload {
+  "decisionId"?: string | null
+  "choice"?: string | null
+}
+
+export interface ProductionStartPayload {
+  "chapterId"?: string | null
+  "volumeId"?: string | null
+  "executionMode"?: string | null
+  "entityIds"?: Array<unknown> | null
+  "references"?: Array<unknown> | null
+  "retryOfJobId"?: string | null
+  "revision"?: {  } | null
+  "chapterLengthRange"?: {  } | null
+  "chapterGoalHint"?: string | null
+  "workerId"?: string | null
+  "scopeSelection"?: {  } | null
+  "presentEntityIds"?: Array<unknown> | null
+  "acquiredFactIds"?: Array<unknown> | null
+  "satisfiedTaskIds"?: Array<unknown> | null
+}
+
+export interface ProductionPausePayload {
+  "jobId": string | null
+  "workerId"?: string | null
+}
+
+export interface ProductionResumePayload {
+  "jobId"?: string | null
+  "workerId"?: string | null
+}
+
+export interface ProductionCancelPayload {
+  "jobId": string | null
+  "workerId"?: string | null
+}
+
+export interface RepairPlanCreatePayload {
+  "diagnosisRef"?: string | null
+  "findingRefs"?: Array<unknown> | null
+  "requestedOperationKinds"?: Array<unknown> | null
+}
+
+export interface RepairAuthorizePayload {
+  "repairPlanId"?: string | null
+  "operationDigest"?: string | null
+}
+
+export interface RepairExecutePayload {
+  "repairPlanId"?: string | null
+  "authorizationId"?: string | null
+}
+
+export interface ChangeRequestCreatePayload {
+  "changeRequestId"?: string | null
+  "changeType"?: string | null
+  "scope"?: string | null
+  "summary"?: string | null
+  "reason"?: string | null
+  "targetFactId"?: string | null
+  "targetRefs"?: Array<unknown> | null
+  "sourceRefs"?: Array<unknown> | null
+  "requestedChange"?: {  } | null
+}
+
+export interface ImpactPreflightPayload {
+  "changeRequestId"?: string | null
+}
+
+export interface ImpactPagePayload {
+  "changeRequestId"?: string | null
+  "pageSize"?: number | null
+  "continueGlobal"?: boolean | null
+}
+
+export interface ChangeRequestDecidePayload {
+  "changeRequestId"?: string | null
+  "decision"?: string | null
+  "impactDigest"?: string | null
+  "scopeAcknowledged"?: boolean | null
+  "riskAcknowledged"?: boolean | null
+  "retconPlanId"?: string | null
+  "planDigest"?: string | null
+  "approvedScopeClass"?: string | null
+  "approvedRiskClass"?: string | null
+  "requiresBackup"?: boolean | null
+  "replacementDigest"?: string | null
+  "targetAuthorityDigest"?: string | null
+}
+
+export interface ChangeRequestApplyPayload {
+  "changeRequestId"?: string | null
+  "impactDigest"?: string | null
+}
+
+export interface RetconPlanCreatePayload {
+  "changeRequestId"?: string | null
+  "retconPlanId"?: string | null
+  "targetFactId"?: string | null
+  "reason"?: string | null
+  "fixType"?: string | null
+  "replacement"?: {  } | null
+  "evidenceRefs"?: Array<unknown> | null
+}
+
+export interface RetconApplyPayload {
+  "changeRequestId"?: string | null
+  "retconPlanId"?: string | null
+  "planDigest"?: string | null
+  "impactDigest"?: string | null
+}
+
+export interface VolumeRetryDirectionPayload {
+  "volumeId"?: string | null
+}
+
+export interface VolumeReplanRoutePayload {
+  "volumeId"?: string | null
+  "reason"?: string | null
+  "evidenceRefs"?: Array<string> | null
+  "additionalChapters"?: number | null
+  "expectedRealityDigest"?: string | null
+  "acknowledgedResponsibilityRefs"?: Array<string> | null
+  "trigger"?: string | null
+}
+
+export interface VolumeClosePayload {
+  "volumeId"?: string | null
+  "reason"?: string | null
+  "faultInjection"?: string | null
+}
+
+export interface VolumeHandoffPayload {
+  "currentVolumeId"?: string | null
+  "nextVolumeId"?: string | null
+  "title"?: string | null
+  "chapterStart"?: number | null
+  "chapterEnd"?: number | null
+  "targetWords"?: number | null
+}
+
+export interface EndgameContractCreatePayload {
+  "requestedEnding"?: {  } | null
+  "mysteryMappings"?: Array<unknown> | null
+  "reservationMappings"?: Array<unknown> | null
+  "hardPayoffMappings"?: Array<unknown> | null
+  "relevantRefs"?: Array<unknown> | null
+}
+
+export interface ProjectCreateFromIdeaPayload {
+  "title"?: string | null
+  "idea"?: string | null
+  "mode"?: string | null
+  "platform"?: string | null
+  "length"?: string | null
+  "forbidden"?: string | null
+  "tags"?: Array<string> | null
+}
+
+export interface ProjectCreateFromMarketPayload {
+  "title"?: string | null
+  "mode"?: string | null
+  "platform"?: string | null
+  "length"?: string | null
+  "forbidden"?: string | null
+  "tags"?: Array<string> | null
+  "marketOpportunityId"?: string | null
+  "marketSourceDigest"?: string | null
+  "marketSource"?: string | null
+  "marketMaterial"?: string | null
+}
+
+export interface ProjectRenamePayload {
+  "title"?: string | null
+}
+
+export interface IntegrityCheckRunPayload {
+  "mode"?: string | null
+}
+
+export interface BackupCreatePayload {
+  "kind"?: string | null
+}
+
+export interface BackupRestorePayload {
+  "backupName": string | null
+  "checksumSha256": string | null
+}
+
+export interface CommandPayloadsR1 {
+  "commandType": "settings_save" | "global_settings_save" | "model_pricing_save" | "production_reset_chapter_quota" | "decision_submit" | "thread_responsibility_adjust" | "thread_withdraw_decide" | "gate_policy_update" | "story_directions_generate" | "pitch_regenerate" | "pitch_select" | "story_setup_save" | "story_bible_generate" | "story_bible_confirm" | "style_card_generate" | "style_card_confirm" | "style_sample_save" | "opening_ready" | "opening_start_creating" | "writing_rule_add" | "memory_correction_add" | "memory_correction_revoke" | "market_refresh" | "market_opportunity_select" | "opening_evaluate" | "autopilot_run" | "signing_retry" | "signing_confirm" | "planning_confirm_interrupted" | "planning_finalize_book_plan" | "book_plan_revise" | "planning_create_volume_intent" | "planning_create_volume_plan" | "planning_compile_chapter_plan" | "planning_prepare_next_chapter" | "chapter_revision_confirm" | "production_start" | "production_pause" | "production_resume" | "production_cancel" | "repair_plan_create" | "repair_authorize" | "repair_execute" | "change_request_create" | "impact_preflight" | "impact_expand" | "impact_resume" | "impact_cancel" | "change_request_decide" | "change_request_apply" | "retcon_plan_create" | "retcon_apply" | "dependency_summary_bootstrap" | "volume_retry_direction" | "volume_replan_route" | "volume_close" | "volume_handoff" | "endgame_contract_create" | "complete_book" | "project_create_from_idea" | "project_create_from_market" | "project_rename" | "project_archive" | "project_restore" | "project_duplicate" | "project_delete" | "integrity_check_run" | "backup_create" | "backup_restore"
+  "payload": {  }
 }
 
 export interface ProjectCommandReceipt {

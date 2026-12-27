@@ -114,6 +114,110 @@ fn p01_configured_gateway_requires_secret_and_never_returns_it() {
 }
 
 #[test]
+fn owner_20261227_quality_policy_defaults_to_strict_and_persists_project_choice() {
+    let (_temp, _manager, connection) = formal_project();
+    let defaults = ProviderSettingsRepository::read_project(&connection, "p01-formal").unwrap();
+    assert_eq!(defaults["qualityPolicy"], "strict");
+
+    let saved = ProviderSettingsRepository::write_project(
+        &connection,
+        "p01-formal",
+        &json!({"qualityPolicy":"balanced"}),
+        "cmd:p01:quality-policy:balanced",
+        "2026-12-27T00:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(saved["qualityPolicy"], "balanced");
+    assert_eq!(
+        ProviderSettingsRepository::read_project(&connection, "p01-formal").unwrap()
+            ["qualityPolicy"],
+        "balanced"
+    );
+
+    let unknown = ProviderSettingsRepository::write_project(
+        &connection,
+        "p01-formal",
+        &json!({"qualityPolicy":"loose"}),
+        "cmd:p01:quality-policy:unknown",
+        "2026-12-27T00:00:01Z",
+    )
+    .unwrap();
+    assert_eq!(unknown["qualityPolicy"], "strict");
+    assert_eq!(
+        ProviderSettingsRepository::read_project(&connection, "p01-formal").unwrap()
+            ["qualityPolicy"],
+        "strict"
+    );
+}
+
+#[test]
+fn owner_20261228_mode_switch_persists_and_other_saves_keep_it() {
+    let (_temp, _manager, connection) = formal_project();
+    let switched = ProviderSettingsRepository::write_project(
+        &connection,
+        "p01-formal",
+        &json!({"mode":"AUTO"}),
+        "cmd:p01:mode:auto",
+        "2026-12-28T00:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(switched["mode"], "AUTO");
+    assert_eq!(
+        ProviderSettingsRepository::read_project(&connection, "p01-formal").unwrap()["mode"],
+        "AUTO"
+    );
+
+    // Saving another setting (even a full settings form that echoes mode) must
+    // never wipe the work back to DIRECTOR.
+    let echoed = ProviderSettingsRepository::write_project(
+        &connection,
+        "p01-formal",
+        &json!({"mode":"AUTO","platform":"番茄小说","monthlyBudget":3000}),
+        "cmd:p01:mode:echo",
+        "2026-12-28T00:00:01Z",
+    )
+    .unwrap();
+    assert_eq!(echoed["mode"], "AUTO");
+    assert_eq!(echoed["platform"], "番茄小说");
+    let unrelated = ProviderSettingsRepository::write_project(
+        &connection,
+        "p01-formal",
+        &json!({"chapterBudget":1200}),
+        "cmd:p01:mode:unrelated",
+        "2026-12-28T00:00:02Z",
+    )
+    .unwrap();
+    assert_eq!(unrelated["mode"], "AUTO");
+    assert_eq!(
+        ProviderSettingsRepository::read_project(&connection, "p01-formal").unwrap()["mode"],
+        "AUTO"
+    );
+
+    let director = ProviderSettingsRepository::write_project(
+        &connection,
+        "p01-formal",
+        &json!({"mode":"DIRECTOR"}),
+        "cmd:p01:mode:director",
+        "2026-12-28T00:00:03Z",
+    )
+    .unwrap();
+    assert_eq!(director["mode"], "DIRECTOR");
+    let unknown = ProviderSettingsRepository::write_project(
+        &connection,
+        "p01-formal",
+        &json!({"mode":"SOMETHING_ELSE"}),
+        "cmd:p01:mode:unknown",
+        "2026-12-28T00:00:04Z",
+    )
+    .unwrap();
+    assert_eq!(unknown["mode"], "DIRECTOR");
+    assert_eq!(
+        ProviderSettingsRepository::read_project(&connection, "p01-formal").unwrap()["mode"],
+        "DIRECTOR"
+    );
+}
+
+#[test]
 fn p01_provider_settings_are_non_secret_and_budget_gate_precedes_invocation() {
     let settings = ProviderConfig {
         provider_id: "fixture".into(),
@@ -154,16 +258,23 @@ fn p01_settings_persist_without_api_key_and_provider_adapter_maps_transport_erro
         "model":"fixture-model",
         "endpoint":"http://127.0.0.1:1",
         "enabled":true,
-        "apiKey":api_key
+        "apiKey":api_key,
+        // O-01: stale derived status passed in must not be persisted.
+        "secretStatus":"AVAILABLE",
+        "capabilityStatus":"AVAILABLE"
     });
     let saved = ProviderSettingsRepository::write_global(&paths, &input).unwrap();
     assert!(saved.get("apiKey").is_none());
+    assert!(saved.get("secretStatus").is_none());
+    assert!(saved.get("capabilityStatus").is_none());
     let raw = std::fs::read_to_string(paths.root().join("provider-settings.json")).unwrap();
     assert!(!raw.contains("fixture-token-must-not-persist"));
-    assert_eq!(
-        ProviderSettingsRepository::read_global(&paths).unwrap()["providerId"],
-        "fixture"
-    );
+    assert!(!raw.contains("secretStatus"));
+    assert!(!raw.contains("capabilityStatus"));
+    let reloaded = ProviderSettingsRepository::read_global(&paths).unwrap();
+    assert_eq!(reloaded["providerId"], "fixture");
+    assert!(reloaded.get("secretStatus").is_none());
+    assert!(reloaded.get("capabilityStatus").is_none());
 
     let error = OpenAiCompatibleProvider::new("http://127.0.0.1:1")
         .invoke(

@@ -1,0 +1,156 @@
+{
+  "date": "2026-12-23",
+  "item": "P1-05 / WRITE-03",
+  "project": "雾港失物簿 · 创作验收（prj:b21aa75ab920d022e5d19554）",
+  "isolatedDataDir": "/private/tmp/moheng-write-live-20261221/isolated",
+  "entries": [
+    "cargo build --manifest-path src-tauri/Cargo.toml --features e2e-webdriver",
+    "Vite 1450 + WebDriver 54864 + 隔离项目库；逐章经真实桌面页面准备/生成章纲/生成正文/审计/提交",
+    "finish.mjs close-volume / handoff / extend-volume"
+  ],
+  "model": {
+    "provider": "OpenAI Compatible",
+    "model": "qwen3.8-flash",
+    "budgetLimitCents": 2000,
+    "actualSpentCents": 1734,
+    "actualSpentYuan": 17.34
+  },
+  "committed": {
+    "chapters": 46,
+    "words": 96122,
+    "chapterRange": [
+      1,
+      46
+    ],
+    "volumeOneRange": [
+      1,
+      48
+    ]
+  },
+  "volume1Close": {
+    "status": "CLOSED",
+    "volumeId": "vol:7985c899c31377dca7e5bcde",
+    "exitArtifactId": "exit:vol:7985c899c31377dca7e5bcde",
+    "exitPayloadHash": "a978cc649cad608e0c4df234ecf0a7e81bc7b73f21739d97c8b73e6ab7e37cb6",
+    "closeReadinessBeforeClose": {
+      "requiredTasksRemaining": 0,
+      "exitConditionGap": 0,
+      "closeReadiness": "READY"
+    },
+    "goalTask": {
+      "taskId": "task:required:goal:book:1",
+      "status": "SATISFIED",
+      "chapter": 42
+    },
+    "climaxTask": {
+      "taskId": "task:climax:mystery:book:1",
+      "status": "SATISFIED",
+      "chapter": 46
+    },
+    "bookMystery": {
+      "id": "mystery:book:1",
+      "lifecycle": "RESOLVED",
+      "chapter": 44
+    }
+  },
+  "handoff": {
+    "handoffId": "CMD-1797985038745-332",
+    "fromVolumeId": "vol:7985c899c31377dca7e5bcde",
+    "toVolumeId": "vol:2b12d084d90155631c0a1209",
+    "eligibility": "ELIGIBLE",
+    "createdAt": "2026-12-23T00:17:18.745Z",
+    "nextVolume": {
+      "volumeNo": 2,
+      "title": "第2卷",
+      "status": "PLANNING",
+      "chapterStart": 49,
+      "chapterEnd": 96,
+      "routeVersion": 1,
+      "tasks": 30,
+      "stageSteps": 25,
+      "closeReadiness": "BLOCKED",
+      "remainingChapterCapacity": 48,
+      "requiredTasksRemaining": 29,
+      "exitConditionGap": 30
+    }
+  },
+  "nextVolumeFirstChapter": {
+    "chapterNo": 49,
+    "status": "PLANNED",
+    "submitted": false,
+    "attempts": [
+      {
+        "jobId": "job:503911d81c83fc6ecee502c8",
+        "stage": "CANDIDATE",
+        "error": "B08_PRIOR_COPY_SPAN（复制前文章节段落）"
+      },
+      {
+        "jobId": "job:87ecc73865889a9e50336c1a",
+        "stage": "CANDIDATE",
+        "error": "B08_PRIOR_COPY_SPAN（重试复用了失败候选，已修复）"
+      },
+      {
+        "jobId": "job:629ea3b746f1e9f56a8872f6",
+        "stage": "CANDIDATE",
+        "error": "B08_PRIOR_COPY_SPAN（重试复用了失败候选，已修复）"
+      },
+      {
+        "jobId": "job:f68a3cf2352009c1cc75e7bc",
+        "stage": "RENDER",
+        "error": "B08_PRODUCTION_BUDGET_INSUFFICIENT（本章调用额度需重置）"
+      },
+      {
+        "jobId": "job:e14623ed0210c1227ce07bff",
+        "stage": "CANDIDATE",
+        "error": "B08_PRIOR_COPY_SPAN（修复复用后新渲染，仍复制前文）"
+      },
+      {
+        "jobId": "job:a7f34df27d45d5ae7d3839f2",
+        "stage": "RENDER",
+        "error": "B08_PRODUCTION_BUDGET_INSUFFICIENT"
+      }
+    ],
+    "note": "修复了失败候选重试复用问题（新增单测）后进行了新渲染；模型两次新候选仍将前文段落原样带入，被 B08_PRIOR_COPY_SPAN 拦截，未伪造提交。"
+  },
+  "bookCompletion": {
+    "status": "NOT_REACHED",
+    "reason": "本书总纲规划 3 卷；完结要求最后一卷已关闭且完成终局责任映射/作者确认。第 2 卷含 25 个必经阶段任务（30 项任务、exitConditionGap=30），剩余模型预算 ¥2.66 无法写完并关闭末卷。",
+    "notClaimed": [
+      "下一卷第一章正式提交",
+      "正式完结回执"
+    ]
+  },
+  "fixesVerifiedInThisRun": [
+    "卷章数上限耗尽时作者可在重新规划本卷路线中增加章数（正反测试）",
+    "replan 不再丢弃已完成任务并自动恢复被丢弃的依赖任务（b09_h04）",
+    "replan 派生关卷条件不吸收可选支线任务（单测）",
+    "审计 openThreads 优先保留核心谜团，避免被支线挤满（b2_red_behavior 回归）",
+    "MYSTERY_RESOLVED 完成判定接受已解决谜团或本章 RESOLVE（单测）",
+    "章节计划失败候选不会在重试时被复用（单测）",
+    "卷工作区支持作者填写本章目标提示并可传入章纲规划（前端正反测试）"
+  ],
+  "2026_12_24_retry": {
+    "entry": "真实桌面构建 --features e2e-webdriver，finish.mjs long-form 49，隔离作品 prj:b21aa75ab920d022e5d19554（主目录 /private/tmp/moheng-write-live-20261221/isolated）",
+    "prompt": "P1-06 最终 v5 提示词",
+    "chapterNo": 49,
+    "result": "PLANNED / 未提交（FAILED at CANDIDATE）",
+    "error_code": "B08_PRIOR_COPY_SPAN",
+    "error_excerpt": "铁门后头咔嗒一声，锁舌缩回去了。许棠把门推开一条缝，里头黑得看不见底。“你手还能这样用。”“就这一会儿。”林屿",
+    "copied_source": "第45章正文中段（idx 1047, 共1886字符）",
+    "chapter_quota_reset": {
+      "chapter": 49,
+      "cents_before": 1734
+    },
+    "cost_before_cents": 1734,
+    "cost_after_cents": 1760,
+    "spent_cents": 26,
+    "state_after": {
+      "committedChapters": 46,
+      "vol1": "CLOSED",
+      "vol2": "PLANNING 49–96",
+      "chapter49": "PLANNED",
+      "pendingDecisions": 0
+    },
+    "conclusion": "v5 提示词下模型仍逐字复用第45章段落，被 B08 复制闸门拦截，第49章仍未提交；未追加预算，停止真实模型。"
+  }
+}

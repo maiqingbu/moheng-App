@@ -1593,10 +1593,33 @@ impl HealthRepository {
         )?;
         let quality_samples = {
             let mut statement = connection.prepare(
-                "SELECT sample_chapter_id, sample_chapter_no, quality_vector_json, sampled_at
-                 FROM quality_trend_projection
-                 WHERE project_id=?1
-                 ORDER BY sample_chapter_no DESC, sample_chapter_id DESC
+                "WITH current_receipts AS (
+                    SELECT c.chapter_id AS sample_chapter_id, c.chapter_no AS sample_chapter_no,
+                           json_object('qualityScore', json_extract(p.payload_json,'$.qualityScore'),
+                               'qualityRuleVersion', json_extract(p.payload_json,'$.qualityRuleVersion')) AS quality_vector_json,
+                           c.updated_at AS sampled_at
+                    FROM chapters c
+                    JOIN canonical_heads h ON h.project_id=c.project_id
+                      AND h.artifact_type='ProductionReceipt' AND h.scope_level='CHAPTER'
+                      AND h.scope_key=json_object('chapterId',c.chapter_id,'level','CHAPTER')
+                    JOIN artifact_payloads p ON p.artifact_id=h.artifact_id AND p.version=h.version
+                      AND p.payload_hash=h.payload_hash
+                    WHERE c.project_id=?1 AND c.status='COMMITTED'
+                      AND json_type(p.payload_json,'$.qualityScore') IN ('integer','real')
+                    ORDER BY c.chapter_no DESC,c.chapter_id DESC
+                    LIMIT ?2
+                 ), legacy_samples AS (
+                    SELECT q.sample_chapter_id,q.sample_chapter_no,q.quality_vector_json,q.sampled_at
+                    FROM quality_trend_projection q
+                    WHERE q.project_id=?1 AND NOT EXISTS (
+                        SELECT 1 FROM current_receipts r WHERE r.sample_chapter_id=q.sample_chapter_id
+                    )
+                    ORDER BY q.sample_chapter_no DESC,q.sample_chapter_id DESC
+                    LIMIT ?2
+                 )
+                 SELECT * FROM current_receipts
+                 UNION ALL SELECT * FROM legacy_samples
+                 ORDER BY sample_chapter_no DESC,sample_chapter_id DESC
                  LIMIT ?2",
             )?;
             let rows = statement.query_map(

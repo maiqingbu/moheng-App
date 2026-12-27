@@ -32,7 +32,7 @@ describe('B01 runtime phase synchronization', () => {
   })
 
   it('updates every backend phase and stops polling after COMPLETED', async () => {
-    const phases = ['CONTEXT', 'PLAN', 'RENDER', 'AUDIT', 'GATE', 'COMMIT', 'RECONCILE', 'COMPLETED']
+    const phases = ['CONTEXT', 'PLAN', 'RENDER', 'AUDIT', 'GATE', 'COMMIT', 'COMPLETED']
     let phaseIndex = 0
     const query = vi.fn(async () => {
       const productionStage = phases[phaseIndex++]
@@ -65,13 +65,13 @@ describe('B01 runtime phase synchronization', () => {
     poller.start()
     await vi.advanceTimersByTimeAsync(800)
 
-    expect(query).toHaveBeenCalledTimes(8)
+    expect(query).toHaveBeenCalledTimes(7)
     expect(seen.map(item => item.stage)).toEqual(phases)
     expect(seen.slice(0, -1).every(item => item.activeMarkers === 1)).toBe(true)
     expect(seen.at(-1)?.activeMarkers).toBe(0)
     expect(poller.isRunning()).toBe(false)
     await vi.advanceTimersByTimeAsync(500)
-    expect(query).toHaveBeenCalledTimes(8)
+    expect(query).toHaveBeenCalledTimes(7)
   })
 
   it('does not stop on a stale terminal snapshot before the new job becomes active', async () => {

@@ -1577,6 +1577,16 @@ Book/Volume/Chapter plan commit → Canon row/state 不变化。
 ### J. Chapter Commit Does Not Advance Volume Plan Head
 FinalChapter CHAPTER commit → VolumePlan canonical head 不变；runtime task projection可变。
 
+### J1. Chapter Revision Replaces the Same Chapter's Final (R1.1, 2026-12-11)
+已提交章可由作者发起修订：B08 仍是唯一生产者，沿用该章 canonical ChapterPlan 与上下文，
+只重写正文，并以新的 FinalChapter 版本经同一 FinalGate + CommitBundle 提交；
+`chapters.final_artifact_id/final_version` 指向新版本，旧版本保留在 Artifact 历史可对比，
+`CommitService` 按既有 `replaced_finals` 规则重开依赖旧版本证据的 Stage Step。
+修订带来的 Canon / Knowledge / Obligation / Foreshadow / State 增量不随正文一起落库，
+而是作为 `CHAPTER_REVISION_FACT_REVIEW` 决策（outcome `PENDING`）留给作者，
+作者确认后由 `chapter_revision_confirm` 以自己的 CommitBundle 写入。
+本条款不新增表、不新增 Engine、不新增 Authority；`FinalChapter` 仍不是 B12 的变更目标。
+
 ### K. 10M Bounded Context
 全书扩大到 10M searchable chars → HARD context size 不线性增长；Compiler query 使用 index/scoped lookup。
 

@@ -1,9 +1,11 @@
 use crate::model_cost::ModelCostSnapshot;
 use crate::stable_id::{validate_stable_id, StableIdKind, StableIdentityFactory};
 use libsql_rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "macos")]
@@ -49,6 +51,12 @@ pub enum RuntimeError {
     Sqlite(#[from] libsql_rusqlite::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("project writer: {0}")]
+    ProjectWriter(String),
+    #[error("project busy")]
+    ProjectBusy,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -227,7 +235,11 @@ pub fn pending_decision_count(
     project_id: &str,
 ) -> Result<i64, RuntimeError> {
     Ok(connection.query_row(
-        "SELECT COUNT(*) FROM decisions WHERE project_id=?1 AND outcome IN ('OPEN','PENDING')",
+        &format!(
+            "SELECT COUNT(*) FROM decisions WHERE project_id=?1 AND outcome IN ('OPEN','PENDING')
+             AND NOT ({})",
+            crate::repositories::production::OUTDATED_REVISION_DECISION,
+        ),
         [project_id],
         |row| row.get(0),
     )?)
@@ -697,7 +709,7 @@ impl DurableJobService {
         now: &str,
     ) -> Result<(), RuntimeError> {
         connection.execute(
-            "UPDATE jobs SET status='BLOCKED',current_stage='RECONCILE',error_code='PLAN_STALE',updated_at=?1 WHERE project_id=?2 AND job_id=?3",
+            "UPDATE jobs SET status='BLOCKED',current_stage='PLAN',error_code='PLAN_STALE',updated_at=?1 WHERE project_id=?2 AND job_id=?3",
             libsql_rusqlite::params![now, project_id, job_id],
         )?;
         Self::release_lease(connection, project_id, job_id, now)?;
@@ -1177,64 +1189,114 @@ impl DurableJobService {
         Ok(run_state.into())
     }
 
+    pub fn needs_restart_recovery(
+        connection: &Connection,
+        project_id: &str,
+    ) -> Result<bool, RuntimeError> {
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE project_id=?1 AND status IN ('RUNNING','WAITING_MODEL'))
+               OR EXISTS(SELECT 1 FROM model_runs WHERE project_id=?1 AND status='RUNNING'
+                         AND job_id IS NULL AND capability='PLAN_CHAPTER_CRAFT')",
+            [project_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn recover_after_restart(
         connection: &Connection,
         project_id: &str,
         now: &str,
     ) -> Result<RecoverySummary, RuntimeError> {
-        connection.execute(
-            "UPDATE job_leases SET released_at=?1 WHERE project_id=?2 AND released_at IS NULL",
-            libsql_rusqlite::params![now, project_id],
-        )?;
-        let mut statement = connection.prepare(
-            "SELECT job_id FROM jobs WHERE project_id = ?1 AND status IN ('RUNNING','WAITING_MODEL')",
-        )?;
-        let jobs = statement
-            .query_map([project_id], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for job_id in &jobs {
-            let in_flight: Option<String> = connection
-                .query_row(
-                    "SELECT model_run_id FROM model_runs WHERE project_id=?1 AND job_id=?2 AND status='RUNNING' ORDER BY updated_at DESC LIMIT 1",
-                    libsql_rusqlite::params![project_id, job_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(model_run_id) = in_flight {
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            connection.execute(
+                "UPDATE job_leases SET released_at=?1 WHERE project_id=?2 AND released_at IS NULL",
+                libsql_rusqlite::params![now, project_id],
+            )?;
+            let mut statement = connection.prepare(
+                "SELECT m.model_run_id,m.job_id,m.capability,
+                  EXISTS(SELECT 1 FROM model_responses r WHERE r.project_id=m.project_id AND r.model_run_id=m.model_run_id)
+                 FROM model_runs m
+                 WHERE m.project_id=?1 AND m.status='RUNNING' AND (
+                   (m.job_id IS NULL AND m.capability='PLAN_CHAPTER_CRAFT')
+                   OR EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=m.project_id AND j.job_id=m.job_id
+                             AND j.status IN ('RUNNING','WAITING_MODEL'))
+                 )",
+            )?;
+            let interrupted = statement.query_map([project_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?, row.get::<_, bool>(3)?))
+            })?.collect::<Result<Vec<_>, _>>()?;
+            let mut waiting = std::collections::HashSet::new();
+            for (run_id, job_id, capability, response_saved) in &interrupted {
                 connection.execute(
-                    "UPDATE model_runs SET status='UNKNOWN_REMOTE_OUTCOME', updated_at=?1 WHERE project_id=?2 AND model_run_id=?3",
-                    libsql_rusqlite::params![now, project_id, model_run_id],
+                    "UPDATE model_runs SET status='UNKNOWN_REMOTE_OUTCOME',updated_at=?1 WHERE project_id=?2 AND model_run_id=?3",
+                    libsql_rusqlite::params![now, project_id, run_id],
                 )?;
                 connection.execute(
-                    "UPDATE budget_reservations SET status='OVER_LIMIT', settled_at=?1 WHERE project_id=?2 AND model_run_id=?3 AND status='RESERVED'",
-                    libsql_rusqlite::params![now, project_id, model_run_id],
+                    "UPDATE budget_reservations SET status='OVER_LIMIT',settled_at=?1
+                     WHERE project_id=?2 AND model_run_id=?3 AND status='RESERVED'",
+                    libsql_rusqlite::params![now, project_id, run_id],
                 )?;
+                let actions = if capability == "GENERATE_STORY_DIRECTIONS" && !response_saved {
+                    vec!["RETRY_REMOTE", "MARK_FAILED", "CANCEL_JOB"]
+                } else if job_id.is_some() {
+                    vec!["MARK_FAILED", "CANCEL_JOB"]
+                } else {
+                    vec!["MARK_FAILED"]
+                };
+                let detail = serde_json::json!({
+                    "allowedActions":actions,"responsePersisted":response_saved
+                });
                 connection.execute(
-                    "INSERT OR IGNORE INTO decisions(decision_id, project_id, decision_type, outcome, reason, source_ref, payload_json, created_at, updated_at) VALUES (?1, ?2, 'UNKNOWN_REMOTE_OUTCOME', 'OPEN', 'restart found in-flight model run', ?3, ?4, ?5, ?5)",
-                    libsql_rusqlite::params![format!("decision:model-run:{model_run_id}"), project_id, model_run_id, serde_json::json!({"allowedActions":["RETRY_REMOTE","MARK_FAILED","CANCEL_JOB"]}).to_string(), now],
+                    "INSERT OR IGNORE INTO decisions(decision_id,project_id,decision_type,outcome,reason,source_ref,payload_json,created_at,updated_at)
+                     VALUES (?1,?2,'UNKNOWN_REMOTE_OUTCOME','OPEN','restart found unfinished model run',?3,?4,?5,?5)",
+                    libsql_rusqlite::params![format!("decision:model-run:{run_id}"),project_id,run_id,detail.to_string(),now],
                 )?;
-                connection.execute(
-                    "UPDATE jobs SET status='WAITING_DECISION', error_code='UNKNOWN_REMOTE_OUTCOME', updated_at=?1 WHERE project_id=?2 AND job_id=?3",
-                    libsql_rusqlite::params![now, project_id, job_id],
-                )?;
-                connection.execute(
-                    "INSERT INTO project_runtime_state(project_id, run_state, block_reason, updated_at) VALUES (?1, 'WAITING_DECISION', 'UNKNOWN_REMOTE_OUTCOME', ?2) ON CONFLICT(project_id) DO UPDATE SET run_state='WAITING_DECISION', block_reason='UNKNOWN_REMOTE_OUTCOME', updated_at=excluded.updated_at",
-                    libsql_rusqlite::params![project_id, now],
-                )?;
-                continue;
+                if let Some(job_id) = job_id {
+                    waiting.insert(job_id.as_str());
+                }
             }
-            connection.execute(
-                "UPDATE jobs SET status='PAUSED', error_code='RECOVERED_AFTER_RESTART', updated_at=?1 WHERE project_id=?2 AND job_id=?3",
-                libsql_rusqlite::params![now, project_id, job_id],
+            let mut statement=connection.prepare(
+                "SELECT job_id FROM jobs WHERE project_id=?1 AND status IN ('RUNNING','WAITING_MODEL')",
             )?;
-            connection.execute(
-                "INSERT OR IGNORE INTO production_events(event_id, project_id, job_id, event_type, payload_json, created_at) VALUES (?1, ?2, ?3, 'JOB_RECOVERED_AFTER_RESTART', '{}', ?4)",
-                libsql_rusqlite::params![format!("recovery:{}:{}", job_id, now), project_id, job_id, now],
-            )?;
+            let jobs=statement.query_map([project_id],|row| row.get::<_,String>(0))?
+                .collect::<Result<Vec<_>,_>>()?;
+            for job_id in &jobs {
+                let (status, reason) = if waiting.contains(job_id.as_str()) {
+                    ("WAITING_DECISION", "UNKNOWN_REMOTE_OUTCOME")
+                } else {
+                    ("PAUSED", "RECOVERED_AFTER_RESTART")
+                };
+                connection.execute(
+                    "UPDATE jobs SET status=?1,error_code=?2,updated_at=?3 WHERE project_id=?4 AND job_id=?5",
+                    libsql_rusqlite::params![status,reason,now,project_id,job_id],
+                )?;
+                if status == "PAUSED" {
+                    connection.execute(
+                        "INSERT OR IGNORE INTO production_events(event_id,project_id,job_id,event_type,payload_json,created_at)
+                         VALUES (?1,?2,?3,'JOB_RECOVERED_AFTER_RESTART','{}',?4)",
+                        libsql_rusqlite::params![format!("recovery:{job_id}:{now}"),project_id,job_id,now],
+                    )?;
+                }
+            }
+            if !interrupted.is_empty() {
+                Self::set_runtime_state(connection, project_id, "WAITING_DECISION", Some("UNKNOWN_REMOTE_OUTCOME"), now)?;
+            } else if !jobs.is_empty() {
+                Self::reconcile_runtime_projection(connection, project_id, now)?;
+            }
+            Ok(RecoverySummary { recovered_jobs: jobs.len() as i64 })
+        })();
+        match result {
+            Ok(summary) => {
+                connection.execute_batch("COMMIT")?;
+                Ok(summary)
+            }
+            Err(error) => {
+                let _ = connection.execute_batch("ROLLBACK");
+                Err(error)
+            }
         }
-        Ok(RecoverySummary {
-            recovered_jobs: jobs.len() as i64,
-        })
     }
 }
 
@@ -1313,7 +1375,8 @@ pub struct ModelRunOutcome {
     pub replayed: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TransportUsage {
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -1473,6 +1536,27 @@ impl ModelTransport for FakeModelTransport {
     ) -> Result<TransportResponse, TransportFailure> {
         self.calls += 1;
         self.response.clone()
+    }
+}
+
+/// ADR-033 阶段 A 的结果：要么这次调用已由幂等重放完成，要么已经持久化
+/// `RUNNING` 并准备好发送。拿到 [`ModelRunStart::Ready`] 后，调用方可以释放
+/// 项目写入权；阶段 B 不得接触数据库连接。
+pub enum ModelRunStart {
+    Completed(ModelRunOutcome),
+    Ready(ModelRunSendPlan),
+}
+
+/// 阶段 A 登记的发送计划，供阶段 B 发送与阶段 C 落库使用。
+pub struct ModelRunSendPlan {
+    credential: String,
+    diagnostics_enabled: bool,
+    transport_started_at: Option<String>,
+}
+
+impl ModelRunSendPlan {
+    pub fn diagnostics_enabled(&self) -> bool {
+        self.diagnostics_enabled
     }
 }
 
@@ -1661,21 +1745,155 @@ impl DurableModelRunner {
         Ok(())
     }
 
-    fn execute_with_budget_mode<T: ModelTransport>(
+    /// ADR-033 阶段 A：幂等检查、预算校验与占用、持久化 `RUNNING`。返回后调用
+    /// 方即可释放项目写入权；发送期间不得使用数据库连接。
+    pub fn register<T: ModelTransport>(
+        connection: &Connection,
+        transport: &mut T,
+        spec: &ModelRunSpec,
+        now: &str,
+    ) -> Result<ModelRunStart, RuntimeError> {
+        Self::register_with_budget_mode(connection, transport, spec, now, false)
+    }
+
+    /// ADR-033 阶段 B：只做网络发送，不接触数据库连接。
+    pub fn send<T: ModelTransport>(
+        transport: &mut T,
+        spec: &ModelRunSpec,
+        plan: &ModelRunSendPlan,
+    ) -> Result<TransportResponse, TransportFailure> {
+        transport.send(spec, &plan.credential)
+    }
+
+    /// ADR-033 阶段 C：短暂持有写入权，持久化原始回复、结算用量并解析。失败
+    /// 语义与 [`Self::execute`] 完全一致。
+    pub fn record<T: ModelTransport>(
+        connection: &Connection,
+        transport: &mut T,
+        spec: &ModelRunSpec,
+        plan: &ModelRunSendPlan,
+        response: Result<TransportResponse, TransportFailure>,
+        now: &str,
+    ) -> Result<ModelRunOutcome, RuntimeError> {
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let diagnostic = transport.take_diagnostic();
+                let transport_failure = error.to_string();
+                if plan.diagnostics_enabled {
+                    record_model_transport_result(
+                        connection,
+                        spec,
+                        ModelTransportResultEvent {
+                            transport_started_at: plan.transport_started_at.as_deref(),
+                            configured_timeout_ms: transport.diagnostic_timeout_ms(),
+                            diagnostic: diagnostic.as_ref(),
+                            raw_response_persisted: false,
+                            transport_failure: Some(&transport_failure),
+                            persistence_failure_code: None,
+                            fallback_created_at: now,
+                        },
+                    );
+                }
+                match error {
+                    TransportFailure::Timeout | TransportFailure::UnknownRemoteOutcome => {
+                        mark_unknown_remote_outcome(connection, spec, now)?;
+                        return Err(RuntimeError::UnknownRemoteOutcome);
+                    }
+                    TransportFailure::Unavailable => {
+                        mark_confirmed_failure(connection, spec, now)?;
+                        return Err(RuntimeError::Transport(TransportFailure::Unavailable));
+                    }
+                }
+            }
+        };
+        let diagnostic = transport.take_diagnostic();
+        let defer_usage_until_raw_persist = transport.defer_usage_until_raw_persist();
+        if !defer_usage_until_raw_persist {
+            settle_remote_usage(connection, spec, &response.usage, now)?;
+        }
+        if let Err(error) = transport.before_raw_persist(connection, spec) {
+            if plan.diagnostics_enabled {
+                record_model_transport_result(
+                    connection,
+                    spec,
+                    ModelTransportResultEvent {
+                        transport_started_at: plan.transport_started_at.as_deref(),
+                        configured_timeout_ms: transport.diagnostic_timeout_ms(),
+                        diagnostic: diagnostic.as_ref(),
+                        raw_response_persisted: false,
+                        transport_failure: None,
+                        persistence_failure_code: Some("RAW_RESPONSE_PERSIST_FAILED"),
+                        fallback_created_at: now,
+                    },
+                );
+            }
+            mark_raw_persistence_failure(connection, spec, now)?;
+            return Err(error);
+        }
+        if persist_raw_response(connection, spec, &response.raw_response, now).is_err() {
+            if plan.diagnostics_enabled {
+                record_model_transport_result(
+                    connection,
+                    spec,
+                    ModelTransportResultEvent {
+                        transport_started_at: plan.transport_started_at.as_deref(),
+                        configured_timeout_ms: transport.diagnostic_timeout_ms(),
+                        diagnostic: diagnostic.as_ref(),
+                        raw_response_persisted: false,
+                        transport_failure: None,
+                        persistence_failure_code: Some("RAW_RESPONSE_PERSIST_FAILED"),
+                        fallback_created_at: now,
+                    },
+                );
+            }
+            mark_raw_persistence_failure(connection, spec, now)?;
+            return Err(RuntimeError::RawResponsePersistenceFailed);
+        }
+        if plan.diagnostics_enabled {
+            record_model_transport_result(
+                connection,
+                spec,
+                ModelTransportResultEvent {
+                    transport_started_at: plan.transport_started_at.as_deref(),
+                    configured_timeout_ms: transport.diagnostic_timeout_ms(),
+                    diagnostic: diagnostic.as_ref(),
+                    raw_response_persisted: true,
+                    transport_failure: None,
+                    persistence_failure_code: None,
+                    fallback_created_at: now,
+                },
+            );
+        }
+        if defer_usage_until_raw_persist {
+            let usage = transport.usage_after_raw_persist(
+                connection,
+                spec,
+                &response.raw_response,
+                &response.usage,
+            )?;
+            settle_remote_usage(connection, spec, &usage, now)?;
+        }
+        finish_parse(connection, spec, &response.raw_response, now)
+    }
+
+    /// [`Self::register`] 的预算模式变体：`UNKNOWN_REMOTE_OUTCOME` 的显式重试
+    /// 继续沿用 `allow_unknown_hold` 语义。
+    pub(crate) fn register_with_budget_mode<T: ModelTransport>(
         connection: &Connection,
         transport: &mut T,
         spec: &ModelRunSpec,
         now: &str,
         allow_unknown_hold: bool,
-    ) -> Result<ModelRunOutcome, RuntimeError> {
+    ) -> Result<ModelRunStart, RuntimeError> {
         validate_model_run_id(spec)?;
         if let Some(status) = existing_model_status(connection, spec)? {
             if status == "COMPLETED" {
-                return Ok(ModelRunOutcome {
+                return Ok(ModelRunStart::Completed(ModelRunOutcome {
                     status,
                     parsed: None,
                     replayed: true,
-                });
+                }));
             }
             if status == "UNKNOWN_REMOTE_OUTCOME" {
                 return Err(RuntimeError::UnknownRemoteOutcome);
@@ -1710,106 +1928,33 @@ impl DurableModelRunner {
                 transport.diagnostic_timeout_ms(),
             );
         }
-        let response = match transport.send(spec, &credential) {
-            Ok(response) => response,
-            Err(error) => {
-                let diagnostic = transport.take_diagnostic();
-                let transport_failure = error.to_string();
-                if diagnostics_enabled {
-                    record_model_transport_result(
-                        connection,
-                        spec,
-                        ModelTransportResultEvent {
-                            transport_started_at: transport_started_at.as_deref(),
-                            configured_timeout_ms: transport.diagnostic_timeout_ms(),
-                            diagnostic: diagnostic.as_ref(),
-                            raw_response_persisted: false,
-                            transport_failure: Some(&transport_failure),
-                            persistence_failure_code: None,
-                            fallback_created_at: now,
-                        },
-                    );
-                }
-                match error {
-                    TransportFailure::Timeout | TransportFailure::UnknownRemoteOutcome => {
-                        mark_unknown_remote_outcome(connection, spec, now)?;
-                        return Err(RuntimeError::UnknownRemoteOutcome);
-                    }
-                    TransportFailure::Unavailable => {
-                        mark_confirmed_failure(connection, spec, now)?;
-                        return Err(RuntimeError::Transport(TransportFailure::Unavailable));
-                    }
-                }
+        Ok(ModelRunStart::Ready(ModelRunSendPlan {
+            credential,
+            diagnostics_enabled,
+            transport_started_at,
+        }))
+    }
+
+    fn execute_with_budget_mode<T: ModelTransport>(
+        connection: &Connection,
+        transport: &mut T,
+        spec: &ModelRunSpec,
+        now: &str,
+        allow_unknown_hold: bool,
+    ) -> Result<ModelRunOutcome, RuntimeError> {
+        match Self::register_with_budget_mode(
+            connection,
+            transport,
+            spec,
+            now,
+            allow_unknown_hold,
+        )? {
+            ModelRunStart::Completed(outcome) => Ok(outcome),
+            ModelRunStart::Ready(plan) => {
+                let response = Self::send(transport, spec, &plan);
+                Self::record(connection, transport, spec, &plan, response, now)
             }
-        };
-        let diagnostic = transport.take_diagnostic();
-        let defer_usage_until_raw_persist = transport.defer_usage_until_raw_persist();
-        if !defer_usage_until_raw_persist {
-            settle_remote_usage(connection, spec, &response.usage, now)?;
         }
-        if let Err(error) = transport.before_raw_persist(connection, spec) {
-            if diagnostics_enabled {
-                record_model_transport_result(
-                    connection,
-                    spec,
-                    ModelTransportResultEvent {
-                        transport_started_at: transport_started_at.as_deref(),
-                        configured_timeout_ms: transport.diagnostic_timeout_ms(),
-                        diagnostic: diagnostic.as_ref(),
-                        raw_response_persisted: false,
-                        transport_failure: None,
-                        persistence_failure_code: Some("RAW_RESPONSE_PERSIST_FAILED"),
-                        fallback_created_at: now,
-                    },
-                );
-            }
-            mark_raw_persistence_failure(connection, spec, now)?;
-            return Err(error);
-        }
-        if persist_raw_response(connection, spec, &response.raw_response, now).is_err() {
-            if diagnostics_enabled {
-                record_model_transport_result(
-                    connection,
-                    spec,
-                    ModelTransportResultEvent {
-                        transport_started_at: transport_started_at.as_deref(),
-                        configured_timeout_ms: transport.diagnostic_timeout_ms(),
-                        diagnostic: diagnostic.as_ref(),
-                        raw_response_persisted: false,
-                        transport_failure: None,
-                        persistence_failure_code: Some("RAW_RESPONSE_PERSIST_FAILED"),
-                        fallback_created_at: now,
-                    },
-                );
-            }
-            mark_raw_persistence_failure(connection, spec, now)?;
-            return Err(RuntimeError::RawResponsePersistenceFailed);
-        }
-        if diagnostics_enabled {
-            record_model_transport_result(
-                connection,
-                spec,
-                ModelTransportResultEvent {
-                    transport_started_at: transport_started_at.as_deref(),
-                    configured_timeout_ms: transport.diagnostic_timeout_ms(),
-                    diagnostic: diagnostic.as_ref(),
-                    raw_response_persisted: true,
-                    transport_failure: None,
-                    persistence_failure_code: None,
-                    fallback_created_at: now,
-                },
-            );
-        }
-        if defer_usage_until_raw_persist {
-            let usage = transport.usage_after_raw_persist(
-                connection,
-                spec,
-                &response.raw_response,
-                &response.usage,
-            )?;
-            settle_remote_usage(connection, spec, &usage, now)?;
-        }
-        finish_parse(connection, spec, &response.raw_response, now)
     }
 
     pub fn retry<T: ModelTransport>(
@@ -1979,6 +2124,331 @@ impl DurableModelRunner {
             }
             _ => Err(RuntimeError::UnknownRemoteOutcome),
         }
+    }
+}
+
+/// ADR-033：阶段 C 拿不到写入权时，付费回复先落到项目目录下的暂存子目录。
+pub const PENDING_MODEL_RESPONSES_DIR: &str = "pending-model-responses";
+
+/// 暂存文件的载荷。只保存回放恢复所需的最小事实：模型运行、原始回复、
+/// 用量与价格快照；其余字段以项目数据库为准。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingModelResponse {
+    pub model_run_id: String,
+    pub raw_response: String,
+    pub usage: TransportUsage,
+    #[serde(default)]
+    pub cost_snapshot: Option<ModelCostSnapshot>,
+    pub staged_at: String,
+}
+
+impl DurableModelRunner {
+    pub fn pending_response_dir(project_dir: &Path) -> PathBuf {
+        project_dir.join(PENDING_MODEL_RESPONSES_DIR)
+    }
+
+    pub fn pending_response_path(project_dir: &Path, model_run_id: &str) -> PathBuf {
+        Self::pending_response_dir(project_dir).join(format!("{model_run_id}.json"))
+    }
+
+    /// 阶段 C 的兜底：把原始回复写入项目目录并 fsync，随后才能安全地重试落库。
+    pub fn stage_pending_response(
+        project_dir: &Path,
+        spec: &ModelRunSpec,
+        response: &TransportResponse,
+        now: &str,
+    ) -> Result<PathBuf, RuntimeError> {
+        let directory = Self::pending_response_dir(project_dir);
+        std::fs::create_dir_all(&directory)?;
+        let pending = PendingModelResponse {
+            model_run_id: spec.model_run_id.clone(),
+            raw_response: response.raw_response.clone(),
+            usage: response.usage.clone(),
+            cost_snapshot: spec.cost_snapshot.clone(),
+            staged_at: now.to_string(),
+        };
+        let path = Self::pending_response_path(project_dir, &spec.model_run_id);
+        let temporary = path.with_extension("json.tmp");
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(&serde_json::to_vec(&pending)?)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temporary, &path)?;
+        if let Ok(directory) = std::fs::File::open(&directory) {
+            let _ = directory.sync_all();
+        }
+        Ok(path)
+    }
+
+    pub fn read_pending_response(
+        project_dir: &Path,
+        model_run_id: &str,
+    ) -> Result<Option<PendingModelResponse>, RuntimeError> {
+        match std::fs::read(Self::pending_response_path(project_dir, model_run_id)) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn discard_pending_response(
+        project_dir: &Path,
+        model_run_id: &str,
+    ) -> Result<(), RuntimeError> {
+        match std::fs::remove_file(Self::pending_response_path(project_dir, model_run_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// 补做阶段 C：持久化原始回复、结算用量并解析。`model_usage` 的幂等
+    /// 插入保证费用只结算一次。
+    pub fn record_pending_response(
+        connection: &Connection,
+        pending: &PendingModelResponse,
+        now: &str,
+    ) -> Result<ModelRunOutcome, RuntimeError> {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            String,
+        )> = connection
+            .query_row(
+                "SELECT project_id, job_id, step_id, provider, model, idempotency_key, capability, prompt_ref, context_manifest_ref, predicted_cost_cents, attempt_no, repair_round, status \
+                 FROM model_runs WHERE model_run_id=?1",
+                [&pending.model_run_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                        row.get(12)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            project_id,
+            job_id,
+            step_id,
+            provider,
+            model,
+            idempotency_key,
+            capability,
+            prompt_ref,
+            context_manifest_ref,
+            predicted_cost_cents,
+            attempt_no,
+            repair_round,
+            status,
+        )) = row
+        else {
+            return Err(RuntimeError::JobNotFound);
+        };
+        // 已完成的运行不再改写；暂存文件由导入循环清理。
+        if status == "COMPLETED" {
+            return Ok(ModelRunOutcome {
+                status,
+                parsed: None,
+                replayed: true,
+            });
+        }
+        if status != "RUNNING" {
+            return Err(RuntimeError::InvalidTransition(
+                status,
+                "pending-response-import".into(),
+            ));
+        }
+        let budget_ref: Option<String> = connection
+            .query_row(
+                "SELECT budget_ref FROM budget_reservations WHERE project_id=?1 AND model_run_id=?2 ORDER BY created_at DESC LIMIT 1",
+                libsql_rusqlite::params![project_id, pending.model_run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let spec = ModelRunSpec {
+            model_run_id: pending.model_run_id.clone(),
+            job_id,
+            step_id,
+            provider,
+            model,
+            idempotency_key,
+            capability,
+            prompt_ref,
+            context_manifest_ref,
+            budget_id: budget_ref.filter(|budget| budget != "UNSCOPED"),
+            predicted_cost_cents,
+            cost_snapshot: pending.cost_snapshot.clone(),
+            attempt_no,
+            repair_round,
+        };
+        match Self::persisted_raw_response(connection, &spec.model_run_id)? {
+            Some(existing) if existing != pending.raw_response => {
+                return Err(RuntimeError::RawResponsePersistenceFailed);
+            }
+            Some(_) => {}
+            None => persist_raw_response(connection, &spec, &pending.raw_response, now)?,
+        }
+        settle_remote_usage(connection, &spec, &pending.usage, now)?;
+        finish_parse(connection, &spec, &pending.raw_response, now)
+    }
+
+    /// 同会话重试（A-05）：阶段 C 已把付费回复暂存到项目目录但还没落库时，
+    /// 重试同一 `model_run_id` 先把暂存回复补做落库，而不是把运行判成
+    /// `UNKNOWN_REMOTE_OUTCOME`。没有暂存文件或运行已不在 `RUNNING` 时返回
+    /// `None`，由既有 `register` 流程处理。
+    pub fn complete_staged_response(
+        connection: &Connection,
+        project_dir: &Path,
+        spec: &ModelRunSpec,
+        now: &str,
+    ) -> Result<Option<ModelRunOutcome>, RuntimeError> {
+        let Some(pending) = Self::read_pending_response(project_dir, &spec.model_run_id)? else {
+            return Ok(None);
+        };
+        if pending.model_run_id != spec.model_run_id {
+            return Err(RuntimeError::StableIdRejected);
+        }
+        match Self::record_pending_response(connection, &pending, now) {
+            Ok(outcome) => {
+                if let Err(error) =
+                    Self::discard_pending_response(project_dir, &spec.model_run_id)
+                {
+                    eprintln!(
+                        "PENDING_MODEL_RESPONSE_DISCARD_FAILED:{}:{error}",
+                        spec.model_run_id
+                    );
+                }
+                Ok(Some(ModelRunOutcome {
+                    status: outcome.status,
+                    parsed: None,
+                    replayed: true,
+                }))
+            }
+            Err(RuntimeError::InvalidTransition(_, _)) => {
+                // The run is no longer RUNNING; this staged reply cannot be
+                // applied any more, so do not leave it behind (A-06).
+                let _ = Self::discard_pending_response(project_dir, &spec.model_run_id);
+                Ok(None)
+            }
+            Err(error) => {
+                // Parsing a malformed reply marks the run FAILED; the staged
+                // file can no longer be replayed and must not linger.
+                let status: Option<String> = connection
+                    .query_row(
+                        "SELECT status FROM model_runs WHERE model_run_id=?1",
+                        [&spec.model_run_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if status.as_deref() != Some("RUNNING") {
+                    let _ =
+                        Self::discard_pending_response(project_dir, &spec.model_run_id);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// 重启恢复：`RUNNING` 且有暂存回复 → 先导入再进入既有恢复流程；
+    /// 已落库的残留暂存文件直接清理。没有暂存文件的运行仍转
+    /// `UNKNOWN_REMOTE_OUTCOME`（由 [`DurableJobService::recover_after_restart`]
+    /// 负责）。
+    pub fn import_pending_responses(
+        connection: &Connection,
+        project_dir: &Path,
+        project_id: &str,
+        now: &str,
+    ) -> Result<usize, RuntimeError> {
+        let directory = Self::pending_response_dir(project_dir);
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let mut imported = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let pending: PendingModelResponse = match std::fs::read(&path)
+                .map_err(RuntimeError::from)
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(RuntimeError::from))
+            {
+                Ok(pending) => pending,
+                Err(error) => {
+                    eprintln!("PENDING_MODEL_RESPONSE_INVALID:{}:{error}", path.display());
+                    continue;
+                }
+            };
+            let owned_by_project: Option<String> = connection
+                .query_row(
+                    "SELECT project_id FROM model_runs WHERE model_run_id=?1",
+                    [&pending.model_run_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if owned_by_project.as_deref() != Some(project_id) {
+                continue;
+            }
+            match Self::record_pending_response(connection, &pending, now) {
+                Ok(_) => {
+                    if let Err(error) = Self::discard_pending_response(project_dir, &pending.model_run_id) {
+                        eprintln!(
+                            "PENDING_MODEL_RESPONSE_DISCARD_FAILED:{}:{error}",
+                            pending.model_run_id
+                        );
+                    }
+                    imported += 1;
+                }
+                Err(RuntimeError::InvalidTransition(status, _)) => {
+                    // 运行已不在 RUNNING：暂存回复不可能再被结算，清理残留
+                    // 避免每次启动重复告警与文件堆积（A-06）。
+                    match Self::discard_pending_response(project_dir, &pending.model_run_id) {
+                        Ok(()) => eprintln!(
+                            "PENDING_MODEL_RESPONSE_STALE_DISCARDED:{}:{status}",
+                            pending.model_run_id
+                        ),
+                        Err(error) => eprintln!(
+                            "PENDING_MODEL_RESPONSE_DISCARD_FAILED:{}:{error}",
+                            pending.model_run_id
+                        ),
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "PENDING_MODEL_RESPONSE_IMPORT_FAILED:{}:{error}",
+                        pending.model_run_id
+                    );
+                }
+            }
+        }
+        Ok(imported)
     }
 }
 
@@ -2556,7 +3026,7 @@ fn record_model_transport_result(
     );
 }
 
-fn persist_model_diagnostic_event(
+pub(crate) fn persist_model_diagnostic_event(
     connection: &Connection,
     spec: &ModelRunSpec,
     event_id: &str,
@@ -2604,6 +3074,56 @@ fn persist_model_diagnostic_event(
             event_type, spec.model_run_id
         );
     }
+}
+
+/// Author explicitly identifies a stopped, standalone chapter-planning request.
+pub fn confirm_interrupted_chapter_plan(
+    connection: &Connection,
+    project_id: &str,
+    chapter_id: &str,
+    model_run_id: &str,
+    now: &str,
+) -> Result<(), RuntimeError> {
+    let changed = connection.execute(
+        "UPDATE model_runs SET status='UNKNOWN_REMOTE_OUTCOME', updated_at=?1
+         WHERE project_id=?2 AND model_run_id=?3 AND job_id IS NULL AND capability='PLAN_CHAPTER_CRAFT' AND status='RUNNING'
+         AND NOT EXISTS (SELECT 1 FROM model_responses r WHERE r.project_id=?2 AND r.model_run_id=?3)
+         AND EXISTS (SELECT 1 FROM artifacts a WHERE a.project_id=?2 AND a.artifact_id=model_runs.context_manifest_ref
+             AND a.artifact_type='ContextManifest' AND json_extract(a.scope_key,'$.chapterId')=?4)",
+        libsql_rusqlite::params![now, project_id, model_run_id, chapter_id],
+    )?;
+    if changed != 1 {
+        return Err(RuntimeError::UnknownRemoteOutcome);
+    }
+    connection.execute(
+        "UPDATE budget_reservations SET status='OVER_LIMIT',settled_at=?1 WHERE project_id=?2 AND model_run_id=?3 AND status='RESERVED'",
+        libsql_rusqlite::params![now, project_id, model_run_id],
+    )?;
+    connection.execute(
+        "INSERT INTO decisions(decision_id,project_id,decision_type,outcome,reason,source_ref,payload_json,created_at,updated_at) VALUES (?1,?2,'UNKNOWN_REMOTE_OUTCOME','OPEN','author confirmed interrupted chapter plan',?3,?4,?5,?5)",
+        libsql_rusqlite::params![format!("decision:model-run:{model_run_id}"),project_id,model_run_id,serde_json::json!({"category":"章纲","title":"章纲生成结果待确认","allowedActions":["MARK_FAILED"]}).to_string(),now],
+    )?;
+    Ok(())
+}
+
+/// Read unfinished standalone planning runs whose context belongs to this volume.
+pub fn unfinished_chapter_plans(
+    connection: &Connection,
+    project_id: &str,
+    volume_id: &str,
+    chapter_id: Option<&str>,
+) -> Result<Vec<serde_json::Value>, RuntimeError> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT m.model_run_id,c.chapter_id,c.chapter_no,m.status FROM model_runs m
+         JOIN artifacts a ON a.project_id=m.project_id AND a.artifact_id=m.context_manifest_ref AND a.artifact_type='ContextManifest'
+         JOIN chapters c ON c.project_id=m.project_id AND c.chapter_id=json_extract(a.scope_key,'$.chapterId')
+         WHERE m.project_id=?1 AND c.volume_id=?2 AND c.status<>'COMMITTED' AND (?3 IS NULL OR c.chapter_id=?3) AND m.job_id IS NULL AND m.capability='PLAN_CHAPTER_CRAFT' AND m.status IN ('RUNNING','UNKNOWN_REMOTE_OUTCOME')
+         ORDER BY c.chapter_no,m.model_run_id LIMIT 100",
+    )?;
+    let rows = statement.query_map(libsql_rusqlite::params![project_id, volume_id, chapter_id], |row| {
+        Ok(serde_json::json!({"modelRunId":row.get::<_,String>(0)?,"chapterId":row.get::<_,String>(1)?,"chapterNumber":row.get::<_,i64>(2)?,"status":row.get::<_,String>(3)?}))
+    })?.collect::<Result<Vec<_>,_>>()?;
+    Ok(rows)
 }
 
 fn mark_unknown_remote_outcome(
@@ -2770,6 +3290,16 @@ fn finish_parse(
     raw: &str,
     now: &str,
 ) -> Result<ModelRunOutcome, RuntimeError> {
+    let standalone_chapter_plan = spec.job_id.is_none() && spec.capability == "PLAN_CHAPTER_CRAFT";
+    if standalone_chapter_plan {
+        let status: String = connection.query_row(
+            "SELECT status FROM model_runs WHERE model_run_id=?1",
+            [&spec.model_run_id], |row| row.get(0),
+        )?;
+        if status == "UNKNOWN_REMOTE_OUTCOME" || status == "FAILED" {
+            return Err(RuntimeError::UnknownRemoteOutcome);
+        }
+    }
     let parsed = match serde_json::from_str::<Value>(raw) {
         Ok(value) => value,
         Err(error) => {
@@ -2808,10 +3338,13 @@ fn finish_parse(
             "INSERT INTO model_parse_results(parse_id, project_id, model_run_id, status, parsed_json, created_at) VALUES (?1, (SELECT project_id FROM project_meta LIMIT 1), ?2, 'OK', ?3, ?4) ON CONFLICT(parse_id) DO NOTHING",
             libsql_rusqlite::params![format!("parse:{}", spec.model_run_id), spec.model_run_id, parsed.to_string(), now],
         )?;
-        connection.execute(
-            "UPDATE model_runs SET status='COMPLETED', updated_at=?1 WHERE model_run_id=?2",
-            libsql_rusqlite::params![now, spec.model_run_id],
+        let updated = connection.execute(
+            "UPDATE model_runs SET status='COMPLETED', updated_at=?1 WHERE model_run_id=?2 AND (?3=0 OR status IN ('RUNNING','COMPLETED'))",
+            libsql_rusqlite::params![now, spec.model_run_id, standalone_chapter_plan],
         )?;
+        if updated != 1 {
+            return Err(RuntimeError::UnknownRemoteOutcome);
+        }
         // G5: the run keeps the step it executed; the step stays running until
         // its stage closes.
         connection.execute(
@@ -3057,4 +3590,52 @@ impl SecretStore for OsKeychainSecretStore {
     fn contains(&self, _provider: &str) -> bool {
         false
     }
+}
+
+/// Persists one AutoPilot orchestration audit event into the existing
+/// `production_events` table (S1-A; no new table).
+pub fn persist_autopilot_event(
+    connection: &Connection,
+    project_id: &str,
+    event_id: &str,
+    event_type: &str,
+    payload: &Value,
+    created_at: &str,
+) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO production_events(event_id,project_id,job_id,event_type,payload_json,created_at) VALUES (?1,?2,NULL,?3,?4,?5)",
+            libsql_rusqlite::params![
+                event_id,
+                project_id,
+                event_type,
+                payload.to_string(),
+                created_at
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Loads AutoPilot action/stop/completion/failure audit payloads in order.
+pub fn load_autopilot_events(
+    connection: &Connection,
+    project_id: &str,
+) -> Result<Vec<Value>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT payload_json FROM production_events WHERE project_id=?1 AND event_type IN ('AUTOPILOT_ACTION','AUTOPILOT_STOPPED','AUTOPILOT_COMPLETED','AUTOPILOT_FAILURE') ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([project_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    let mut events = Vec::new();
+    for row in rows {
+        let raw = row.map_err(|error| error.to_string())?;
+        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+            events.push(value);
+        }
+    }
+    Ok(events)
 }

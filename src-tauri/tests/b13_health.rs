@@ -828,6 +828,73 @@ fn b13_cost_and_quality_drift_keep_soft_and_deterministic_semantics() {
 }
 
 #[test]
+fn b13_quality_reads_current_receipt_before_or_after_legacy_cache_is_removed() {
+    let state = state();
+    let project_id = create_project(&state, "cmd:b13:quality-receipt");
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    seed_health_rows(&connection, &project_id);
+    let chapter = "chapter:b13:1";
+    let artifact = "artifact:b13:quality-receipt";
+    let scope = json!({"chapterId":chapter,"level":"CHAPTER"}).to_string();
+    let receipt = json!({"chapterId":chapter,"qualityScore":88});
+    let hash = ai_novel_production_system_core::hash::sha256_canonical(&receipt).unwrap();
+    connection.execute(
+        "INSERT INTO artifacts(artifact_id,project_id,artifact_type,scope_level,scope_key,version,schema_version,artifact_status,payload_hash,provenance_json,created_at,committed_at)
+         VALUES (?1,?2,'ProductionReceipt','CHAPTER',?3,1,'m0a.artifact.v1','COMMITTED',?4,'{}',?5,?5)",
+        (artifact, &project_id, &scope, &hash, NOW),
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO artifact_payloads(artifact_id,version,payload_json,payload_hash) VALUES (?1,1,?2,?3)",
+        (artifact, receipt.to_string(), &hash),
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO canonical_heads(project_id,artifact_type,scope_level,scope_key,artifact_id,version,payload_hash)
+         VALUES (?1,'ProductionReceipt','CHAPTER',?2,?3,1,?4)",
+        (&project_id, &scope, artifact, &hash),
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO quality_trend_projection(project_id,sample_chapter_id,sample_chapter_no,quality_vector_json,sampled_at)
+         VALUES (?1,?2,1,'{\"qualityScore\":60}',?3)",
+        (&project_id, chapter, NOW),
+    ).unwrap();
+    let check_quality = || {
+        let samples = HealthRepository::load(&connection, &project_id).unwrap().quality_samples;
+        assert_eq!(samples.len(), 1);
+        let vector: serde_json::Value = serde_json::from_str(&samples[0].quality_vector_json).unwrap();
+        assert_eq!(vector["qualityScore"], 88);
+    };
+    check_quality();
+    connection.execute("DELETE FROM quality_trend_projection WHERE project_id=?1", [&project_id]).unwrap();
+    check_quality();
+}
+
+#[test]
+fn quality_trend_waits_for_enough_chapters_under_the_current_scoring_version() {
+    let state = state();
+    let project_id = create_project(&state, "cmd:b13:quality-version");
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    seed_health_rows(&connection, &project_id);
+    for n in 1..=20 {
+        let chapter = format!("chapter:b13:{n}");
+        connection.execute(
+            "INSERT OR IGNORE INTO chapters(chapter_id,project_id,volume_id,chapter_no,title,importance_class,status,word_count,created_at,updated_at) VALUES (?1,?2,'volume:b13',?3,'样章','NORMAL','COMMITTED',1000,?4,?4)",
+            (&chapter, &project_id, n, NOW),
+        ).unwrap();
+        let (score, version) = if n > 10 { (65, "chapter-quality.r2") } else { (99, "chapter-quality.r1") };
+        connection.execute(
+            "INSERT INTO quality_trend_projection(project_id,sample_chapter_id,sample_chapter_no,quality_vector_json,sampled_at) VALUES (?1,?2,?3,?4,?5)",
+            (&project_id, &chapter, n, json!({"qualityScore":score,"qualityRuleVersion":version}).to_string(), NOW),
+        ).unwrap();
+    }
+    let result = ai_novel_production_system_core::health::query_book_health(
+        &connection, &project_id, None, 20,
+    ).unwrap();
+    let factor = result["factors"].as_array().unwrap().iter()
+        .find(|factor| factor["factorCode"] == "QUALITY_DRIFT").unwrap();
+    assert_eq!(factor["status"], "INSUFFICIENT_DATA");
+}
+
+#[test]
 fn b13_query_returns_versioned_eight_factor_projection_and_bounded_issues() {
     let state = state();
     let project_id = create_project(&state, "cmd:b13:query");

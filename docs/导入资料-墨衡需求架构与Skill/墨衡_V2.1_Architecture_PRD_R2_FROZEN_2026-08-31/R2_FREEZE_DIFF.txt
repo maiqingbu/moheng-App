@@ -1,0 +1,10 @@
+Historical freeze record (2026-08-31; applies only to the original documents):
+Architecture substantive changes = 0
+PRD substantive changes = 0
+Allowed changes: FROZEN_CANDIDATE -> FROZEN; removal of waiting-for-user-freeze wording; end-state marker normalized to formal FROZEN.
+
+Document revision (2026-09-19):
+Substantive document corrections authorized by the user: PRD consistency first, then architecture alignment.
+Changes: execution modes, signing evidence, HARD context completeness, audit binding, Canon conflict semantics, stale/commit consistency, terminal horizon, UI result truthfulness, identity/receipt determinism.
+Original document hashes and historical acceptance metadata are retained in originalFreeze in the manifest.
+This document revision does not certify source implementation or runtime test results.

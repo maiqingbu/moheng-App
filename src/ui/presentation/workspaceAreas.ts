@@ -23,7 +23,7 @@ export const WORKSPACE_AREAS: WorkspaceArea[] = [
   // 版本与变更记录 (match: 'history') belongs with the manuscript.
   { label: '稿件', icon: '▤', tabs: [{ label: '阅读', name: 'read', path: '/read' }, { label: '版本记录', name: 'history', path: '/history' }] },
   // 长篇健康 (/health) belongs with the work's records.
-  { label: '资料库', icon: '◎', tabs: [{ label: '作品图谱', name: 'graph', path: '/graph' }, { label: '长篇健康', name: 'health', path: '/health' }] },
+  { label: '资料库', icon: '◎', tabs: [{ label: '作品图谱', name: 'graph', path: '/graph' }, { label: '作品记忆', name: 'memory', path: '/memory' }, { label: '长篇健康', name: 'health', path: '/health' }] },
 ]
 
 /** The tab a route belongs to: one volume's workspace counts as 分卷. */

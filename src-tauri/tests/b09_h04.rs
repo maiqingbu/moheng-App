@@ -1,5 +1,6 @@
 use ai_novel_production_system_core::commands::{
-    execute_command_impl, query_book_health_impl, KernelState, RepositoryReadAdapter,
+    execute_command_impl, query_book_health_impl, query_volume_lifecycle_impl, support_session_impl,
+    KernelState, RepositoryReadAdapter,
 };
 use ai_novel_production_system_core::commit::CommitService;
 use ai_novel_production_system_core::harness::{
@@ -14,6 +15,7 @@ use ai_novel_production_system_core::repair::{
     operation_digest_with_postconditions, RepairAuthorization, RepairOperation, RepairPlan,
 };
 use ai_novel_production_system_core::repositories::health::HealthRepository;
+use ai_novel_production_system_core::repositories::narrative::NarrativeRepository;
 use ai_novel_production_system_core::volume_lifecycle::{
     NextVolumeHandoffRequest, RouteReplanRequest, VolumeCloseRequest, VolumeLifecycleOwner,
 };
@@ -153,6 +155,7 @@ fn replan_request(expected_revision: i64, command: &str) -> RouteReplanRequest {
         evidence_refs: vec!["evidence:b09:chapter:1".into()],
         expected_reality_digest: None,
         acknowledged_responsibility_refs: vec!["thread:b09:promise".into()],
+        additional_chapters: 0,
         now: NOW.into(),
     }
 }
@@ -243,6 +246,133 @@ fn insert_extra_handoff_evidence(fixture: &Fixture) {
             [NOW],
         )
         .unwrap();
+}
+
+#[test]
+fn interrupted_unattached_chapter_plan_requires_an_explicit_author_decision() {
+    let fixture = fixture();
+    let chapter_id = "chapter:b09:2";
+    let context = insert_committed_artifact(
+        &fixture.connection, "p-b09", "context:interrupted", "ContextManifest",
+        "CHAPTER", &scope("CHAPTER", Some(("chapterId", chapter_id))), &json!({}),
+    );
+    fixture.connection.execute(
+        "INSERT INTO model_runs(model_run_id,project_id,provider,model,idempotency_key,capability,status,context_manifest_ref,created_at,updated_at) VALUES ('mr:interrupted','p-b09','fake','fake','request:interrupted','PLAN_CHAPTER_CRAFT','RUNNING',?1,?2,?2)",
+        libsql_rusqlite::params![context["artifactId"].as_str().unwrap(), NOW],
+    ).unwrap();
+    drop(fixture.connection);
+    let state = KernelState::new(AppPaths::new(fixture._temp.path()));
+    let view = query_volume_lifecycle_impl(&state, json!({"projectId":"p-b09","volumeId":fixture.volume_id})).unwrap();
+    assert_eq!(view["unfinishedChapterPlans"][0]["chapterId"], chapter_id);
+    let wrong = execute_command_impl(&state, json!({
+        "type":"planning_confirm_interrupted", "projectId":"p-b09",
+        "commandId":"wrong", "idempotencyKey":"wrong", "expectedRevision":0,
+        "requestedAt":NOW, "payload":{"chapterId":"chapter:b09:3","modelRunId":"mr:interrupted"}
+    }));
+    assert!(wrong.is_err());
+    let result = execute_command_impl(&state, json!({
+        "type":"planning_confirm_interrupted", "projectId":"p-b09",
+        "commandId":"confirm", "idempotencyKey":"confirm", "expectedRevision":0,
+        "requestedAt":NOW, "payload":{"chapterId":chapter_id,"modelRunId":"mr:interrupted"}
+    })).unwrap();
+    assert_eq!(result["finalStatus"], "committed");
+    let connection = state.manager.open("p-b09", "", NOW).unwrap();
+    let status: String = connection.query_row("SELECT status FROM model_runs WHERE model_run_id='mr:interrupted'", [], |r| r.get(0)).unwrap();
+    let decision: String = connection.query_row("SELECT outcome FROM decisions WHERE source_ref='mr:interrupted'", [], |r| r.get(0)).unwrap();
+    assert_eq!(status, "UNKNOWN_REMOTE_OUTCOME");
+    assert_eq!(decision, "OPEN");
+    drop(connection);
+    let blocked = execute_command_impl(&state, json!({
+        "type":"planning_compile_chapter_plan", "projectId":"p-b09",
+        "commandId":"compile-blocked", "idempotencyKey":"compile-blocked", "expectedRevision":1,
+        "requestedAt":NOW, "payload":{"chapterId":chapter_id}
+    }));
+    assert!(blocked.unwrap_err().contains("UNKNOWN_REMOTE_OUTCOME_REQUIRES_DECISION"));
+    let replay = execute_command_impl(&state, json!({
+        "type":"planning_confirm_interrupted", "projectId":"p-b09",
+        "commandId":"confirm", "idempotencyKey":"confirm", "expectedRevision":0,
+        "requestedAt":NOW, "payload":{"chapterId":chapter_id,"modelRunId":"mr:interrupted"}
+    })).unwrap();
+    assert_eq!(replay["finalStatus"], "committed");
+}
+
+#[test]
+fn assistant_reads_the_same_close_blockers_as_the_volume_workspace() {
+    let fixture = fixture();
+    let request = json!({
+        "projectId":"p-b09",
+        "volumeId":fixture.volume_id,
+        "question":"第 1 卷为什么关不了？我先做哪一件？",
+        "requestedAt":NOW
+    });
+    let workspace_state = VolumeLifecycleOwner::rebuild_planning_state(
+        &fixture.connection,
+        "p-b09",
+        &fixture.volume_id,
+        NOW,
+    )
+    .unwrap();
+    drop(fixture.connection);
+    let state = KernelState::new(AppPaths::new(fixture._temp.path()));
+    let answer = support_session_impl(&state, request).unwrap();
+    let closure = &answer["calls"][0]["result"]["volumeClosure"];
+    assert_eq!(closure["readiness"], workspace_state["closeReadiness"]);
+    assert_eq!(closure["exitConditionGap"], workspace_state["exitConditionGap"]);
+    assert_eq!(closure["remainingTaskCount"], 1);
+    assert_eq!(closure["activeTaskObjective"], "完成卷内主任务");
+    assert_eq!(answer["finding"]["supportStatus"], "SUPPORTED");
+    assert_eq!(answer["finding"]["sourceRefs"][0], "plan:b09:1");
+}
+
+#[test]
+fn assistant_does_not_treat_missing_volume_evidence_as_an_empty_todo_list() {
+    let fixture = fixture();
+    fixture.connection.execute(
+        "DELETE FROM canonical_heads WHERE project_id='p-b09' AND artifact_type='VolumePlan'",
+        [],
+    ).unwrap();
+    HealthRepository::mark_b09_rebuild_pending(
+        &fixture.connection, "p-b09", &fixture.volume_id, NOW,
+    ).unwrap();
+    let state = KernelState::new(AppPaths::new(fixture._temp.path()));
+    drop(fixture.connection);
+    let request = json!({
+        "projectId":"p-b09",
+        "volumeId":fixture.volume_id,
+        "question":"这一卷为什么不能关闭？",
+        "requestedAt":NOW
+    });
+    let answer = support_session_impl(&state, request).unwrap();
+    assert_eq!(answer["calls"][0]["result"]["status"], "INSUFFICIENT_DATA");
+    assert!(answer["calls"][0]["result"].get("volumeClosure").is_none());
+    assert_eq!(answer["finding"]["supportStatus"], "INSUFFICIENT");
+}
+
+#[test]
+fn assistant_does_not_disclose_close_conditions_from_a_different_work() {
+    let fixture = fixture();
+    VolumeLifecycleOwner::rebuild_planning_state(
+        &fixture.connection,
+        "p-b09",
+        &fixture.volume_id,
+        NOW,
+    )
+    .unwrap();
+    drop(fixture.connection);
+    drop(fixture._manager.create("p-other", "独立作品", NOW).unwrap());
+    let state = KernelState::new(AppPaths::new(fixture._temp.path()));
+    let answer = support_session_impl(
+        &state,
+        json!({
+            "projectId":"p-other",
+            "volumeId":fixture.volume_id,
+            "question":"这一卷为什么不能关闭？",
+            "requestedAt":NOW,
+        }),
+    )
+    .unwrap();
+    assert_eq!(answer["finding"]["supportStatus"], "INSUFFICIENT");
+    assert_eq!(answer["finding"]["sourceRefs"], json!([]));
 }
 
 #[test]
@@ -1783,13 +1913,97 @@ fn b09_route_replan_changes_semantics_when_task_reality_changes() {
         "VolumePlan",
         &scope("VOLUME", Some(("volumeId", &fixture.volume_id))),
     );
-    assert_ne!(previous["tasks"], candidate["tasks"]);
-    assert!(candidate["tasks"].as_array().unwrap().is_empty());
+    // The finished task stays in the route so its dependents and closing
+    // history remain coherent; only the satisfied exit condition drops out.
+    assert_eq!(candidate["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(candidate["tasks"][0]["taskId"], "task:b09:required");
+    assert!(candidate["requiredExitConditions"].as_array().unwrap().is_empty());
     assert_ne!(
         previous["requiredExitConditions"],
         candidate["requiredExitConditions"]
     );
     println!("B09_ROUTE_REPLAN_SEMANTIC_RESULT task_reality=PASS substantive_delta=PASS exit_gap=PASS status=PASS");
+}
+
+#[test]
+fn p105_replan_restores_a_dropped_dependency_task_and_keeps_satisfied_tasks() {
+    let fixture = fixture();
+    let volume_key = scope("VOLUME", Some(("volumeId", &fixture.volume_id)));
+    let intent = current_payload_for_scope(&fixture.connection, "VolumeIntent", &volume_key);
+    let previous = current_payload_for_scope(&fixture.connection, "VolumePlan", &volume_key);
+    // Simulate the broken route an earlier replan produced: the satisfied
+    // required task was dropped while the climax still depends on it.
+    let mut broken = previous.clone();
+    broken["routeVersion"] = json!(2);
+    broken["tasks"] = json!([{
+        "taskId":"task:b09:climax","class":"CLIMAX","objective":"完成卷内高潮",
+        "dependsOnTaskIds":["task:b09:required"],"continuityThreadRefs":[],
+        "reservationRefs":[],
+        "completionPredicate":{"kind":"TASK_SATISFIED","value":"task:b09:climax"},
+        "estimatedChapterCost":{"preferred":1}
+    }]);
+    broken["requiredExitConditions"] = json!([{"kind":"TASK_SATISFIED","value":"task:b09:climax"}]);
+    broken["climaxReservation"] = json!({"taskId":"task:b09:climax","minRemainingCapacity":1});
+    let hash = sha256_canonical(&broken).unwrap();
+    fixture.connection.execute(
+        "INSERT INTO artifacts(artifact_id,project_id,artifact_type,scope_level,scope_key,version,schema_version,artifact_status,payload_hash,provenance_json,created_at,committed_at) SELECT artifact_id,project_id,artifact_type,scope_level,scope_key,2,schema_version,artifact_status,?1,provenance_json,created_at,committed_at FROM artifacts WHERE artifact_id='plan:b09:1' AND version=1",
+        [&hash],
+    ).unwrap();
+    fixture.connection.execute(
+        "INSERT INTO artifact_payloads(artifact_id,version,payload_json,payload_hash) VALUES ('plan:b09:1',2,?1,?2)",
+        libsql_rusqlite::params![broken.to_string(), hash],
+    ).unwrap();
+    fixture.connection.execute(
+        "DELETE FROM canonical_heads WHERE project_id='p-b09' AND artifact_type='VolumePlan'",
+        [],
+    ).unwrap();
+    fixture.connection.execute(
+        "INSERT INTO canonical_heads(project_id,artifact_type,scope_level,scope_key,artifact_id,version,payload_hash) VALUES ('p-b09','VolumePlan','VOLUME',?1,'plan:b09:1',2,?2)",
+        libsql_rusqlite::params![volume_key, hash],
+    ).unwrap();
+    fixture.connection.execute(
+        "UPDATE state_deltas SET value_json=?1 WHERE state_id='task:b09:required'",
+        [json!({"taskId":"task:b09:required","status":"SATISFIED","evidenceRefs":[],"remainingConditions":[]}).to_string()],
+    ).unwrap();
+    VolumeLifecycleOwner::replan_volume_route(
+        &fixture.connection,
+        replan_request(0, "b09-replan-restore-dependency"),
+    )
+    .unwrap();
+    let candidate = current_payload_for_scope(&fixture.connection, "VolumePlan", &volume_key);
+    let ids = candidate["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|task| task["taskId"].as_str())
+        .collect::<Vec<_>>();
+    assert!(ids.contains(&"task:b09:required"), "{candidate}");
+    assert!(ids.contains(&"task:b09:climax"), "{candidate}");
+    assert_eq!(
+        candidate["requiredExitConditions"],
+        json!([{"kind":"TASK_SATISFIED","value":"task:b09:climax"}])
+    );
+    // Replan again: the satisfied required task remains present rather than
+    // being dropped after another route refresh.
+    let revision: i64 = fixture
+        .connection
+        .query_row("SELECT revision FROM project_meta WHERE project_id='p-b09'", [], |row| row.get(0))
+        .unwrap();
+    VolumeLifecycleOwner::replan_volume_route(
+        &fixture.connection,
+        replan_request(revision, "b09-replan-keep-satisfied"),
+    )
+    .unwrap();
+    let kept = current_payload_for_scope(&fixture.connection, "VolumePlan", &volume_key);
+    let kept_ids = kept["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|task| task["taskId"].as_str())
+        .collect::<Vec<_>>();
+    assert!(kept_ids.contains(&"task:b09:required"), "{kept}");
+    assert!(kept_ids.contains(&"task:b09:climax"), "{kept}");
+    let _ = intent;
 }
 
 #[test]
@@ -1842,7 +2056,7 @@ fn b09_route_replan_uses_capacity_and_responsibility_in_route_semantics() {
         "VolumePlan",
         &scope("VOLUME", Some(("volumeId", &fixture.volume_id))),
     );
-    assert_eq!(candidate["capacityBudget"]["maxChapters"], 2);
+    assert_eq!(candidate["capacityBudget"]["maxChapters"], 3);
     assert!(candidate["tasks"][0]["continuityThreadRefs"]
         .as_array()
         .unwrap()
@@ -1965,4 +2179,128 @@ fn b09_next_volume_intent_changes_when_exit_evidence_changes() {
     assert_ne!(base.0["entryConditions"], extra.0["entryConditions"]);
     assert_ne!(base.1["routeInvariants"], extra.1["routeInvariants"]);
     println!("B09_NEXT_VOLUME_SEMANTIC_RESULT exit_state_impact=PASS evidence_impact=PASS route_changed=PASS status=PASS");
+}
+
+
+fn replan_request_with_extension(
+    expected_revision: i64,
+    command: &str,
+    additional_chapters: i64,
+) -> RouteReplanRequest {
+    RouteReplanRequest {
+        additional_chapters,
+        ..replan_request(expected_revision, command)
+    }
+}
+
+#[test]
+fn p105_author_extension_raises_volume_range_and_capacity() {
+    let fixture = fixture();
+    fixture
+        .connection
+        .execute("UPDATE chapters SET status='COMMITTED' WHERE project_id='p-b09'", [])
+        .unwrap();
+    let result = VolumeLifecycleOwner::replan_volume_route(
+        &fixture.connection,
+        replan_request_with_extension(0, "p105-extend-ok", 2),
+    )
+    .unwrap();
+    assert_eq!(result["routeVersion"], 2);
+    let candidate = current_payload_for_scope(
+        &fixture.connection,
+        "VolumePlan",
+        &scope("VOLUME", Some(("volumeId", &fixture.volume_id))),
+    );
+    assert_eq!(candidate["capacityBudget"]["maxChapters"], 5);
+    assert_eq!(candidate["capacityBudget"]["preferredChapters"], 5);
+    assert!(candidate["routeInvariants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "B09_REPLAN_AUTHOR_EXTENDED_CAPACITY:+2"));
+    let chapter_end: i64 = fixture
+        .connection
+        .query_row(
+            "SELECT chapter_end FROM volumes WHERE project_id='p-b09' AND volume_id=?1",
+            [&fixture.volume_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(chapter_end, 5);
+    assert_eq!(
+        NarrativeRepository::next_chapter_number(
+            &fixture.connection,
+            "p-b09",
+            &fixture.volume_id
+        )
+        .unwrap(),
+        Some(4)
+    );
+}
+
+#[test]
+fn p105_author_extension_rejects_invalid_or_overlapping_ranges_without_writes() {
+    let fixture = fixture();
+    for additional in [-1, 101] {
+        let error = VolumeLifecycleOwner::replan_volume_route(
+            &fixture.connection,
+            replan_request_with_extension(0, &format!("p105-extend-bad-{additional}"), additional),
+        )
+        .unwrap_err();
+        assert_eq!(error, "VOLUME_EXTEND_RANGE_INVALID");
+    }
+    fixture
+        .connection
+        .execute(
+            "INSERT INTO volumes(volume_id,project_id,book_id,volume_no,title,status,chapter_start,chapter_end,target_words,created_at,updated_at) VALUES ('vol:b09:next','p-b09','book:b09:1',2,'第二卷','PLANNING',5,7,3000,?1,?1)",
+            [NOW],
+        )
+        .unwrap();
+    let error = VolumeLifecycleOwner::replan_volume_route(
+        &fixture.connection,
+        replan_request_with_extension(0, "p105-extend-overlap", 2),
+    )
+    .unwrap_err();
+    assert_eq!(error, "VOLUME_EXTEND_RANGE_CONFLICT");
+    let chapter_end: i64 = fixture
+        .connection
+        .query_row(
+            "SELECT chapter_end FROM volumes WHERE project_id='p-b09' AND volume_id=?1",
+            [&fixture.volume_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(chapter_end, 3);
+    let version: i64 = fixture
+        .connection
+        .query_row(
+            "SELECT version FROM canonical_heads WHERE project_id='p-b09' AND artifact_type='VolumePlan' AND scope_key=?1",
+            [scope("VOLUME", Some(("volumeId", &fixture.volume_id)))],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, 1);
+}
+
+#[test]
+fn p105_replan_without_extension_keeps_volume_range_unchanged() {
+    let fixture = fixture();
+    fixture
+        .connection
+        .execute(
+            "UPDATE chapters SET status='COMMITTED' WHERE project_id='p-b09' AND chapter_id IN ('chapter:b09:1','chapter:b09:2')",
+            [],
+        )
+        .unwrap();
+    VolumeLifecycleOwner::replan_volume_route(&fixture.connection, replan_request(0, "p105-no-extend"))
+        .unwrap();
+    let chapter_end: i64 = fixture
+        .connection
+        .query_row(
+            "SELECT chapter_end FROM volumes WHERE project_id='p-b09' AND volume_id=?1",
+            [&fixture.volume_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(chapter_end, 3);
 }

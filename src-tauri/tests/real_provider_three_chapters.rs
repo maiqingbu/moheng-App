@@ -70,10 +70,12 @@ fn execute_model_step(state: &KernelState, request: serde_json::Value) -> serde_
                 assert_eq!(response["finalStatus"], "committed");
                 return response;
             }
-            // A direction that fails its checks is planned again (real run 2026-11-25, round 7).
+            // A direction that fails its checks is planned again (real run 2026-11-25, round 7);
+            // the same author action applies to every other rejected model draft.
             Err(error)
                 if (error.contains("P01_MODEL_JSON_INVALID")
-                    || error.starts_with("B07_BOOK_DIRECTION_REQUIRED:"))
+                    || error.starts_with("B07_")
+                    || retryable_real_production_error(&error))
                     && attempt < ATTEMPTS =>
             {
                 println!("REAL_SETUP_REGENERATE attempt={attempt} error={error}");
@@ -663,7 +665,7 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
         }
         let connection = state.manager.open(&project_id, "", NOW).unwrap();
         let mut statement = connection
-            .prepare("SELECT chapter_id FROM chapters WHERE project_id=?1 ORDER BY chapter_no")
+            .prepare("SELECT chapter_id FROM chapters WHERE project_id=?1 ORDER BY chapter_no LIMIT 3")
             .unwrap();
         let chapter_ids = statement
             .query_map([&project_id], |row| row.get::<_, String>(0))
@@ -719,69 +721,45 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
     }
 
     if std::env::var("MOHENG_RUN_REAL_CLOSED_LOOP").as_deref() == Ok("1") {
-        // B02/B03 continue from the same three real FinalChapter rows.
-        execute(
-            &state,
-            json!({
-                "type":"opening_evaluate","commandId":format!("{prefix}:opening-evaluate"),
-                "idempotencyKey":format!("{prefix}:opening-evaluate:key"),"projectId":project_id,
-                "expectedRevision":current_revision(&state, &project_id),"requestedAt":NOW,"payload":{}
-            }),
-        );
-        execute(
-            &state,
-            json!({
-                "type":"book_plan_revise","commandId":format!("{prefix}:book-plan"),
-                "idempotencyKey":format!("{prefix}:book-plan:key"),"projectId":project_id,
-                "expectedRevision":current_revision(&state, &project_id),"requestedAt":NOW,"payload":{}
-            }),
-        );
-        let connection = state.manager.open(&project_id, "", NOW).unwrap();
-        let volume_id: String = connection
-            .query_row(
-                "SELECT volume_id FROM volumes WHERE project_id=?1 ORDER BY volume_no LIMIT 1",
-                [&project_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        drop(connection);
-        execute(
-            &state,
-            json!({
-                "type":"planning_create_volume_intent","commandId":format!("{prefix}:volume-intent"),
-                "idempotencyKey":format!("{prefix}:volume-intent:key"),"projectId":project_id,
-                "expectedRevision":current_revision(&state, &project_id),"requestedAt":NOW,"payload":{"volumeId":volume_id}
-            }),
-        );
-        execute(
-            &state,
-            json!({
-                "type":"planning_create_volume_plan","commandId":format!("{prefix}:volume-plan"),
-                "idempotencyKey":format!("{prefix}:volume-plan:key"),"projectId":project_id,
-                "expectedRevision":current_revision(&state, &project_id),"requestedAt":NOW,"payload":{"volumeId":volume_id}
-            }),
-        );
+        // Continue from the same three official chapters and confirmed platform.
+        evaluate_and_confirm_real_signing(&state, &project_id, &prefix);
+        let volume_id = match existing_volume(&state, &project_id) {
+            Some(volume_id) => {
+                println!("REAL_CLOSED_LOOP_RESUME_VOLUME volumeId={volume_id}");
+                volume_id
+            }
+            None => {
+                execute_model_step(
+                    &state,
+                    json!({
+                        "type":"book_plan_revise","commandId":format!("{prefix}:book-plan"),
+                        "idempotencyKey":format!("{prefix}:book-plan:key"),"projectId":project_id,
+                        "expectedRevision":current_revision(&state, &project_id),"requestedAt":NOW,"payload":{}
+                    }),
+                );
+                let volume_id = existing_volume(&state, &project_id)
+                    .expect("book_plan_revise creates the first volume");
+                execute_model_step(
+                    &state,
+                    json!({
+                        "type":"planning_create_volume_intent","commandId":format!("{prefix}:volume-intent"),
+                        "idempotencyKey":format!("{prefix}:volume-intent:key"),"projectId":project_id,
+                        "expectedRevision":current_revision(&state, &project_id),"requestedAt":NOW,"payload":{"volumeId":volume_id}
+                    }),
+                );
+                execute_model_step(
+                    &state,
+                    json!({
+                        "type":"planning_create_volume_plan","commandId":format!("{prefix}:volume-plan"),
+                        "idempotencyKey":format!("{prefix}:volume-plan:key"),"projectId":project_id,
+                        "expectedRevision":current_revision(&state, &project_id),"requestedAt":NOW,"payload":{"volumeId":volume_id}
+                    }),
+                );
+                volume_id
+            }
+        };
 
-        let prepared = execute(
-            &state,
-            json!({
-                "type":"planning_prepare_next_chapter","commandId":format!("{prefix}:chapter-4"),
-                "idempotencyKey":format!("{prefix}:chapter-4:key"),"projectId":project_id,
-                "expectedRevision":current_revision(&state, &project_id),"requestedAt":NOW,"payload":{"volumeId":volume_id}
-            }),
-        );
-        let chapter4 = prepared["chapter"]["chapterId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let plan4 = execute(
-            &state,
-            json!({
-                "type":"planning_compile_chapter_plan","commandId":format!("{prefix}:plan-4"),
-                "idempotencyKey":format!("{prefix}:plan-4:key"),"projectId":project_id,
-                "expectedRevision":current_revision(&state, &project_id),"requestedAt":NOW,"payload":{"chapterId":chapter4,"chapterGoalHint":"用上一阶段的真实事实推进下一项调查。"}
-            }),
-        );
+        let chapter4 = ensure_planned_chapter(&state, &project_id, 4, &volume_id, &prefix);
         let before = {
             let connection = state.manager.open(&project_id, "", NOW).unwrap();
             (
@@ -801,17 +779,25 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
                     .unwrap(),
             )
         };
-        let production4 = execute_real_production(
-            &state,
-            &project_id,
-            &chapter4,
-            Some(&volume_id),
-            "LONG_FORM",
-            &format!("{prefix}:production-4"),
-            "推进调查并让真实选择产生可验证后果。",
-            ChapterRecovery::SimulateAuthorActions,
-            None,
-        );
+        let chapter4_committed = chapter_is_committed(&state, &project_id, 4);
+        if chapter4_committed {
+            println!("REAL_CLOSED_LOOP_RESUME_COMMITTED chapterNo=4");
+        }
+        let production4 = if chapter4_committed {
+            json!({"stage":"COMPLETED"})
+        } else {
+            execute_real_production(
+                &state,
+                &project_id,
+                &chapter4,
+                Some(&volume_id),
+                "LONG_FORM",
+                &format!("{prefix}:production-4"),
+                "推进调查并让真实选择产生可验证后果。",
+                ChapterRecovery::SimulateAuthorActions,
+                None,
+            )
+        };
         assert_eq!(production4["stage"], "COMPLETED");
         let after = {
             let connection = state.manager.open(&project_id, "", NOW).unwrap();
@@ -832,34 +818,34 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
                     .unwrap(),
             )
         };
-        assert!(
-            after.0 > before.0 || after.1 > before.1,
-            "Reality must change after the real chapter commit"
-        );
+        if !chapter4_committed {
+            assert!(
+                after.0 > before.0 || after.1 > before.1,
+                "Reality must change after the real chapter commit"
+            );
+        }
+        let chapter5 = ensure_planned_chapter(&state, &project_id, 5, &volume_id, &prefix);
         let connection = state.manager.open(&project_id, "", NOW).unwrap();
-        let chapter5: String = connection
-            .query_row(
-                "SELECT chapter_id FROM chapters WHERE project_id=?1 AND volume_id=?2 AND chapter_no=5 AND status='PLANNED'",
-                libsql_rusqlite::params![project_id, volume_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(plan4["contextManifestRef"]["artifactId"].as_str().is_some());
+        let next_chapter_no: i64 = connection.query_row(
+            "SELECT chapter_no FROM chapters WHERE project_id=?1 AND chapter_id=?2",
+            libsql_rusqlite::params![project_id, &chapter5], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(next_chapter_no, 5);
         let context4: String = connection.query_row(
             "SELECT json_extract(p.payload_json,'$.contextManifestRef.artifactId') FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.artifact_type='ChapterPlan' AND json_extract(p.payload_json,'$.chapterId')=?2",
-            libsql_rusqlite::params![project_id, chapter4], |row| row.get(0),
+            libsql_rusqlite::params![project_id, &chapter4], |row| row.get(0),
         ).unwrap();
         let context5: String = connection.query_row(
             "SELECT json_extract(p.payload_json,'$.contextManifestRef.artifactId') FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.artifact_type='ChapterPlan' AND json_extract(p.payload_json,'$.chapterId')=?2",
-            libsql_rusqlite::params![project_id, chapter5], |row| row.get(0),
+            libsql_rusqlite::params![project_id, &chapter5], |row| row.get(0),
         ).unwrap();
         let digest4: String = connection.query_row(
             "SELECT json_extract(p.payload_json,'$.compiledFromStateDigest') FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.artifact_type='ChapterPlan' AND json_extract(p.payload_json,'$.chapterId')=?2",
-            libsql_rusqlite::params![project_id, chapter4], |row| row.get(0),
+            libsql_rusqlite::params![project_id, &chapter4], |row| row.get(0),
         ).unwrap();
         let digest5: String = connection.query_row(
             "SELECT json_extract(p.payload_json,'$.compiledFromStateDigest') FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.artifact_type='ChapterPlan' AND json_extract(p.payload_json,'$.chapterId')=?2",
-            libsql_rusqlite::params![project_id, chapter5], |row| row.get(0),
+            libsql_rusqlite::params![project_id, &chapter5], |row| row.get(0),
         ).unwrap();
         let context_sources: i64 = connection.query_row(
             "SELECT COUNT(*) FROM artifact_payloads WHERE artifact_id IN (?1,?2) AND json_extract(payload_json,'$.hardSourceCount')>0",
@@ -870,7 +856,56 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
             "next ChapterPlan must use Reality t+1 digest"
         );
         assert_eq!(context_sources, 2);
-        println!("REAL_LLM_PRODUCT_CLOSED_LOOP_RESULT projectId={} openingChapters=3 longFormChapter=4 nextChapterPlan=5 realityDeltaFacts={} realityDeltaKnowledge={} contextManifests=2 digestChanged=true provider={} model={} finalStatus=PASS", project_id, after.0 - before.0, after.1 - before.1, EXPECTED_ENDPOINT, EXPECTED_MODEL);
+        drop(connection);
+
+        // Cross-chapter style review: keep writing the same work past the
+        // fourth chapter (`MOHENG_REAL_CLOSED_LOOP_CHAPTERS`, default 4) so the
+        // humanity check can read several consecutive chapters of one book.
+        let target = std::env::var("MOHENG_REAL_CLOSED_LOOP_CHAPTERS")
+            .ok()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .unwrap_or(4)
+            .max(4);
+        let mut produced = vec![4usize];
+        if target >= 5 {
+            if chapter_is_committed(&state, &project_id, 5) {
+                println!("REAL_CLOSED_LOOP_RESUME_COMMITTED chapterNo=5");
+            } else {
+                execute_real_production(
+                    &state,
+                    &project_id,
+                    &chapter5,
+                    Some(&volume_id),
+                    "LONG_FORM",
+                    &format!("{prefix}:production-5"),
+                    "让第 5 章推进上一章留下的调查线索，并留下一个可验证的后果。",
+                    ChapterRecovery::SimulateAuthorActions,
+                    None,
+                );
+            }
+            produced.push(5);
+        }
+        for chapter_no in 6..=target {
+            let chapter_id =
+                ensure_planned_chapter(&state, &project_id, chapter_no as i64, &volume_id, &prefix);
+            if chapter_is_committed(&state, &project_id, chapter_no as i64) {
+                println!("REAL_CLOSED_LOOP_RESUME_COMMITTED chapterNo={chapter_no}");
+            } else {
+                execute_real_production(
+                    &state,
+                    &project_id,
+                    &chapter_id,
+                    Some(&volume_id),
+                    "LONG_FORM",
+                    &format!("{prefix}:production-{chapter_no}"),
+                    "沿着上一章暴露的真相继续推进，让人物付出代价并推动主线。",
+                    ChapterRecovery::SimulateAuthorActions,
+                    None,
+                );
+            }
+            produced.push(chapter_no);
+        }
+        println!("REAL_LLM_PRODUCT_CLOSED_LOOP_RESULT projectId={} openingChapters=3 longFormChapter=4 nextChapterPlan=5 writtenChapters={:?} realityDeltaFacts={} realityDeltaKnowledge={} contextManifests=2 digestChanged=true provider={} model={} finalStatus=PASS", project_id, produced, after.0 - before.0, after.1 - before.1, EXPECTED_ENDPOINT, EXPECTED_MODEL);
     }
     drop(state);
 
@@ -910,14 +945,23 @@ fn configured_provider_generates_and_reloads_three_real_chapters() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    let expected_chapters = if std::env::var("MOHENG_RUN_REAL_CLOSED_LOOP").as_deref() == Ok("1") {
-        4
-    } else {
-        3
-    };
+    let expected_chapters: i64 =
+        if std::env::var("MOHENG_RUN_REAL_CLOSED_LOOP").as_deref() == Ok("1") {
+            std::env::var("MOHENG_REAL_CLOSED_LOOP_CHAPTERS")
+                .ok()
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .unwrap_or(4)
+                .max(4)
+        } else {
+            3
+        };
     assert!(committed >= expected_chapters);
     assert!(receipts >= expected_chapters);
-    assert!(completed_runs >= if expected_chapters == 4 { 13 } else { 9 });
+    assert!(completed_runs >= if expected_chapters >= 4 {
+        13 + (expected_chapters - 4) * 3
+    } else {
+        9
+    });
     assert!(word_counts.len() >= expected_chapters as usize);
     // The work targets 番茄: 1800-2200, with the FX-18 allowance of 10% past
     // the maximum.
@@ -940,6 +984,78 @@ fn chapter_plan_exists(state: &KernelState, project_id: &str, chapter_id: &str) 
     )
     .unwrap()
     .is_some()
+}
+
+fn existing_volume(state: &KernelState, project_id: &str) -> Option<String> {
+    let connection = state.manager.open(project_id, "", NOW).unwrap();
+    connection
+        .query_row(
+            "SELECT volume_id FROM volumes WHERE project_id=?1 ORDER BY volume_no LIMIT 1",
+            [project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+}
+
+fn existing_chapter(state: &KernelState, project_id: &str, chapter_no: i64) -> Option<String> {
+    let connection = state.manager.open(project_id, "", NOW).unwrap();
+    connection
+        .query_row(
+            "SELECT chapter_id FROM chapters WHERE project_id=?1 AND chapter_no=?2 ORDER BY chapter_id LIMIT 1",
+            libsql_rusqlite::params![project_id, chapter_no],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+}
+
+fn chapter_is_committed(state: &KernelState, project_id: &str, chapter_no: i64) -> bool {
+    let connection = state.manager.open(project_id, "", NOW).unwrap();
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM chapters WHERE project_id=?1 AND chapter_no=?2 AND status='COMMITTED')",
+            libsql_rusqlite::params![project_id, chapter_no],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
+/// Resume-friendly chapter preparation: reuse a planned chapter (and its
+/// compiled plan) left by an earlier run instead of preparing it again.
+fn ensure_planned_chapter(
+    state: &KernelState,
+    project_id: &str,
+    chapter_no: i64,
+    volume_id: &str,
+    prefix: &str,
+) -> String {
+    let chapter_id = match existing_chapter(state, project_id, chapter_no) {
+        Some(chapter_id) => {
+            println!("REAL_CLOSED_LOOP_RESUME_CHAPTER chapterNo={chapter_no} chapterId={chapter_id}");
+            chapter_id
+        }
+        None => {
+            let prepared = execute(
+                state,
+                json!({
+                    "type":"planning_prepare_next_chapter",
+                    "commandId":format!("{prefix}:chapter-{chapter_no}"),
+                    "idempotencyKey":format!("{prefix}:chapter-{chapter_no}:key"),
+                    "projectId":project_id,
+                    "expectedRevision":current_revision(state, project_id),
+                    "requestedAt":NOW,
+                    "payload":{"volumeId":volume_id}
+                }),
+            );
+            prepared["chapter"]["chapterId"]
+                .as_str()
+                .expect("prepare the next chapter after the previous official chapter")
+                .to_owned()
+        }
+    };
+    if !chapter_plan_exists(state, project_id, &chapter_id) {
+        compile_real_chapter_plan(state, project_id, &chapter_id, &format!("{prefix}:plan-{chapter_no}"));
+    }
+    chapter_id
 }
 
 /// What the user does in the app with each model call whose outcome is
@@ -977,7 +1093,7 @@ fn compile_real_chapter_plan(
     project_id: &str,
     chapter_id: &str,
     prefix: &str,
-) {
+) -> serde_json::Value {
     for attempt in 0..3 {
         let command_id = format!("{prefix}:attempt-{attempt}");
         let result = execute_command_impl(
@@ -994,7 +1110,7 @@ fn compile_real_chapter_plan(
         match result {
             Ok(response) => {
                 assert_eq!(response["finalStatus"], "committed");
-                return;
+                return response;
             }
             Err(error) if retryable_real_production_error(&error) && attempt < 2 => {}
             // Real run round 8: a plan request with an unknown outcome; the
@@ -1005,6 +1121,7 @@ fn compile_real_chapter_plan(
             Err(error) => panic!("real chapter plan failed: {error}"),
         }
     }
+    unreachable!("the last attempt returns or panics")
 }
 
 fn write_and_sign_real_opening(
@@ -1028,7 +1145,27 @@ fn write_and_sign_real_opening(
             retry_job.take(),
         );
     }
-    // Signing evaluation of the golden three chapters.
+    evaluate_and_confirm_real_signing(state, project_id, prefix);
+}
+
+fn evaluate_and_confirm_real_signing(state: &KernelState, project_id: &str, prefix: &str) {
+    let signing_before = {
+        let connection = state.manager.open(project_id, "", NOW).unwrap();
+        ai_novel_production_system_core::repositories::production::ProductionRepository::center_projection(
+            &connection,
+            project_id,
+        )
+        .unwrap()["signing"]
+            .clone()
+    };
+    if signing_before["status"] == "PASS" && signing_before["confirmation"]["confirmed"] == true {
+        // Resume mode: the platform was confirmed by an earlier real run.
+        println!(
+            "REAL_SIGNING_ALREADY_CONFIRMED platform={}",
+            signing_before["confirmation"]["platformId"]
+        );
+        return;
+    }
     let evaluation = execute(
         state,
         json!({
@@ -1047,6 +1184,10 @@ fn write_and_sign_real_opening(
             .clone()
     };
     println!("REAL_SIGNING_EVALUATION response={evaluation} signing={signing}");
+    assert_eq!(
+        signing["status"], "PASS",
+        "REAL_SIGNING_NOT_PASSED: the confirmed book plan has not been started"
+    );
     // Owner decision (2026-10-18): this throwaway acceptance project is
     // confirmed for Fanqie, the platform the evaluation passed.
     let fanqie = signing["platformMatrix"]

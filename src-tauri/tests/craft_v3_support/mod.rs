@@ -34,6 +34,53 @@ pub fn person(name: &str) -> Value {
     json!({"name":name,"wants":"把这笔账弄个明白","hides":"自己心里另有打算","whyHere":"每天这个时辰都在这里"})
 }
 
+/// Batch 74: the one action each scene must show, word for word; the prose
+/// fixtures below carry these so the plan gate finds them on the page.
+pub fn landmark_actions(chapter: i64) -> (String, String) {
+    let chapter = chapter.rem_euclid(4);
+    let pair = match chapter {
+        1 => ("把调包的货单拍在老董的秤台上", "把借据从门板上揭下来折进袖口"),
+        2 => ("把湿透的账本摊在灶台边上烘干", "把断掉的封条收进铁盒压住"),
+        3 => ("把催债单折成小方块塞进灯座", "把钥匙丢进熬药的砂锅里"),
+        _ => ("把旧照片反扣在柜台玻璃下", "把借据撕成两半丢进灶膛"),
+    };
+    (pair.0.to_owned(), pair.1.to_owned())
+}
+
+/// Batch 73/74: a body inside the chapter's length range that carries the
+/// chapter's landmark actions. A short fixture body scores zero on pacing and
+/// is held by the quality gate before the plan gate can be exercised.
+pub fn ranged_body(input: &Value) -> String {
+    let chapter = input["chapterNumber"].as_i64().unwrap_or(1);
+    let minimum = input
+        .pointer("/chapterLengthRange/min")
+        .and_then(Value::as_i64)
+        .unwrap_or(1800);
+    let target = minimum + 200;
+    let (first, second) = landmark_actions(chapter);
+    let mut lines = vec![format!("林满{first}。"), format!("林满{second}。")];
+    let mut index = 0i64;
+    while lines
+        .iter()
+        .map(|line| line.chars().count() as i64)
+        .sum::<i64>()
+        < target
+    {
+        let base = 0x4e00 + (chapter - 1).rem_euclid(3) as u32 * 4000 + (index * 20) as u32;
+        let filler = (0..18)
+            .filter_map(|step| char::from_u32(base + step))
+            .collect::<String>();
+        lines.push(match index % 17 {
+            0 => format!("{filler}？"),
+            5 => format!("{filler}……"),
+            11 => format!("{filler}！"),
+            _ => format!("{filler}。"),
+        });
+        index += 1;
+    }
+    lines.join("\n")
+}
+
 /// A plan for `chapter` that passes the r2 checks; `vague` makes it fail.
 /// VD-1e: each chapter moves past the goals before it.
 const GOALS: [&str; 3] = [
@@ -54,9 +101,10 @@ pub fn craft_plan(input: &Value, chapter: i64, vague: bool) -> Value {
         .map(|min| min / 2 + 50)
         .unwrap_or(950);
     let scene = |place: &str| {
-        json!({"place":place,"people":[person("林满"),person("老董")],"conflict":"两人对一笔账各执一词",
-            "events":["林满和老董为一笔账争到各退一步"],"readerQuestion":format!("第{chapter}章这笔账到底是谁做的手脚"),"estimatedCharacters":per_scene})
+        json!({"place":place,"people":[person("林满"),person("老董")],"conflict":format!("两人对第{chapter}笔账各执一词"),
+            "events":[format!("林满和老董为第{chapter}笔账争到各退一步")],"readerQuestion":format!("第{chapter}章这笔账到底是谁做的手脚"),"estimatedCharacters":per_scene})
     };
+    let (first_landmark, second_landmark) = landmark_actions(chapter);
     let mut plan = json!({
         "payloadSchema":"chapter-plan.r2",
         "chapterId":input["chapterId"],
@@ -91,6 +139,9 @@ pub fn craft_plan(input: &Value, chapter: i64, vague: bool) -> Value {
             "openLoops":[{"id":format!("L{chapter}"),"question":format!("第{chapter}章的账是谁做的手脚"),"openedChapter":chapter,"dueChapter":chapter + 2}],
             "closedLoopIds":(1..chapter).map(|prior| format!("L{prior}")).collect::<Vec<_>>(),
             "conflictSignature":{"place":places[(chapter - 1) as usize][0],"people":["林满","老董"],"action":format!("第{chapter}章为第{chapter}笔账争执")},
+            "landmarks":[
+                {"scene":1,"action":first_landmark},
+                {"scene":2,"action":second_landmark}],
             // Each chapter ends on its own picture (real run round 9: the
             // same object at the end of chapter after chapter is a repeat).
             "endHook":format!("第{chapter}章{}", ["面馆门板上贴了一张新的借据", "码头栈桥下漂来半截船桨", "当铺柜台里多了一只铜秤砣", "祠堂供桌上的香灰被人划开", "渡口石阶上留着湿脚印"][((chapter - 1) % 5) as usize])
@@ -216,5 +267,15 @@ pub fn project_with_confirmed_bible(state: &KernelState, prefix: &str) -> String
         "story_bible_confirm",
         json!({"candidateId":candidate["id"],"bible":candidate}),
     );
+    // S0-C: deterministic fixture prose has a plain ending; keep the legacy
+    // balanced policy here so these flows test their own contracts. Strict
+    // quality-policy behaviour is covered by dedicated tests.
+    let connection = state.manager.open(&project_id, "craft-support", NOW).unwrap();
+    connection
+        .execute(
+            "INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,'qualityPolicy','\"balanced\"',?2) ON CONFLICT(project_id,setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
+            libsql_rusqlite::params![&project_id, NOW],
+        )
+        .unwrap();
     project_id
 }

@@ -46,7 +46,8 @@ test('B02 UI consumes backend evaluation phases and exposes no demo signing acti
   assert.match(production, /data-opening-evaluation/)
   assert.match(production, /正在评估/)
   assert.match(production, /评估完成/)
-  assert.match(production, /评估依据摘要/)
+  assert.match(production, /评估依据概览/)
+  assert.doesNotMatch(production, /评估依据摘要/)
   assert.match(production, /生成正式总纲/)
   assert.match(production, /bookPlan\?\.steps/)
   assert.match(production, /opening_evaluate/)
@@ -62,4 +63,9 @@ test('B02 UI consumes backend evaluation phases and exposes no demo signing acti
   assert.doesNotMatch(production, /signing_demo_(?:pass|revise|reject)/)
   assert.doesNotMatch(production, /cursor\s*:\s*(?:wait|progress)/i)
   assert.doesNotMatch(production, /pointer-events\s*:\s*none/i)
+})
+
+test('real UI acceptance confirms a passing platform before revising the book plan', () => {
+  const gate = read('src/ui/pages/RealLlmGate.vue')
+  assert.match(gate, /await command\('opening_evaluate'\)[\s\S]*?queryProductionCenter\([\s\S]*?signing\.status !== 'PASS'[\s\S]*?await command\('signing_confirm'[\s\S]*?await command\('book_plan_revise'\)/)
 })

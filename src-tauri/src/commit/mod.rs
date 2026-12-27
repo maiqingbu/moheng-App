@@ -462,6 +462,12 @@ impl CommitService {
         )?;
         connection.execute("INSERT INTO commands(project_id, command_id, idempotency_key, request_digest, status, created_at) VALUES (?1, ?2, ?3, ?4, 'PREPARED', ?5)", libsql_rusqlite::params![bundle.project_id, bundle.command_id, bundle.idempotency_key, bundle_digest, bundle.created_at])?;
         let mut narrative_events = 0;
+        // A revision commits its prose first and leaves the facts it changed
+        // for the author to confirm. The evidence the new text quotes still
+        // has to bind to the main event it recorded, so those pending facts
+        // are read from the decision that carries them, not applied here.
+        let mut evidence_deltas = bundle.canon_delta.clone().unwrap_or_default();
+        evidence_deltas.extend(pending_revision_canon_deltas(bundle));
         for artifact in &bundle.artifacts {
             if !matches!(
                 artifact.artifact_status,
@@ -560,6 +566,7 @@ impl CommitService {
                     artifact,
                     chapter_id,
                     committed_at,
+                    &evidence_deltas,
                 )?;
             }
         }
@@ -837,12 +844,35 @@ impl CommitService {
     }
 }
 
+/// The facts a revision recorded but left for the author. They are not part of
+/// the bundle's canon delta, yet the evidence quoted in the new text names
+/// them, so the main-event binding below must see them.
+fn pending_revision_canon_deltas(
+    bundle: &CommitBundle,
+) -> Vec<crate::generated::types::CanonDelta> {
+    bundle
+        .decision_updates
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|decision| decision.outcome == "PENDING")
+        .filter_map(|decision| decision.payload_json.as_ref())
+        .filter_map(|payload| payload.get("deltas"))
+        .filter_map(|deltas| deltas.get("canonDelta").cloned())
+        .filter_map(|deltas| {
+            serde_json::from_value::<Vec<crate::generated::types::CanonDelta>>(deltas).ok()
+        })
+        .flatten()
+        .collect()
+}
+
 fn materialize_b08_evidence(
     connection: &Connection,
     bundle: &CommitBundle,
     final_chapter: &crate::generated::types::ArtifactEnvelope,
     chapter_id: &str,
     committed_at: &str,
+    canon_deltas: &[crate::generated::types::CanonDelta],
 ) -> Result<i64, CommitError> {
     let records = final_chapter
         .payload
@@ -878,6 +908,7 @@ fn materialize_b08_evidence(
                 chapter_id,
                 record,
                 committed_at,
+                canon_deltas,
             )?;
             narrative_events += 1;
         }
@@ -984,6 +1015,7 @@ fn materialize_main_event(
     chapter_id: &str,
     record: &serde_json::Value,
     committed_at: &str,
+    canon_deltas: &[crate::generated::types::CanonDelta],
 ) -> Result<(), CommitError> {
     use serde_json::json;
     let invalid = || CommitError::ContractInvalid("B08 main event evidence invalid".into());
@@ -1003,10 +1035,7 @@ fn materialize_main_event(
     let binding = record["factId"]
         .as_str()
         .map(|fact_id| {
-            bundle
-                .canon_delta
-                .as_deref()
-                .unwrap_or_default()
+            canon_deltas
                 .iter()
                 .find(|delta| {
                     delta.fact_id == fact_id

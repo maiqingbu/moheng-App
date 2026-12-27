@@ -875,6 +875,58 @@ fn b04_volume_and_chapter_queries_are_server_paginated() {
     assert!(chapters["nextCursor"].is_string());
 }
 
+#[test]
+fn b04_chapter_list_is_ordered_by_chapter_number_newest_first() {
+    let temp = tempdir().unwrap();
+    let state = KernelState::new(AppPaths::new(temp.path()));
+    drop(state.manager.create("p1", "B04", NOW).unwrap());
+    let connection = state.manager.open("p1", "B04", NOW).unwrap();
+    connection.execute("INSERT INTO books(book_id, project_id, book_no, title, status, created_at, updated_at) VALUES ('bk:order','p1',1,'Book','ACTIVE',?1,?1)", [NOW]).unwrap();
+    connection.execute("INSERT INTO volumes(volume_id, project_id, book_id, volume_no, title, status, chapter_start, chapter_end, target_words, created_at, updated_at) VALUES ('vol:order','p1','bk:order',1,'Volume','PLANNING',1,3,3000,?1,?1)", [NOW]).unwrap();
+    // Chapter ids sort in the opposite direction of the chapter number on
+    // purpose: the list must follow the number the author reads, not the id.
+    for (id, number, title) in [
+        ("chap:order:c", 1, "第一章"),
+        ("chap:order:b", 2, "第二章"),
+        ("chap:order:a", 3, "第三章"),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO chapters(chapter_id, project_id, volume_id, chapter_no, title, importance_class, status, word_count, created_at, updated_at) VALUES (?1,'p1','vol:order',?2,?3,'NORMAL','COMMITTED',1200,?4,?4)",
+                libsql_rusqlite::params![id, number, title, NOW],
+            )
+            .unwrap();
+    }
+    drop(connection);
+    let first = query_chapter_list_impl(
+        &state,
+        serde_json::json!({"projectId":"p1","volumeId":"vol:order","pageSize":2}),
+    )
+    .unwrap();
+    let numbers: Vec<i64> = first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["number"].as_i64().unwrap())
+        .collect();
+    assert_eq!(numbers, [3, 2]);
+    assert_eq!(first["items"][0]["title"], "第三章");
+    assert_eq!(first["nextCursor"], "2");
+    let second = query_chapter_list_impl(
+        &state,
+        serde_json::json!({"projectId":"p1","volumeId":"vol:order","pageSize":2,"cursor":"2"}),
+    )
+    .unwrap();
+    let numbers: Vec<i64> = second["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["number"].as_i64().unwrap())
+        .collect();
+    assert_eq!(numbers, [1]);
+    assert!(second["nextCursor"].is_null());
+}
+
 #[allow(dead_code)]
 fn _connection_is_explicitly_used(_connection: &Connection) {}
 

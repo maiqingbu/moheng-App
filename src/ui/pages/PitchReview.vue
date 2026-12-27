@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import BaseModal from '../components/BaseModal.vue'
@@ -19,7 +19,28 @@ const commandKey = 'pitch-confirm'
 const initialGenerationKey = 'story-directions-generate'
 const regenerateKey = 'pitch-regenerate'
 const pitches = computed(()=>store.directions?.pitches ?? [])
+const projectMode = computed(()=>store.project?.mode ?? 'DIRECTOR')
+const autoAdopted = ref(false)
+const selectedName = computed(()=>pitches.value.filter(p=>selected.value.includes(p.id)).map(p=>p.name).join(' + ') || '系统推荐方向')
+watch([pitches, projectMode], ([candidates, mode]) => {
+  selected.value = selected.value.filter(id => candidates.some(pitch => pitch.id === id))
+  if (mode !== 'AUTO' || selected.value.length || store.directions?.selectedPitchId) {
+    autoAdopted.value = false
+    return
+  }
+  const recommended = candidates.find(pitch => pitch.recommended)
+  if (!recommended) {
+    autoAdopted.value = false
+    return
+  }
+  selected.value = [recommended.id]
+  autoAdopted.value = true
+}, { immediate: true })
 const persistedGenerationFailure = computed(()=>store.directions?.generationState?.status === 'FAILED')
+function setupStateLabel(value: unknown) {
+  const raw = String(value ?? '').trim()
+  return !raw || /尚未|未确认|未建立/.test(raw) ? '尚未确认' : '已确认'
+}
 const initialGenerationState = computed(()=>store.commandState(initialGenerationKey))
 onMounted(async()=>{
   try {
@@ -40,17 +61,22 @@ const bookPlanState = computed(()=>store.commandState('book-plan-revise'))
 const busy = (state: { status: string }) => isInFlight(state.status)
 const generating = computed(()=>busy(regenerateState.value) || busy(initialGenerationState.value))
 
-function choose(id:string){ selected.value=[id] }
-function toggleCombine(id:string){ selected.value = selected.value.includes(id) ? selected.value.filter(x=>x!==id) : [...selected.value,id].slice(0,2) }
+function choose(id:string){ selected.value=[id]; autoAdopted.value=false }
+function toggleCombine(id:string){ autoAdopted.value=false; selected.value = selected.value.includes(id) ? selected.value.filter(x=>x!==id) : [...selected.value,id].slice(0,2) }
 async function regenerate(){
   if (busy(regenerateState.value)) return
   await store.runCommand(regenerateKey,{type:'pitch_regenerate',projectId:store.project?.id,payload:{adjustment:newConstraint.value,regeneratePitches:true}}); constraintsOpen.value=false
 }
 async function reviseBookPlan(){ await store.runCommand('book-plan-revise',{type:'book_plan_revise',payload:{reason:'用户从故事方向页请求重新审视书级战略'}}) }
 async function confirm(){
-  if (!selected.value.length || busy(commandState.value)) return
-  await store.runCommand(commandKey,{type:'pitch_select',projectId:store.project?.id,payload:{pitchIds:selected.value,mode:selected.value.length>1?'combine':'single'}})
-  setTimeout(()=>router.push(`/projects/${store.currentProjectId ?? ''}/setup`),350)
+  if (!selected.value.length || generating.value || busy(commandState.value)) return
+  try {
+    const receipt = await store.runCommand(commandKey,{type:'pitch_select',projectId:store.project?.id,payload:{pitchIds:selected.value,mode:selected.value.length>1?'combine':'single'}})
+    if (receipt?.finalStatus !== 'committed') return
+    await router.push(`/projects/${store.currentProjectId ?? store.project?.id ?? ''}/setup`)
+  } catch {
+    // 保持当前页，由 CommandFeedback 展示失败原因，避免未采用方向就进入下一步。
+  }
 }
 </script>
 
@@ -60,9 +86,10 @@ async function confirm(){
       <button class="btn" @click="constraintsOpen=true">修改约束后重生成</button><button class="btn soft" :aria-busy="generating" :aria-disabled="generating" @click="regenerate">{{ persistedGenerationFailure ? '重试生成故事方向' : '重新推荐' }}</button>
     </PageHeader>
 
+    <div v-if="projectMode==='AUTO' && autoAdopted" class="banner info" role="status" data-auto-recommended><div><div class="banner-title">全自动模式已采用系统推荐的故事方向</div><div class="banner-copy">已为你选中“{{ selectedName }}”；你仍可以改选其他方向，确认后进入故事核心。</div></div></div>
     <div class="pitch-toolbar">
-      <div><strong>当前选择：{{ selected.length ? pitches.filter(p=>selected.includes(p.id)).map(p=>p.name).join(' + ') : '尚未选择' }}</strong><div class="muted" style="font-size:11px">组合方案最多选择两份，系统会重新检查故事承诺、主角欲望、核心机制和主要冲突是否一致。</div></div>
-      <div class="actions"><button class="btn" @click="combineOpen=true">组合方案</button><button class="btn primary" :aria-disabled="!selected.length || busy(commandState)" :aria-busy="busy(commandState)" @click="confirm">确认故事方向</button></div>
+      <div><strong>当前选择：{{ selected.length ? selectedName : '尚未选择' }}</strong><div class="muted" style="font-size:11px">组合方案最多选择两份，系统会重新检查故事承诺、主角欲望、核心机制和主要冲突是否一致。</div></div>
+      <div class="actions"><button class="btn" @click="combineOpen=true">组合方案</button><button class="btn primary" :aria-disabled="!selected.length || generating || busy(commandState)" :aria-busy="busy(commandState)" @click="confirm">确认故事方向</button></div>
     </div>
     <CommandFeedback :state="commandState" /><CommandFeedback :state="initialGenerationState" /><CommandFeedback :state="regenerateState" /><div v-if="persistedGenerationFailure && regenerateState.status === 'idle' && initialGenerationState.status === 'idle'" class="command-feedback failed" role="status"> <strong>未完成</strong><span> · 上次生成未完成，可以重试故事方向。</span></div>
 
@@ -74,8 +101,8 @@ async function confirm(){
         <div><dt>主角宏观方向</dt><dd>{{ store.directions.strategy.protagonistDirection }}</dd></div>
         <div><dt>终局边界</dt><dd>{{ store.directions.strategy.endingBoundary }}</dd></div>
         <div><dt>篇幅预算</dt><dd>{{ store.directions.strategy.lengthBudget }}</dd></div>
-        <div><dt>当前全书战略</dt><dd>{{ store.directions.strategy.currentBookPlanVersion }}</dd></div>
-        <div><dt>当前全书约束</dt><dd>{{ store.directions.strategy.currentMainContractVersion }}</dd></div>
+        <div><dt>全书战略状态</dt><dd>{{ setupStateLabel(store.directions.strategy.currentBookPlanVersion) }}</dd></div>
+        <div><dt>全书约束状态</dt><dd>{{ setupStateLabel(store.directions.strategy.currentMainContractVersion) }}</dd></div>
       </dl>
     </section>
 

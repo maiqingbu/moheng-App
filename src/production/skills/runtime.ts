@@ -1,3 +1,5 @@
+// 仅保留为 B10 契约证据测试夹具（tests/store/b10-skill-runtime.test.ts 与 verify:b10 校验引用）；
+// 生产端创意技能由 Rust 主链按阶段/信号加载，本文件不是运行时开关，也不代表主链 v2.0.0 能力。
 import creativeSkillsManifest from '../../../creative-skills/v1.2.0/registry.json'
 
 export const CREATIVE_SKILLS_VERSION = '1.2.0'

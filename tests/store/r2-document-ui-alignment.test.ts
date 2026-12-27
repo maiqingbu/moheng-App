@@ -133,10 +133,10 @@ describe('R2 文档修订对应的前端行为', () => {
     await nextTick()
 
     expect(page.textContent).toContain('已执行，验证不完整')
-    expect(page.textContent).toContain('重新核对现有回执')
+    expect(page.textContent).toContain('重新核对现有结果记录')
     expect(page.textContent).not.toContain('修改未完成')
     expect(page.textContent).not.toContain('已完成并核对结果')
-    const reverify = Array.from(page.querySelectorAll('button')).find(button => button.textContent?.includes('重新核对现有回执'))
+    const reverify = Array.from(page.querySelectorAll('button')).find(button => button.textContent?.includes('重新核对现有结果记录'))
     expect(reverify).toBeTruthy()
     reverify!.click()
     for (let i = 0; i < 12; i++) await Promise.resolve()
@@ -190,7 +190,7 @@ describe('R2 文档修订对应的前端行为', () => {
       currentProjectId: 'p',
       project: { id: 'p', revision: 2, title: '当前作品' },
       commandState: (key: string) => key === 'assistant-execute'
-        ? { status: 'processing', confirmation: 'pending', repairOutcome: 'unknown', message: '修复执行结果待确认；请重新读取现有回执。' }
+        ? { status: 'processing', confirmation: 'pending', repairOutcome: 'unknown', message: '修复执行结果待确认；请重新读取现有结果记录。' }
         : { status: 'committed', message: '' },
       prepareAssistantRepair: vi.fn(async () => plan),
       authorizeAssistantRepair: vi.fn(async () => { throw new Error('response lost') }),
@@ -206,9 +206,9 @@ describe('R2 文档修订对应的前端行为', () => {
 
     expect(document.body.textContent).toContain('结果待确认')
     expect(document.body.textContent).not.toContain('修复没有完成')
-    expect(Array.from(document.body.querySelectorAll('button')).some(button => button.textContent?.includes('重新读取现有回执'))).toBe(true)
+    expect(Array.from(document.body.querySelectorAll('button')).some(button => button.textContent?.includes('重新读取现有结果记录'))).toBe(true)
     expect(Array.from(document.body.querySelectorAll('button')).some(button => button.textContent?.includes('我确认并执行修复'))).toBe(false)
-    Array.from(document.body.querySelectorAll('button')).find(button => button.textContent?.includes('重新读取现有回执'))!.click()
+    Array.from(document.body.querySelectorAll('button')).find(button => button.textContent?.includes('重新读取现有结果记录'))!.click()
     for (let i = 0; i < 12; i++) await Promise.resolve()
     await nextTick()
     expect(harness.store.requeryAssistantRepair).toHaveBeenCalledWith(plan, 'assistant-execute')
@@ -229,7 +229,7 @@ describe('R2 文档修订对应的前端行为', () => {
       project: { id: 'p', title: '当前作品', revision: 2 },
       currentProjectId: 'p',
       commandState: (key: string) => key === 'assistant-execute'
-        ? { status: 'processing', confirmation: 'pending', repairOutcome: 'unknown', message: '修复执行结果待确认；请重新读取现有回执。' }
+        ? { status: 'processing', confirmation: 'pending', repairOutcome: 'unknown', message: '修复执行结果待确认；请重新读取现有结果记录。' }
         : { status: 'committed', message: '' },
       supportSession: vi.fn(async () => ({ plan: {}, finding: { supportStatus: 'SUPPORTED', claim: '已核对记录' }, calls: [], receipt: {} })),
       prepareAssistantRepair: vi.fn(async () => plan),
@@ -253,9 +253,9 @@ describe('R2 文档修订对应的前端行为', () => {
 
     expect(page.textContent).toContain('结果待确认')
     expect(page.textContent).not.toContain('修改没有完成')
-    expect(Array.from(page.querySelectorAll('button')).some(button => button.textContent?.includes('重新读取现有回执'))).toBe(true)
+    expect(Array.from(page.querySelectorAll('button')).some(button => button.textContent?.includes('重新读取现有结果记录'))).toBe(true)
     expect(Array.from(page.querySelectorAll('button')).some(button => button.textContent?.includes('确认执行'))).toBe(false)
-    Array.from(page.querySelectorAll('button')).find(button => button.textContent?.includes('重新读取现有回执'))!.click()
+    Array.from(page.querySelectorAll('button')).find(button => button.textContent?.includes('重新读取现有结果记录'))!.click()
     for (let i = 0; i < 12; i++) await Promise.resolve()
     await nextTick()
     expect(harness.store.requeryAssistantRepair).toHaveBeenCalledWith(plan, 'assistant-execute')
@@ -332,7 +332,9 @@ describe('R2 文档修订对应的前端行为', () => {
     const page = await render(ProductionCenter)
     expect(page.textContent).toContain('已执行，验证不完整')
     expect(page.textContent).toContain('不会再次执行正式操作')
-    expect(page.querySelectorAll('button').length).toBe(1)
+    // S1-B 自动创作面板在页首独立提供创作模式切换；恢复区本身仍只能有“重新核对结果”这一个动作。
+    const recoveryButtons = Array.from(page.querySelectorAll('button')).filter(button => !button.closest('[data-autopilot-panel]'))
+    expect(recoveryButtons.length).toBe(1)
     const reverify = Array.from(page.querySelectorAll('button')).find(button => button.textContent?.includes('重新核对结果'))
     expect(reverify).toBeTruthy()
     reverify!.click()
@@ -397,23 +399,29 @@ describe('R2 文档修订对应的前端行为', () => {
     })
     expect(page.textContent).toContain('设定与事实')
     expect(page.textContent).toContain('依据材料')
-    expect(page.textContent).toContain('chapter:3')
+    expect(page.textContent).toContain('第 3 章')
     expect(page.textContent).toContain('不能继续')
-    expect(page.textContent).not.toMatch(/CONTEXT_HARD_INCOMPLETE|CANON|EVIDENCE/)
+    expect(page.textContent).not.toMatch(/chapter:3|CONTEXT_HARD_INCOMPLETE|CANON|EVIDENCE/)
     expect(page.querySelectorAll('button')).toHaveLength(0)
   })
 
-  it('Given 后端返回 aggregate HARD 超预算 When 渲染 FE-12 Then 显示实际用量和上限', async () => {
+  it('Given 后端返回 aggregate HARD 超预算 When 普通视图渲染 Then 不暴露 token/内部引用，开启高级模式后才显示用量和上限', async () => {
     const reason = 'CONTEXT_HARD_BUDGET_EXCEEDED|usedTokens=1530|limitTokens=1024|serializedBytes=4590|limitBytes=8192|scope=CHAPTER:chapter:3'
     const page = await render(NarrativeValidation, {
       validation: { canExecute: false, context: { status: 'OVER_BUDGET', reason } },
     })
-    expect(page.textContent).toContain('1530')
-    expect(page.textContent).toContain('1024')
-    expect(page.textContent).toContain('chapter:3')
+    expect(page.textContent).toContain('第 3 章')
+    expect(page.textContent).not.toMatch(/1530|1024|token|chapter:3|CONTEXT_HARD_BUDGET_EXCEEDED|usedTokens|serializedBytes/)
     expect(page.textContent).toContain('超出')
-    expect(page.textContent).not.toMatch(/CONTEXT_HARD_BUDGET_EXCEEDED|usedTokens|serializedBytes/)
     expect(page.querySelectorAll('button')).toHaveLength(0)
+    const advancedPage = await render(NarrativeValidation, {
+      validation: { canExecute: false, context: { status: 'OVER_BUDGET', reason } },
+      advanced: true,
+    })
+    expect(advancedPage.textContent).toContain('1530')
+    expect(advancedPage.textContent).toContain('1024')
+    expect(advancedPage.textContent).toContain('chapter:3')
+    expect(advancedPage.textContent).not.toMatch(/CONTEXT_HARD_BUDGET_EXCEEDED|usedTokens|serializedBytes/)
   })
 
   it('Given 计划仍需相关状态复核 When 展示 Then 不宣称可以使用', async () => {
@@ -572,6 +580,25 @@ describe('R2 完结操作回执与刷新', () => {
     const page = await render(ProductionCenter)
     expect(page.textContent).not.toContain('已建立本章目标')
     expect(page.textContent).toContain('等待执行')
+  })
+  it('批次 71：Given 这一章被扣下 When 打开写作页 Then 显示原因、问题与原文并给出重新生成按钮', async () => {
+    production({
+      jobStatus: 'BLOCKED', jobError: 'B08_NARRATIVE_REVIEW_REQUIRED', canRetry: true,
+      activeChapterNumber: 3,
+      nextChapter: { id: 'chap:3', number: 3, volumeId: 'v', executionMode: 'OPENING_BOOTSTRAP' },
+      heldReview: { jobId: 'job:held', chapterId: 'chap:3' },
+      heldDraft: {
+        jobId: 'job:held', chapterId: 'chap:3', review: 'hardFactReview', body: '这一章的草稿正文',
+        findings: [{ quote: '格子只有六格', problem: '格子的数量和行列对不上' }],
+      },
+    })
+    const page = await render(ProductionCenter)
+    expect(page.textContent).toContain('这一章被扣下了')
+    expect(page.textContent).toContain('这一章的写法和已经定下的事实冲突')
+    expect(page.textContent).toContain('格子的数量和行列对不上')
+    expect(page.textContent).toContain('格子只有六格')
+    expect(page.textContent).toContain('这一章的草稿正文')
+    expect(Array.from(page.querySelectorAll('button')).map(button => button.textContent)).toContain('重新生成第 3 章')
   })
 })
 

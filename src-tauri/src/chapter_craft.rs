@@ -2131,18 +2131,78 @@ pub(crate) fn repeated_sentence_span(body: &str) -> Option<String> {
     })
 }
 
-/// Batch 47: the copied passage as one rewrite finding, so the existing
-/// rewrite pass is told exactly which block to write anew.
+/// A rewrite reply truncates a very long quote (real run 2026-12-24:
+/// chapter 49 copied a 400+ character block from chapter 45 and the model
+/// returned a dangling, non-matching quote). Split the copied block on
+/// sentence boundaries into rewrite-sized chunks, so every edit can match
+/// and the whole block is rewritten.
+const COPIED_FINDING_CHUNK_CHARS: usize = 160;
+
+fn copied_span_chunks(span: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut end = 0usize;
+    let push_long = |text: &str, chunks: &mut Vec<String>| {
+        let mut from = 0usize;
+        let indices = text.char_indices().map(|(i, _)| i).collect::<Vec<_>>();
+        while from < text.len() {
+            let from_char = indices
+                .iter()
+                .position(|&byte| byte == from)
+                .unwrap_or(indices.len());
+            let to_char = (from_char + COPIED_FINDING_CHUNK_CHARS).min(indices.len());
+            let to = if to_char < indices.len() {
+                indices[to_char]
+            } else {
+                text.len()
+            };
+            chunks.push(text[from..to].to_owned());
+            from = to;
+        }
+    };
+    for (s, e) in sentence_spans(span) {
+        match start {
+            Some(st) if e - st <= COPIED_FINDING_CHUNK_CHARS => {
+                end = e;
+            }
+            Some(st) => {
+                chunks.push(span[st..end].to_owned());
+                start = Some(s);
+                end = e;
+            }
+            None => {
+                start = Some(s);
+                end = e;
+            }
+        }
+    }
+    if let Some(st) = start {
+        if end - st > COPIED_FINDING_CHUNK_CHARS {
+            push_long(&span[st..end], &mut chunks);
+        } else {
+            chunks.push(span[st..end].to_owned());
+        }
+    }
+    chunks
+}
+
+/// Batch 47: the copied passage as rewrite findings, so the existing
+/// rewrite pass is told exactly which blocks to write anew.
 pub fn copied_span_findings(history: &[String], body: &str) -> Vec<Value> {
     copied_prior_span(history, body)
         .map(|span| {
-            vec![rule_finding(
-                "copied_passage",
-                "HIGH",
-                &span,
-                "这一段和已提交的前章大段一字不差，读者会认出是旧内容".into(),
-                "整段改写成本章的新行动或新后果，不要保留原来的句子顺序和措辞",
-            )]
+            copied_span_chunks(&span)
+                .into_iter()
+                .map(|chunk| {
+                    rule_finding(
+                        "copied_passage",
+                        "HIGH",
+                        &chunk,
+                        "这一段和已提交的前章大段一字不差，读者会认出是旧内容".into(),
+                        "整段改写成本章的新行动或新后果，不要保留原来的句子顺序和措辞",
+                    )
+                })
+                .collect()
         })
         .unwrap_or_default()
 }
@@ -2651,7 +2711,9 @@ pub fn ordinal_residue_findings(body: &str) -> Vec<Value> {
             else {
                 return false;
             };
-            !rest.is_empty() && rest.chars().all(|c| ORDINAL_CHARS.contains(c))
+            !rest.is_empty()
+                && (rest.chars().all(|c| ORDINAL_CHARS.contains(c))
+                    || rest.chars().all(|c| c.is_ascii_digit() || ('０'..='９').contains(&c)))
         })
         .take(2)
         .map(|paragraph| {
@@ -3006,9 +3068,10 @@ pub fn established_count_findings(prior_bodies: &[String], body: &str) -> Vec<Va
         }
         for (value, _number, unit, context) in crate::advisory_diagnostics::count_phrases(sentence)
         {
-            // Ordinals ("第一次") easily describe different occurrences of the
-            // same action; only counted quantities are compared.
-            if unit == "次" || value.starts_with('第') {
+            // Ordinals ("第一次") and per-action repetition counts ("看了一遍")
+            // describe different occurrences of an action, not a fixed fact
+            // about the world; only counted quantities are compared.
+            if unit == "次" || unit == "遍" || value.starts_with('第') {
                 continue;
             }
             let Some(prior) = established.iter().find(|item| {
@@ -4172,11 +4235,16 @@ pub fn lifespan_balance_findings(bible: &Value, prior_bodies: &[String], body: &
 
 /// Batch 41: whether the prose actually reaches the plan. A planned scene
 /// whose event never lands, or a planned change the chapter never shows, is
-/// sent back to the rewrite with the missing item quoted. The check asks for
-/// the result, not the plan's wording: two distinctive character pairs are
-/// enough evidence that the event happened.
+/// sent back to the rewrite with the missing item quoted. Batch 74: when the
+/// plan carries landmarks (one action per scene), landing is exact — that
+/// action must appear word for word on the page — so the plan and the render
+/// prompt no longer ask for contradictory things. Plans without landmarks
+/// fall back to the earlier result check.
 pub fn planned_scene_findings(plan: &Value, body: &str) -> Vec<Value> {
-    let body_pairs = telling_pairs(body);
+    let landmarks = plan["craft"]["landmarks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let mut findings = Vec::new();
     for (index, scene) in plan["craft"]["scenes"]
         .as_array()
@@ -4184,6 +4252,27 @@ pub fn planned_scene_findings(plan: &Value, body: &str) -> Vec<Value> {
         .flatten()
         .enumerate()
     {
+        if !landmarks.is_empty() {
+            let action = landmarks
+                .iter()
+                .find(|item| item["scene"].as_i64() == Some(index as i64 + 1))
+                .map(|item| item["action"].as_str().unwrap_or_default().trim())
+                .filter(|action| !action.is_empty());
+            let Some(action) = action else {
+                continue;
+            };
+            if !landmark_on_page(action, body) {
+                findings.push(rule_finding(
+                    "plan_scene_unfulfilled",
+                    "MEDIUM",
+                    action,
+                    format!("第 {} 场计划的动作「{action}」没有原样出现在正文里", index + 1),
+                    "把这条动作写进这一场：原句照写，或整串字嵌进你自己的句子里；写完核对这串字在正文中连续出现",
+                ));
+            }
+            continue;
+        }
+        let body_pairs = telling_pairs(body);
         let events = scene["events"]
             .as_array()
             .into_iter()
@@ -4210,6 +4299,12 @@ pub fn planned_scene_findings(plan: &Value, body: &str) -> Vec<Value> {
             "按计划把这场的关键动作和结果写出来；若正文改成了别的事件，改写后同步更新计划",
         ));
     }
+    // Batch 74: with landmarks, the last one carries the chapter's ending
+    // situation, so the fuzzy check on the plan's wording is not run again.
+    if !landmarks.is_empty() {
+        return findings;
+    }
+    let body_pairs = telling_pairs(body);
     let after = plan["craft"]["situationChange"]["after"]
         .as_str()
         .unwrap_or_default()
@@ -4237,6 +4332,42 @@ pub fn planned_scene_findings(plan: &Value, body: &str) -> Vec<Value> {
         ));
     }
     findings
+}
+
+/// Batch 74: the actions a plan requires word for word; the length cut must
+/// not remove them, or a trimmed chapter fails the plan check.
+pub fn planned_landmarks(plan: &Value) -> Vec<String> {
+    plan["craft"]["landmarks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["action"].as_str())
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// What a landmark match ignores: whitespace and punctuation. The plan states
+/// the action, the prose may wrap it in its own sentence and punctuation.
+fn landmark_squeeze(text: &str) -> String {
+    text.chars()
+        .filter(|character| {
+            !character.is_whitespace()
+                && !character.is_ascii_punctuation()
+                && !"，。！？；：、‘’“”「」『』（）《》〈〉【】—…·～".contains(*character)
+        })
+        .collect()
+}
+
+/// Batch 74: whether the landmark's action is on the page, punctuation and
+/// whitespace aside.
+fn landmark_on_page(action: &str, body: &str) -> bool {
+    let needle = landmark_squeeze(&normalize_typography(action));
+    if needle.is_empty() {
+        return false;
+    }
+    landmark_squeeze(&normalize_typography(body)).contains(&needle)
 }
 
 fn event_on_page(event: &str, body_pairs: &BTreeSet<(char, char)>) -> bool {
@@ -4315,6 +4446,130 @@ pub fn body_integrity_findings(body: &str) -> Vec<Value> {
         }
     }
     findings
+}
+
+/// Batch 73: the ways a finished body is provably broken rather than merely
+/// weak. A paragraph that ends on a colon or an opening quote introduces
+/// nothing; a quote mark without its pair is half a line; two identical
+/// paragraphs in a row are a stitched repeat. All three go to the rewrite
+/// first and block the chapter if they survive it.
+pub fn text_integrity_findings(body: &str) -> Vec<Value> {
+    const MAX: usize = 4;
+    const OPENERS: [char; 5] = ['：', '“', '「', '『', '（'];
+    let mut findings = Vec::new();
+    let trimmed = body.trim_end();
+    if let Some(last) = trimmed.chars().last().filter(|last| OPENERS.contains(last)) {
+        let tail = trimmed
+            .chars()
+            .rev()
+            .take(80)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>();
+        findings.push(rule_finding(
+            "dangling_opener",
+            "HIGH",
+            tail.trim(),
+            format!("正文以「{last}」结尾，后面没有内容"),
+            "补上它引出的内容，或删掉这个符号",
+        ));
+    }
+    for (open, close) in [('“', '”'), ('「', '」'), ('『', '』'), ('（', '）')] {
+        let opened = body.matches(open).count();
+        let closed = body.matches(close).count();
+        if opened == closed {
+            continue;
+        }
+        let quote = unmatched_quote_paragraph(body, open, close);
+        findings.push(rule_finding(
+            "unpaired_quote",
+            "HIGH",
+            &quote,
+            format!("「{open}」出现 {opened} 次、「{close}」出现 {closed} 次，引号不成对"),
+            "补齐丢失的引号，或删掉多余的半个引号",
+        ));
+        if findings.len() >= MAX {
+            return findings;
+        }
+    }
+    let paragraphs = body
+        .split('\n')
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .collect::<Vec<_>>();
+    for pair in paragraphs.windows(2) {
+        if pair[0] == pair[1] && pair[0].chars().count() >= 8 {
+            findings.push(rule_finding(
+                "repeated_paragraph",
+                "HIGH",
+                &pair[0].chars().take(80).collect::<String>(),
+                "连续两段文字完全相同，是重复拼接".to_string(),
+                "删掉重复的一段，或改成真正推进情节的内容",
+            ));
+            break;
+        }
+    }
+    findings.truncate(MAX);
+    findings
+}
+
+/// The paragraph holding the first mark that does not pair, so the finding
+/// can quote a passage the rewrite is able to locate.
+fn unmatched_quote_paragraph(body: &str, open: char, close: char) -> String {
+    let mut stack = Vec::new();
+    let mut stray = None;
+    for (index, character) in body.char_indices() {
+        if character == open {
+            stack.push(index);
+        } else if character == close && stack.pop().is_none() {
+            stray = Some(index);
+            break;
+        }
+    }
+    let position = stray.or_else(|| stack.first().copied()).unwrap_or(0);
+    let start = body[..position].rfind('\n').map_or(0, |index| index + 1);
+    let end = body[position..]
+        .find('\n')
+        .map_or(body.len(), |index| position + index);
+    body[start..end].trim().chars().take(120).collect()
+}
+
+/// Batch 73: a rewrite may polish the sentence an opener introduced, but it
+/// must not replace it with something else. A real run lost the line that
+/// said what the inscription read: the edit swapped the sentence after the
+/// colon for an action, leaving the colon introducing nothing. Batch 74: the
+/// refusal is about an opener the body keeps. A passage that carries its own
+/// opener is replaced whole, colon and all, so condensing it is a repair—
+/// that is how a repeated disclosure becomes a retelling instead of being
+/// said again.
+pub fn reveal_lost(body: &str, start: usize, end: usize, replacement: &str) -> bool {
+    const OPENERS: [char; 6] = ['：', '“', '「', '『', '（', '('];
+    let chars = body.chars().collect::<Vec<_>>();
+    if start >= end || end > chars.len() {
+        return false;
+    }
+    let quote = chars[start..end].iter().collect::<String>();
+    // A quote that is itself the line an opener introduced is the reveal:
+    // rewriting it wholesale removes what the reader was about to learn.
+    let before = chars[..start].iter().rev().find(|c| !c.is_whitespace());
+    before.is_some_and(|opener| OPENERS.contains(opener) && !content_survives(&quote, replacement))
+}
+
+/// Most of what made `original` say something must still be in `replacement`.
+/// A short line carries too little to judge, so it passes.
+fn content_survives(original: &str, replacement: &str) -> bool {
+    let distinctive = |text: &str| {
+        text.chars()
+            .filter(|c| is_han(*c) && !COMMON_CHARACTERS.contains(*c))
+            .collect::<BTreeSet<_>>()
+    };
+    let original = distinctive(original);
+    if original.len() < 4 {
+        return true;
+    }
+    let kept = distinctive(replacement);
+    original.iter().filter(|c| kept.contains(*c)).count() * 2 >= original.len()
 }
 
 /// Batch 43: a confirmed continuity blocker whose quoted passage is only a
@@ -6045,6 +6300,15 @@ mod tests {
     }
 
     #[test]
+    fn isolated_arabic_ordinals_are_rewrite_findings_but_dialogue_and_actions_are_not() {
+        let findings = ordinal_residue_findings("第2次。\n\n第１２回。");
+        let quotes = findings.iter().map(|finding| finding["quote"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(quotes, ["第2次。", "第１２回。"]);
+        assert!(ordinal_residue_findings("“第2次。”\n\n他第２次推开门。").is_empty());
+    }
+
+    #[test]
     fn batch37_three_simile_endings_make_a_template() {
         let prior = vec![
             "他推开门。\n\n门外没有人，像有人替他把门关好了。".to_string(),
@@ -7421,7 +7685,35 @@ mod tests {
         let body = format!("本章开头。{copied}门在身后合上。");
         let span = copied_prior_span(&history, &body).expect("long copy is found");
         assert!(span.contains("沈砚把底片放回牛皮纸袋"));
-        assert_eq!(copied_span_findings(&history, &body).len(), 1);
+        let findings = copied_span_findings(&history, &body);
+        assert!(!findings.is_empty());
+        assert!(findings.iter().all(|finding| finding["quote"]
+            .as_str()
+            .is_some_and(|quote| body.contains(quote))));
+    }
+
+    #[test]
+    fn p105_p1_06_long_copied_passage_is_split_into_rewritable_findings() {
+        let first = "指头碰到塑料壳，没实感，像隔着层水。他往里按了按，指头尖陷进去半截，绿灯闪了一下，灭了。";
+        let second = "他把整只手按上去。面板内部的线路隔着一层壳传来微弱的麻意，他再往里探，碰着某个凸起的小部件，往下一压。铁门后头咔嗒一声，锁舌缩回去了。";
+        let third = "许棠把门推开一条缝，里头黑得看不见底。“你手还能这样用。”“就这一会儿。”林屿把手抽回来，掌心里那层虚白退了一点，手又有了重量。";
+        let copied = format!("{first}\n\n{second}\n\n{third}");
+        assert!(copied.chars().count() >= 160);
+        let history = vec![format!("前章。{copied}后文。")];
+        let body = format!("开头。{copied}结尾。");
+        let findings = copied_span_findings(&history, &body);
+        assert!(findings.len() >= 2, "long copy must be split, got {}", findings.len());
+        for finding in &findings {
+            let quote = finding["quote"].as_str().expect("quote");
+            assert!(quote.chars().count() <= 160, "chunk too long: {}", quote.chars().count());
+            assert!(body.contains(quote));
+            assert_eq!(finding["code"], "copied_passage");
+        }
+        let joined = findings
+            .iter()
+            .filter_map(|finding| finding["quote"].as_str())
+            .collect::<String>();
+        assert!(joined.contains(first) && joined.contains(second) && joined.contains(third));
     }
 
     #[test]
@@ -7459,6 +7751,33 @@ mod tests {
         let items = salvaged["narrativeIssues"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|item| item.get("hardEvidence").is_none()));
+    }
+
+    #[test]
+    fn write04_an_incomplete_item_is_dropped_while_a_valid_finding_survives() {
+        let good = json!({
+            "sentence":44,"chapter":4,"priorSentence":60,
+            "currentQuote":"他把金属片搁在桌面上","priorQuote":"她把金属片推过桌面",
+            "kind":"STATE_CONFLICT","reason":"金属片的位置与前章冲突",
+            "hardEvidence":{
+                "relation":"INCOMPATIBLE_STATES",
+                "priorOutcome":"金属片在桌面上","currentOutcome":"他把金属片收进口袋"
+            }
+        });
+        let unfinished = json!({
+            "sentence":9,"chapter":5,"priorSentence":40,
+            "currentQuote":"他掀起那张金属片",
+            "hardEvidence":null
+        });
+        let raw = json!({
+            "contradictions":[],"catchphrases":[],
+            "narrativeIssues":[good, unfinished]
+        });
+        assert!(crate::model_output::check("CHECK_CONTINUITY", &raw).is_err());
+        let salvaged = salvage_continuity_payload("CHECK_CONTINUITY", &raw).expect("salvaged");
+        let items = salvaged["narrativeIssues"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["sentence"], json!(44));
     }
 
     #[test]
@@ -7530,6 +7849,70 @@ mod tests {
     }
 
     #[test]
+    fn batch73_text_integrity_flags_dangling_openers_unpaired_quotes_and_repeats() {
+        let dangling = text_integrity_findings("他打开表盖，内壁刻着一行小字，笔画新得发亮：");
+        assert_eq!(dangling[0]["code"], "dangling_opener");
+        assert!(text_integrity_findings("他说：“走吧。”").is_empty());
+        let unpaired = text_integrity_findings("他说：“走吧。他转身出门。");
+        assert!(unpaired
+            .iter()
+            .any(|finding| finding["code"] == "unpaired_quote"));
+        let repeated =
+            text_integrity_findings("他伸手把门推开，走进雨里。\n\n他伸手把门推开，走进雨里。");
+        assert!(repeated
+            .iter()
+            .any(|finding| finding["code"] == "repeated_paragraph"));
+        assert!(text_integrity_findings("他把门推开，走进雨里。\n\n雨点砸在伞面上。").is_empty());
+    }
+
+    #[test]
+    fn batch73_a_reveal_sentence_is_not_replaced_wholesale() {
+        let body =
+            "他打开表盖。蚀刻的数字旁边多了一行小字，笔画新得发亮：\n\n你听见的，是她正在被删除的现在。";
+        let chars = body.chars().count();
+        let quote = "你听见的，是她正在被删除的现在。".chars().count();
+        let (start, end) = (chars - quote, chars);
+        assert!(reveal_lost(
+            body,
+            start,
+            end,
+            "沈砚盯着那行字，一个字一个字读过去，读到“删除”时表针顿了一下。"
+        ));
+        assert!(!reveal_lost(
+            body,
+            start,
+            end,
+            "你听见的，是她正在被删掉的现在。"
+        ));
+        let dialogue = "他低声说：“明天别来。”";
+        let opening = "他低声说：“".chars().count();
+        assert!(reveal_lost(
+            dialogue,
+            opening,
+            dialogue.chars().count(),
+            "“"
+        ));
+        assert!(!reveal_lost(
+            dialogue,
+            opening,
+            dialogue.chars().count(),
+            "明天别来。”"
+        ));
+        // Batch 74: a passage carrying its own opener is replaced whole, so
+        // no opener is left behind; a repeated disclosure may become a
+        // retelling instead of being said again.
+        let whole = "他打开表盖，内壁刻着一行小字：你听见的，是她正在被删除的现在。";
+        let carried = "内壁刻着一行小字：你听见的，是她正在被删除的现在。".chars().count();
+        let (start, end) = (whole.chars().count() - carried, whole.chars().count());
+        assert!(!reveal_lost(
+            whole,
+            start,
+            end,
+            "他打开表盖，内壁刻着一行字，字迹被磨花了。"
+        ));
+    }
+
+    #[test]
     fn batch14_a_countdown_must_end_at_the_deadline() {
         let plan = json!({"craft":{}});
         let body = "7:03。倒计时浮窗跳着03:59:47。凌晨四点，批量覆盖。";
@@ -7541,6 +7924,13 @@ mod tests {
         assert!(!number_time_findings("", &plan, consistent)
             .iter()
             .any(|finding| finding["code"] == "countdown_deadline_mismatch"));
+    }
+
+    #[test]
+    fn p105_action_repetition_counts_are_not_treated_as_fixed_facts() {
+        let prior = ["许棠看了两遍，把纸折好。".to_owned()];
+        assert!(established_count_findings(&prior, "许棠盯着那行字看了一遍。").is_empty());
+        assert!(!established_count_findings(&["她默念八个字。".to_owned()], "她默念十个字。").is_empty());
     }
 
     #[test]
@@ -7845,6 +8235,38 @@ mod tests {
         assert!(findings
             .iter()
             .all(|finding| finding["code"] != "plan_change_unfulfilled"));
+    }
+
+    #[test]
+    fn batch74_a_landmark_action_must_appear_word_for_word() {
+        let plan = json!({"craft":{
+            "landmarks":[{"scene":1,"action":"把货单拍在老董面前的秤台上"}],
+            "scenes":[{"events":["林满在码头和老董为少了两箱货争起来"]}],
+            "situationChange":{"after":"被彭三的人盯上"},
+            "spine":{"change":"调包货单被当众揭开"}
+        }});
+        let done = "林满没有争辩，把货单拍在老董面前的秤台上，秤盘弹了一下。";
+        let findings = planned_scene_findings(&plan, done);
+        assert!(findings.is_empty(), "{findings:?}");
+        // Punctuation between the actions does not break the match.
+        let punctuated = "林满把货单拍在老董面前的秤台上。老董没伸手。";
+        let findings = planned_scene_findings(&plan, punctuated);
+        assert!(findings.is_empty(), "{findings:?}");
+        // A paraphrase is not the planned action, even when the event lands.
+        let paraphrased = "林满把货单摔到老董面前，秤盘弹了一下。";
+        let findings = planned_scene_findings(&plan, paraphrased);
+        assert!(
+            findings.iter().any(|finding| {
+                finding["code"] == "plan_scene_unfulfilled"
+                    && finding["quote"] == "把货单拍在老董面前的秤台上"
+            }),
+            "{findings:?}"
+        );
+        // With landmarks the ending situation rides on the last one, so the
+        // plan's own wording is not checked a second time.
+        assert!(findings
+            .iter()
+            .all(|finding| finding["code"] != "plan_outcome_unfulfilled"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { buildReaderRevisionCommands, isReaderProposalOnlySource, readerHistoryStatusLabel, readerProposalStatusLabel } from '../../src/ui/flows/readerRevision'
+import { buildReaderForwardCommand, buildReaderRevisionCommands, isReaderProposalOnlySource, readerHistoryStatusLabel, readerProposalStatusLabel } from '../../src/ui/flows/readerRevision'
 
 const root = resolve(import.meta.dirname, '../..')
 const read = (relative: string) => readFileSync(resolve(root, relative), 'utf8')
@@ -28,7 +28,7 @@ describe('B2 Reader capability truth', () => {
     expect(history).toMatch(/historyEntryStatusClass\(entry\)/)
   })
 
-  it('creates a formal ChangeRequest and impact preflight for Reader feedback', () => {
+  it('creates a formal ChangeRequest and rewrites the chapter from the same note', () => {
     const commands = buildReaderRevisionCommands({
       projectId: 'project:one',
       chapterId: 'chap:one',
@@ -48,23 +48,65 @@ describe('B2 Reader capability truth', () => {
         sourceRefs: ['chap:one'],
         requestedChange: {
           description: '主角更主动',
-          source: 'MANUSCRIPT_READER',
+          source: 'MANUSCRIPT_READER_REWRITE',
           targetChapter: { chapterId: 'chap:one', chapterNumber: 7, title: '雨夜' },
         },
       },
     })
+    // The formal Change flow still precedes the rewrite.
     expect(commands.impact).toEqual({
       type: 'impact_preflight',
       projectId: 'project:one',
       payload: { changeRequestId: commands.changeRequestId },
     })
+    // The same note drives the chapter's next prose version.
+    expect(commands.revision).toEqual({
+      type: 'production_start',
+      projectId: 'project:one',
+      payload: {
+        chapterId: 'chap:one',
+        entityIds: [],
+        references: [],
+        revision: { instruction: '主角更主动', changeRequestId: commands.changeRequestId },
+      },
+    })
 
     const reader = read('src/ui/pages/ManuscriptReader.vue')
     const history = read('src/ui/pages/HistoryCenter.vue')
     expect(reader).toMatch(/buildReaderRevisionCommands/)
+    expect(reader).toMatch(/runCommand\('reader-revision', commands\.revision\)/)
+    expect(reader).toMatch(/按修订意见重写本章/)
     expect(reader).not.toMatch(/chapter_revision_request|type:\s*['"]export_create['"]|reader-export/)
     expect(reader).toMatch(/name:\s*['"]history['"]/)
     expect(history).toMatch(/queryChangeRequest/)
+  })
+
+  // Owner decision 2026-12-11: the same note can mean "rewrite this chapter"
+  // or "only the chapters still to be written".
+  it('sends a forward-only note as a writing requirement, without touching the text', () => {
+    const command = buildReaderForwardCommand({
+      projectId: 'project:one',
+      chapterId: 'chap:one',
+      chapterNumber: 7,
+      chapterTitle: '雨夜',
+      feedback: '  后面别再用巧合解围  ',
+    })
+    expect(command).toEqual({
+      type: 'memory_correction_add',
+      projectId: 'project:one',
+      payload: { content: '后面别再用巧合解围' },
+    })
+    expect(() => buildReaderForwardCommand({
+      projectId: 'project:one',
+      chapterId: 'chap:one',
+      chapterNumber: 7,
+      chapterTitle: '雨夜',
+      feedback: '   ',
+    })).toThrow()
+
+    const reader = read('src/ui/pages/ManuscriptReader.vue')
+    expect(reader).toMatch(/只影响后面/)
+    expect(reader).toMatch(/buildReaderForwardCommand/)
   })
 
   it('loads formal export capability and requires backend receipt for success', () => {

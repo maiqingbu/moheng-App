@@ -41,6 +41,20 @@ describe('B11 项目助手中文展示层', () => {
     expect(view.evidence).toEqual([])
   })
 
+  it('should show the volume workspace next step when close evidence is unavailable', () => {
+    const view = presentAssistantSession({
+      finding: {
+        diagnosisType: 'VOLUME_CLOSE',
+        claim: '当前卷还缺少有效的关闭依据，请先在卷工作区重新读取。',
+        supportStatus: 'INSUFFICIENT',
+      },
+      calls: [],
+      evidenceLedger: [],
+    } as never)
+    expect(view.answer).toBe('当前卷还缺少有效的关闭依据，请先在卷工作区重新读取。')
+    expect(view.status).toBe('insufficient')
+  })
+
   it('should remove internal codes, JSON, paths, and AI boilerplate from dynamic text', () => {
     const clean = sanitizeAssistantText('作为 AI，根据你提供的上下文，PLAN_STALE /src-tauri/src/commands.rs {"sourceRefs":[]}')
     expect(clean).not.toMatch(/作为 AI|根据你提供的上下文|PLAN_STALE|src-tauri|sourceRefs|\{/) 

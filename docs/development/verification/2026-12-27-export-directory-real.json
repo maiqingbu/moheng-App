@@ -1,0 +1,88 @@
+{
+  "recordedAt": "2026-12-27",
+  "environment": {
+    "platform": "macOS",
+    "app": "src-tauri/target/debug/ai-novel-production-system (features=e2e-webdriver, 含 tauri-plugin-dialog)",
+    "vite": "http://localhost:1450（运行中 dev server）",
+    "data": "隔离副本 /private/tmp/moheng-export-verify-20261227/data（复制默认数据目录，作品《吞名记》3 章 COMMITTED / 6,989 字）",
+    "modelCalls": 0,
+    "note": "未调用真实模型，无新增费用；原始默认数据目录未被修改。"
+  },
+  "exportFlow": {
+    "startedAt": "2026-12-26T20:44:42.049Z",
+    "dataDir": "/private/tmp/moheng-export-verify-20261227/data",
+    "defaultDir": "/Users/mac/Documents/墨衡导出",
+    "steps": [
+      {
+        "step": "first-export-modal",
+        "modalTitlePresent": true,
+        "firstModalPath": "/Users/mac/Documents/墨衡导出",
+        "firstHintPresent": true,
+        "everyTimeHintPresent": true
+      },
+      {
+        "step": "first-export-confirmed",
+        "firstReceiptPath": "/Users/mac/Documents/墨衡导出/export-f7f1d4334aa851baceb2a0a0620f5e3d7cf034441c75a185e484d4511b8d009c/book.txt",
+        "firstReceiptExists": true,
+        "firstReceiptSize": 21602,
+        "savedExportDirectory": "/Users/mac/Documents/墨衡导出"
+      },
+      {
+        "step": "second-export-modal",
+        "secondModalPath": "/Users/mac/Documents/墨衡导出",
+        "savedHintPresent": true,
+        "cancelClosed": true
+      },
+      {
+        "step": "repeat-export",
+        "ok": true
+      },
+      {
+        "step": "app-settings",
+        "settingsShownPath": "/Users/mac/Documents/墨衡导出"
+      },
+      {
+        "step": "project-settings",
+        "projectSettingsHasPath": false
+      }
+    ],
+    "status": "PASS",
+    "finishedAt": "2026-12-26T20:44:46.953Z",
+    "appOutputTail": "E2E WebDriver 已启用\n"
+  },
+  "pickerFlow": {
+    "startedAt": "2026-12-26T20:48:12.093Z",
+    "steps": [
+      {
+        "step": "settings-picker-custom-default",
+        "beforePath": "/private/tmp/moheng-export-verify-20261227/custom-export",
+        "afterPath": "/private/tmp/moheng-export-verify-20261227/custom-export",
+        "savedAfterChange": "/private/tmp/moheng-export-verify-20261227/custom-export"
+      },
+      {
+        "step": "reader-picker-other-folder-export",
+        "modalPath": "/private/tmp/moheng-export-verify-20261227/custom-export",
+        "receiptPath": "/private/tmp/moheng-export-verify-20261227/custom-export-2/export-a9f6030de27bcf07640b46b6f03cf3a53648825b2bcab0ad36f6afb8c559853e/book.txt",
+        "receiptExists": true,
+        "receiptSize": 21602,
+        "savedFinal": "/private/tmp/moheng-export-verify-20261227/custom-export-2"
+      },
+      {
+        "step": "app-settings-after-custom",
+        "finalShown": "/private/tmp/moheng-export-verify-20261227/custom-export-2"
+      }
+    ],
+    "status": "PASS",
+    "finishedAt": "2026-12-26T20:48:35.131Z"
+  },
+  "reopenReceipt": {
+    "steps": [
+      {
+        "step": "reopen-latest-receipt",
+        "receiptPath": "/private/tmp/moheng-export-verify-20261227/custom-export-2/export-a9f6030de27bcf07640b46b6f03cf3a53648825b2bcab0ad36f6afb8c559853e/book.txt",
+        "exists": true
+      }
+    ],
+    "status": "PASS"
+  }
+}

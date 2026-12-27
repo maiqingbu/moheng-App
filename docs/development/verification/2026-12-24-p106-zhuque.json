@@ -1,0 +1,141 @@
+{
+  "date": "2026-12-24",
+  "task": "P1-06 / WRITE-05 / R4-27 / R9-08",
+  "service": "https://matrix.tencent.com/ai-detect/",
+  "account": "负责人默认 Chrome 已登录账号；检测次数 20→15",
+  "baseline_2026_12_23": {
+    "old_ch10": {
+      "bytes": 5823,
+      "human_feature_percent": 0,
+      "suspected_ai_percent": 72.7,
+      "ai_feature_percent": 27.3,
+      "verdict": "未发现明显的人工创作特征"
+    },
+    "new_ch11_v1": {
+      "bytes": 7253,
+      "human_feature_percent": 0,
+      "suspected_ai_percent": 100,
+      "ai_feature_percent": 0,
+      "verdict": "未发现明显的人工创作特征"
+    }
+  },
+  "prompt_iterations": [
+    {
+      "round": "v2",
+      "file": "/private/tmp/moheng-zhuque-p106-ch26.txt",
+      "draft": {
+        "chapter": 26,
+        "artifact": "art:84471244fe0149272592d2a5",
+        "model": "deepseek-v4.1-flash",
+        "promptVersion": "P1-06 2026-12-24 revision",
+        "costBeforeCents": 1005,
+        "costAfterCents": 1027,
+        "jobStatus": "BLOCKED",
+        "review": "established_count_changed: 两个字 vs 三个字",
+        "file": "/private/tmp/moheng-zhuque-p106-ch26.txt",
+        "chars": 2493,
+        "bytes": 7059,
+        "sha256": "1675f862f3364eec1c1cc1b96a5f0258b88dbad88cbeda5729851b14e5317053"
+      },
+      "zhuque": {
+        "human_feature_percent": 32.65,
+        "suspected_ai_percent": 67.35,
+        "ai_feature_percent": 0,
+        "banner": "人工创作特征较弱",
+        "quota_after": 19
+      },
+      "bytes": 7059,
+      "sha256": "1675f862f3364eec1c1cc1b96a5f0258b88dbad88cbeda5729851b14e5317053"
+    },
+    {
+      "round": "v3",
+      "file": "/private/tmp/moheng-zhuque-p106-ch26b.txt",
+      "draft": {
+        "chapter": 26,
+        "final_artifact": "art:bf79a585c16dc535ce387663",
+        "word_count": 1865,
+        "cost_before": 1005,
+        "cost_after": 1034,
+        "prompt": "P1-06 v3 no-simile spoken narration",
+        "status": "COMMITTED",
+        "chars": 1961,
+        "sha256": "dbbf5b46fd886ad2cc3f9472b0832563b729926d2ed85fb7a876544059491ba2"
+      },
+      "zhuque": {
+        "human_feature_percent": 32.33,
+        "suspected_ai_percent": 67.67,
+        "ai_feature_percent": 0,
+        "banner": "人工创作特征较弱",
+        "quota_after": 18,
+        "recheck_quota_after": 16
+      },
+      "bytes": 5619,
+      "sha256": "dbbf5b46fd886ad2cc3f9472b0832563b729926d2ed85fb7a876544059491ba2"
+    },
+    {
+      "round": "v4",
+      "file": "/private/tmp/moheng-zhuque-p106-ch26c.txt",
+      "draft": {
+        "chapter": 26,
+        "final_artifact": "art:f9f35243ed66484eaa451646",
+        "word_count": 2281,
+        "cost_before": 1005,
+        "cost_after": 1041,
+        "prompt": "P1-06 v4 spoken narration with example/quotas",
+        "status": "COMMITTED",
+        "chars": 2401,
+        "sha256": "6cc694459180dbb1b06d7686d41de5ad2fcd8c50de0212411e64863e6447ae46"
+      },
+      "zhuque": {
+        "human_feature_percent": 0,
+        "suspected_ai_percent": 100,
+        "ai_feature_percent": 0,
+        "banner": "未发现明显的人工创作特征",
+        "quota_after": 17
+      },
+      "bytes": 6819,
+      "sha256": "6cc694459180dbb1b06d7686d41de5ad2fcd8c50de0212411e64863e6447ae46"
+    },
+    {
+      "round": "v5",
+      "file": "/private/tmp/moheng-zhuque-p106-ch26e.txt",
+      "draft": {
+        "chapter": 26,
+        "final_artifact": "art:60a9f71fbc67eba195b159d1",
+        "word_count": 2191,
+        "cost_before": 1005,
+        "cost_after": 1037,
+        "prompt": "P1-06 v5 short jagged spoken style, half-dialogue",
+        "status": "COMMITTED",
+        "chars": 2331,
+        "sha256": "a9cae89c8a13a58a85e54b0dd07baf8091a8030ade430297e626a2a0104a403b"
+      },
+      "zhuque": {
+        "human_feature_percent": 100,
+        "suspected_ai_percent": 0,
+        "ai_feature_percent": 0,
+        "banner": "人工创作特征显著",
+        "quota_after": 15,
+        "passed": true
+      },
+      "bytes": 6601,
+      "sha256": "a9cae89c8a13a58a85e54b0dd07baf8091a8030ade430297e626a2a0104a403b"
+    }
+  ],
+  "final_prompt": {
+    "id": "P1-06 v5",
+    "render_chars": 11396,
+    "sha256": "f7b4dbf32793970fcac07919b43ed0ece85baba16a92f42803c3ff06ee9dd744",
+    "summary": "口语化短句+半章对话+允许生活化跑题+口癖/自我纠正+禁比喻/套路动作/解释性结尾，并保持 11,400 字符预算内"
+  },
+  "cost": {
+    "today_test_spend_cents": 127,
+    "note": "P4 快照副本分别计价：22+29+8+36+32=127 分；主隔离作品原有 1734 分，真实累计约 1861 分（¥18.61/月预算¥20）",
+    "main_isolated_cents": 1734
+  },
+  "artifacts": {
+    "screenshot": "docs/development/verification/2026-12-24-p106-zhuque.png",
+    "final_draft": "/private/tmp/moheng-zhuque-p106-ch26e.txt"
+  },
+  "conclusion": "最终稿第26章（v5提示词）朱雀判为人工特征 100%、疑似AI 0%、AI特征 0%，页面提示“人工创作特征显著”，达到人工创作特征阈值；旧稿/新稿及全部迭代数值已留档。"
+}

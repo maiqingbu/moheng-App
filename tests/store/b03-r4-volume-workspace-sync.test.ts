@@ -43,7 +43,7 @@ const operation = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 })
 
-const mountWorkspace = (frames: Array<Record<string, unknown>>, options: { deferInitial?: boolean } = {}) => {
+const mountWorkspace = (frames: Array<Record<string, unknown>>, options: { deferInitial?: boolean, routeError?: string } = {}) => {
   const queried: Array<Record<string, unknown>> = []
   let pollIndex = 1
   let releaseInitial: ((value: Record<string, unknown>) => void) | undefined
@@ -59,7 +59,10 @@ const mountWorkspace = (frames: Array<Record<string, unknown>>, options: { defer
     runCommand: vi.fn(),
     loadPlanningRoute: vi.fn(async () => null),
     loadContinuity: vi.fn(async () => null),
-    loadVolumeLifecycle: vi.fn(async () => null),
+    loadVolumeLifecycle: vi.fn(async () => {
+      if (options.routeError) throw new Error(options.routeError)
+      return null
+    }),
     loadVolumeDetail: vi.fn(async (_volumeId: string, force = false) => {
       if (!force && options.deferInitial) {
         return await new Promise<Record<string, unknown>>(resolve => { releaseInitial = resolve })
@@ -91,6 +94,16 @@ describe('B03-R4 VolumeWorkspace runtime synchronization', () => {
   afterEach(() => {
     vi.useRealTimers()
     document.body.innerHTML = ''
+  })
+
+  it('directs the author to volume planning when the formal route is missing', async () => {
+    const mounted = mountWorkspace([projection(operation({ active: false }))], {
+      routeError: 'project command: VOLUME_INTENT_NOT_FOUND',
+    })
+    await settle()
+    expect(mounted.container.textContent).toContain('去分卷页建立卷目标')
+    expect(mounted.container.querySelector('[data-next-chapter-actions]')).toBeNull()
+    mounted.app.unmount()
   })
 
   it.each([

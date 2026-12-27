@@ -145,6 +145,12 @@ pub const PLANNER_MENU: &[MenuItem] = &[
         &[],
         &[],
     ),
+    item(
+        "query_work_memory",
+        "what this work remembers: established details about people, places and objects, details seen only once, and worn-out descriptions no longer recalled",
+        &[],
+        &[],
+    ),
 ];
 
 /// The ids the planner may name: the work's entities, chapters and volumes.
@@ -271,6 +277,76 @@ pub struct AnswerSentence {
     pub text: String,
     pub sources: Vec<String>,
     pub inferred: bool,
+}
+
+/// LATER-03: without a configured model, answer a memory question from the
+/// returned work-memory records themselves, citing the query call.
+pub fn memory_answer_from_result(
+    result: &Value,
+    call_id: &str,
+) -> Option<(Vec<AnswerSentence>, SupportStatus)> {
+    let memories = result.get("memories")?.as_array()?;
+    if memories.is_empty() {
+        return None;
+    }
+    let total = result
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(memories.len() as u64);
+    let label = |item: &Value| -> Option<String> {
+        let detail = item.get("detail")?.as_str()?.trim();
+        if detail.is_empty() {
+            return None;
+        }
+        let subject = item
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let chapter = item.get("chapter").and_then(Value::as_i64);
+        Some(match (subject.is_empty(), chapter) {
+            (false, Some(chapter)) => format!("{subject}（第{chapter}章）：{detail}"),
+            (false, None) => format!("{subject}：{detail}"),
+            (true, Some(chapter)) => format!("第{chapter}章：{detail}"),
+            (true, None) => detail.to_string(),
+        })
+    };
+    let established = memories
+        .iter()
+        .filter(|item| item.get("established").and_then(Value::as_bool) == Some(true))
+        .filter_map(label)
+        .take(5)
+        .collect::<Vec<_>>();
+    let staging = memories
+        .iter()
+        .filter(|item| item.get("established").and_then(Value::as_bool) != Some(true))
+        .filter_map(label)
+        .take(5)
+        .collect::<Vec<_>>();
+    let source = vec![call_id.to_string()];
+    let mut sentences = Vec::new();
+    if !established.is_empty() {
+        sentences.push(AnswerSentence {
+            text: format!("作品记忆里已经正式记住的内容有：{}。", established.join("；")),
+            sources: source.clone(),
+            inferred: false,
+        });
+    } else if !staging.is_empty() {
+        sentences.push(AnswerSentence {
+            text: format!("作品记忆里目前只有出现过一次的细节：{}。", staging.join("；")),
+            sources: source.clone(),
+            inferred: false,
+        });
+    }
+    let shown = established.len() + staging.len();
+    if total > shown as u64 && !sentences.is_empty() {
+        sentences.push(AnswerSentence {
+            text: format!("作品记忆目前共有 {total} 条记录，先列出其中 {shown} 条。"),
+            sources: source,
+            inferred: false,
+        });
+    }
+    (!sentences.is_empty()).then_some((sentences, SupportStatus::SUPPORTED))
 }
 
 /// The sentences of a composer reply `{"sentences":[{"text","sources","inferred"}]}`
@@ -803,4 +879,25 @@ mod tests {
         assert!(is_empty_result(&json!({"status":"INSUFFICIENT_DATA"})));
         assert!(!is_empty_result(&json!([{"id":1}])));
     }
+    #[test]
+    fn later03_memory_answer_is_built_from_records_and_empty_records_give_none() {
+        let result = json!({
+            "memories":[
+                {"chapter":2,"subject":"林屿","kind":"HABIT","detail":"进门先看表","established":true},
+                {"chapter":4,"subject":"许棠","kind":"APPEARANCE","detail":"左手缠着纱布","established":false}
+            ],
+            "total":7,
+            "truncated":true
+        });
+        let (sentences, status) =
+            memory_answer_from_result(&result, "call:memory").expect("有记录时必须给出确定性回答");
+        assert_eq!(status, SupportStatus::SUPPORTED);
+        assert!(sentences[0].text.contains("林屿（第2章）：进门先看表"));
+        assert!(sentences[0].text.contains("作品记忆里已经正式记住"));
+        assert_eq!(sentences[0].sources, vec!["call:memory"]);
+        assert!(sentences.iter().any(|item| item.text.contains("共有 7 条记录")));
+        assert!(memory_answer_from_result(&json!({"memories":[],"total":0}), "call:x").is_none());
+        assert!(memory_answer_from_result(&json!({"total":0}), "call:x").is_none());
+    }
+
 }

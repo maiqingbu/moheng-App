@@ -643,21 +643,29 @@ fn cost_factor(snapshot: &HealthSnapshot) -> HealthFactorResult {
         )
 }
 
-fn quality_score(sample: &QualitySample) -> Result<f64, ()> {
+fn quality_score(sample: &QualitySample) -> Result<(f64, String), ()> {
     let value = parse_json(&sample.quality_vector_json).ok_or(())?;
-    value
+    let score = value
         .get("qualityScore")
         .or_else(|| value.get("quality_score"))
         .and_then(Value::as_f64)
         .filter(|score| score.is_finite() && *score >= 0.0 && *score <= 100.0)
-        .ok_or(())
+        .ok_or(())?;
+    let version = value["qualityRuleVersion"].as_str().unwrap_or("chapter-quality.r1");
+    Ok((score, version.to_owned()))
 }
 
 fn quality_factor(snapshot: &HealthSnapshot) -> HealthFactorResult {
     let mut scores = Vec::new();
+    let mut current_rule = None;
     for sample in &snapshot.quality_samples {
         match quality_score(sample) {
-            Ok(score) => scores.push((score, sample)),
+            Ok((score, version)) => {
+                if current_rule.get_or_insert(version.clone()).as_str() != version.as_str() {
+                    break;
+                }
+                scores.push((score, sample));
+            }
             Err(()) => {
                 return HealthFactorResult::unavailable(
                     "QUALITY_DRIFT",
@@ -676,7 +684,7 @@ fn quality_factor(snapshot: &HealthSnapshot) -> HealthFactorResult {
         return HealthFactorResult::insufficient("QUALITY_DRIFT", "SOFT_ADVISORY", "创作中心")
             .with_copy(
                 "质量样本仍在积累",
-                "完成更多章节质量记录后再判断趋势。",
+                "积累足够的同口径章节质量记录后再判断趋势。",
                 "创作中心",
             );
     }

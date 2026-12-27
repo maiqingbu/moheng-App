@@ -31,6 +31,7 @@ pub struct RouteReplanRequest {
     pub evidence_refs: Vec<String>,
     pub expected_reality_digest: Option<String>,
     pub acknowledged_responsibility_refs: Vec<String>,
+    pub additional_chapters: i64,
     pub now: String,
 }
 
@@ -421,6 +422,9 @@ impl VolumeLifecycleOwner {
         if request.evidence_refs.is_empty() {
             return Err("REPLAN_EVIDENCE_REQUIRED".into());
         }
+        if !(0..=100).contains(&request.additional_chapters) {
+            return Err("VOLUME_EXTEND_RANGE_INVALID".into());
+        }
         for evidence_ref in &request.evidence_refs {
             if !VolumeLifecycleRepository::has_evidence_ref(
                 connection,
@@ -444,6 +448,7 @@ impl VolumeLifecycleOwner {
             "evidenceRefs": request.evidence_refs,
             "expectedRealityDigest": request.expected_reality_digest,
             "acknowledgedResponsibilityRefs": request.acknowledged_responsibility_refs,
+            "additionalChapters": request.additional_chapters,
         }))
         .map_err(|error| error.to_string())?;
         const DOMAIN: &str = "B09_VOLUME_ROUTE_REPLAN";
@@ -903,7 +908,11 @@ fn derived_route_capacity(current: &Value, compiled: &Value) -> Value {
                 .and_then(Value::as_i64)
         })
         .unwrap_or(current_max);
-    let derived_max = current_max.min(remaining.saturating_add(1).max(1)).max(1);
+    // P1-05: replanning must not shrink the volume's total chapter budget.
+    // The old formula reduced maxChapters to `remaining + 1`, which is below
+    // the chapters already committed and left the author unable to continue.
+    let _ = remaining;
+    let derived_max = current_max.max(1);
     let derived_preferred = current_preferred.min(derived_max).max(1);
     let derived_min = current_min.min(derived_preferred).max(1);
     json!({
@@ -925,6 +934,52 @@ fn route_semantics_equal(left: &Value, right: &Value) -> bool {
         object.remove("routeInvariants");
     }
     left == right
+}
+
+/// P1-05: replanning keeps the author's closing conditions focused on the
+/// required and climax work. Satisfied conditions drop out, optional side
+/// tasks never become closing requirements, and only newly synthesized
+/// replan tasks get a fresh closing condition.
+fn derive_exit_conditions(
+    previous: &[Value],
+    tasks: &[Value],
+    compiled: &Value,
+) -> Vec<Value> {
+    let mut exit_conditions = previous
+        .iter()
+        .filter(|condition| {
+            if condition.get("kind").and_then(Value::as_str) != Some("TASK_SATISFIED") {
+                return true;
+            }
+            let Some(task_id) = condition.get("value").and_then(Value::as_str) else {
+                return true;
+            };
+            if task_id.starts_with("task:optional:") {
+                return false;
+            }
+            compiled_task_status(compiled, task_id) != "SATISFIED"
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut exit_task_ids = exit_conditions
+        .iter()
+        .filter_map(|condition| {
+            (condition.get("kind").and_then(Value::as_str) == Some("TASK_SATISFIED"))
+                .then(|| condition.get("value").and_then(Value::as_str))
+                .flatten()
+                .map(ToOwned::to_owned)
+        })
+        .collect::<BTreeSet<_>>();
+    for task in tasks {
+        let Some(task_id) = task.get("taskId").and_then(Value::as_str) else {
+            continue;
+        };
+        if task_id.starts_with("task:replan:") && !exit_task_ids.contains(task_id) {
+            exit_conditions.push(json!({"kind":"TASK_SATISFIED","value":task_id}));
+            exit_task_ids.insert(task_id.to_string());
+        }
+    }
+    exit_conditions
 }
 
 fn derive_route_candidate(compiled: &Value) -> Result<(Value, i64, bool), String> {
@@ -984,7 +1039,12 @@ fn derive_route_candidate(compiled: &Value) -> Result<(Value, i64, bool), String
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if compiled_task_status(compiled, &task_id) == "SATISFIED" {
+        let status = compiled_task_status(compiled, &task_id);
+        if status == "SATISFIED" {
+            // P1-05: keep finished tasks in the route. Dropping them broke
+            // later tasks that depend on them (the climax could no longer
+            // become ready) and made a reopened route lose its history.
+            tasks.push(task);
             continue;
         }
         let mut task = task;
@@ -1009,7 +1069,6 @@ fn derive_route_candidate(compiled: &Value) -> Result<(Value, i64, bool), String
             .and_then(Value::as_str)
             .unwrap_or("推进当前路线")
             .to_string();
-        let status = compiled_task_status(compiled, &task_id);
         let mut objective = original_objective;
         if status == "BLOCKED" && !objective.starts_with("解除阻塞后：") {
             objective = format!("解除阻塞后：{objective}");
@@ -1037,38 +1096,16 @@ fn derive_route_candidate(compiled: &Value) -> Result<(Value, i64, bool), String
         }
     }
     candidate["tasks"] = Value::Array(tasks.clone());
-    let mut exit_conditions = candidate
+    let previous_exit_conditions = candidate
         .get("requiredExitConditions")
         .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|condition| {
-            condition.get("kind").and_then(Value::as_str) != Some("TASK_SATISFIED")
-                || condition
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .is_none_or(|task_id| compiled_task_status(compiled, task_id) != "SATISFIED")
-        })
-        .collect::<Vec<_>>();
-    let exit_task_ids = exit_conditions
-        .iter()
-        .filter_map(|condition| {
-            (condition.get("kind").and_then(Value::as_str) == Some("TASK_SATISFIED"))
-                .then(|| condition.get("value").and_then(Value::as_str))
-                .flatten()
-                .map(ToOwned::to_owned)
-        })
-        .collect::<BTreeSet<_>>();
-    for task in &tasks {
-        let Some(task_id) = task.get("taskId").and_then(Value::as_str) else {
-            continue;
-        };
-        if !exit_task_ids.contains(task_id) {
-            exit_conditions.push(json!({"kind":"TASK_SATISFIED","value":task_id}));
-        }
-    }
-    candidate["requiredExitConditions"] = Value::Array(exit_conditions);
+        .unwrap_or_default();
+    candidate["requiredExitConditions"] = Value::Array(derive_exit_conditions(
+        &previous_exit_conditions,
+        &tasks,
+        compiled,
+    ));
     candidate["capacityBudget"] = derived_route_capacity(&candidate, compiled);
     candidate["routeVersion"] = json!(route_version);
     let mut invariants = candidate
@@ -1402,6 +1439,128 @@ fn persist_planning_state(
     .map_err(|error| error.to_string())
 }
 
+/// P1-05: the first volume's direction requires every seeded stage step to
+/// stay present in the volume route. Replanning drops finished tasks, so the
+/// finished stage tasks are restored (their satisfied state keeps them out of
+/// the remaining work) to keep the route aligned with the approved direction.
+fn restore_satisfied_direction_stage_tasks(
+    connection: &Connection,
+    project_id: &str,
+    volume_id: &str,
+    candidate: &mut Value,
+    compiled: &Value,
+) -> Result<bool, String> {
+    use crate::repositories::narrative::NarrativeRepository;
+    let mut known_tasks: Vec<Value> = compiled
+        .pointer("/compiledInput/currentRoute/payload/tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(route_ref) = compiled.pointer("/compiledInput/currentRoute/ref") {
+        let artifact_id = route_ref
+            .get("artifactId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let route_version = route_ref
+            .get("version")
+            .and_then(Value::as_i64)
+            .unwrap_or(1);
+        for version in (1..route_version).rev() {
+            let payload = NarrativeRepository::artifact_payload_at_version(
+                connection, artifact_id, version,
+            )
+            .map_err(|error| error.to_string())?;
+            if let Some(previous) = payload
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|route| route.get("tasks").and_then(Value::as_array).cloned())
+            {
+                for task in previous {
+                    let known = task
+                        .get("taskId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !known_tasks.iter().any(|item| item["taskId"] == known) {
+                        known_tasks.push(task);
+                    }
+                }
+            }
+        }
+    }
+    let mut tasks = candidate
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut restored = false;
+    // P1-05: a task that later tasks still depend on must stay in the route
+    // (an earlier replan dropped a satisfied book goal and left the climax
+    // permanently unready). Restore it from the previous route versions.
+    let mut index = 0;
+    while index < tasks.len() {
+        let dependencies: Vec<String> = tasks[index]
+            .get("dependsOnTaskIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        for dependency in dependencies {
+            if tasks.iter().any(|task| task["taskId"] == dependency.as_str()) {
+                continue;
+            }
+            if let Some(original) = known_tasks
+                .iter()
+                .find(|task| task["taskId"] == dependency.as_str())
+            {
+                tasks.push(original.clone());
+                restored = true;
+            }
+        }
+        index += 1;
+    }
+    let volume_one = NarrativeRepository::volume_number(connection, project_id, volume_id)
+        .map_err(|error| error.to_string())?
+        == Some(1);
+    if volume_one {
+        if let Some(book) = crate::repositories::project_entry::canonical_head(
+            connection,
+            project_id,
+            "BookPlan",
+        )
+        .map_err(|error| error.to_string())?
+        .map(|head| head.payload)
+        .filter(|payload| payload["planningMaturity"] == "APPROVED")
+        {
+            if let Some(seed) = crate::planning::volume_seeds(&book, 1).find(|seed| {
+                seed.get("stages")
+                    .and_then(Value::as_array)
+                    .is_some_and(|stages| !stages.is_empty())
+            }) {
+                for stage in seed["stages"].as_array().into_iter().flatten() {
+                    for step in stage["steps"].as_array().into_iter().flatten() {
+                        let Some(step_id) = step["id"].as_str() else {
+                            continue;
+                        };
+                        let task_id = crate::planning::stage_task_id(volume_id, step_id);
+                        if tasks.iter().any(|task| task["taskId"] == task_id) {
+                            continue;
+                        }
+                        if let Some(original) =
+                            known_tasks.iter().find(|task| task["taskId"] == task_id)
+                        {
+                            tasks.push(original.clone());
+                            restored = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidate["tasks"] = Value::Array(tasks);
+    Ok(restored)
+}
+
 fn apply_route_replan(
     connection: &Connection,
     request: &RouteReplanRequest,
@@ -1409,7 +1568,71 @@ fn apply_route_replan(
 ) -> Result<Value, String> {
     const DOMAIN: &str = "B09_VOLUME_ROUTE_REPLAN";
     let compiled = compile_route_replan_input(connection, request)?;
-    let (candidate, route_version, substantive_change) = derive_route_candidate(&compiled)?;
+    let (mut candidate, route_version, mut substantive_change) =
+        derive_route_candidate(&compiled)?;
+    if restore_satisfied_direction_stage_tasks(
+        connection,
+        &request.project_id,
+        &request.volume_id,
+        &mut candidate,
+        &compiled,
+    )? {
+        substantive_change = true;
+        if let Some(invariants) = candidate
+            .get_mut("routeInvariants")
+            .and_then(Value::as_array_mut)
+        {
+            let marker = "B09_REPLAN_DIRECTION_STAGE_TASKS_RESTORED";
+            if !invariants.iter().any(|item| item.as_str() == Some(marker)) {
+                invariants.push(json!(marker));
+            }
+        }
+        planning::validate_volume_route(&candidate)?;
+    }
+    if request.additional_chapters > 0 {
+        let metadata = VolumeLifecycleRepository::volume_metadata(
+            connection,
+            &request.project_id,
+            &request.volume_id,
+        )
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "VOLUME_NOT_FOUND".to_string())?;
+        let new_chapter_end = metadata.chapter_end + request.additional_chapters;
+        if let Some(next_start) = VolumeLifecycleRepository::next_volume_chapter_start(
+            connection,
+            &request.project_id,
+            metadata.volume_no,
+        )
+        .map_err(|error| error.to_string())?
+        {
+            if new_chapter_end >= next_start {
+                return Err("VOLUME_EXTEND_RANGE_CONFLICT".into());
+            }
+        }
+        let previous_max = compiled
+            .pointer("/compiledInput/currentRoute/payload/capacityBudget/maxChapters")
+            .and_then(Value::as_i64)
+            .unwrap_or(metadata.chapter_end - metadata.chapter_start + 1);
+        let new_max = previous_max + request.additional_chapters;
+        candidate["capacityBudget"] = json!({
+            "minChapters": 1,
+            "preferredChapters": new_max,
+            "maxChapters": new_max,
+        });
+        if let Some(invariants) = candidate
+            .get_mut("routeInvariants")
+            .and_then(Value::as_array_mut)
+        {
+            let marker = format!(
+                "B09_REPLAN_AUTHOR_EXTENDED_CAPACITY:+{}",
+                request.additional_chapters
+            );
+            if !invariants.iter().any(|item| item.as_str() == Some(marker.as_str())) {
+                invariants.push(json!(marker));
+            }
+        }
+        substantive_change = true;
+    }
     let previous_ref: ArtifactRef = serde_json::from_value(
         compiled
             .get("previousRoute")
@@ -1505,6 +1728,14 @@ fn apply_route_replan(
                 request.expected_revision,
                 &input_refs.to_string(),
                 &receipt.receipt_id,
+                &request.now,
+            )
+            .map_err(|error| crate::commit::CommitError::ProjectCommandApply(error.to_string()))?;
+            VolumeLifecycleRepository::extend_volume_chapter_end(
+                connection,
+                &request.project_id,
+                &request.volume_id,
+                request.additional_chapters,
                 &request.now,
             )
             .map_err(|error| crate::commit::CommitError::ProjectCommandApply(error.to_string()))?;
@@ -2624,5 +2855,53 @@ fn artifact_ref(artifact: &ArtifactEnvelope) -> ArtifactRef {
         artifact_id: artifact.artifact_id.clone(),
         version: artifact.version,
         payload_hash: artifact.payload_hash.clone(),
+    }
+}
+
+
+#[cfg(test)]
+mod p105_route_derivation_tests {
+    use super::derive_exit_conditions;
+    use serde_json::json;
+
+    #[test]
+    fn p105_derived_exit_conditions_drop_optional_and_keep_required() {
+        let compiled = json!({"compiledInput": {"actualReality": {"taskReality": [
+            {"taskId": "task:required:goal:book:1", "status": "ACTIVE"},
+            {"taskId": "task:climax:mystery:book:1", "status": "NOT_STARTED"},
+            {"taskId": "task:optional:relation:book:1", "status": "ACTIVE"}
+        ]}}});
+        let previous = vec![
+            json!({"kind":"TASK_SATISFIED","value":"task:required:goal:book:1"}),
+            json!({"kind":"TASK_SATISFIED","value":"task:climax:mystery:book:1"}),
+            json!({"kind":"TASK_SATISFIED","value":"task:optional:relation:book:1"}),
+        ];
+        let tasks = vec![
+            json!({"taskId":"task:required:goal:book:1","class":"REQUIRED"}),
+            json!({"taskId":"task:climax:mystery:book:1","class":"CLIMAX"}),
+            json!({"taskId":"task:optional:relation:book:1","class":"OPTIONAL"}),
+        ];
+        let conditions = derive_exit_conditions(&previous, &tasks, &compiled);
+        assert_eq!(conditions.len(), 2);
+        assert!(conditions
+            .iter()
+            .all(|condition| !condition["value"].as_str().unwrap().starts_with("task:optional:")));
+        assert!(conditions
+            .iter()
+            .any(|condition| condition["value"] == "task:climax:mystery:book:1"));
+    }
+
+    #[test]
+    fn p105_derived_exit_conditions_add_only_replan_tasks_and_drop_satisfied() {
+        let compiled = json!({"compiledInput": {"actualReality": {"taskReality": [
+            {"taskId":"task:required:old","status":"SATISFIED"}
+        ]}}});
+        let previous = vec![json!({"kind":"TASK_SATISFIED","value":"task:required:old"})];
+        let tasks = vec![json!({"taskId":"task:replan:goal:book:1","class":"REQUIRED"})];
+        let conditions = derive_exit_conditions(&previous, &tasks, &compiled);
+        assert_eq!(
+            conditions,
+            vec![json!({"kind":"TASK_SATISFIED","value":"task:replan:goal:book:1"})]
+        );
     }
 }

@@ -10,7 +10,7 @@ use crate::commit::CommitService;
 use crate::creative_skills::{build_method_guidance, SkillBundleLoader, SkillSelectionRequest};
 use crate::generated::types::{ArtifactEnvelope, ArtifactRef, CommitBundle, CommitReceipt};
 use crate::hash::sha256_canonical;
-use crate::production::{execute_production_model, ProductionModelGateway};
+use crate::production::{execute_production_model_with_profile_once, ProductionModelGateway};
 use crate::project_db::connection::open_connection;
 use crate::project_db::paths::AppPaths;
 use crate::project_db::ProjectManager;
@@ -47,7 +47,7 @@ const EVALUATION_STEPS: &[(&str, &str)] = &[
     ("READ_OPENING_CANON", "读取三章事实"),
     ("SUMMARIZE_OPENING", "汇总开篇状态"),
     ("EVALUATE_SIGNING", "按规则评估签约"),
-    ("COMMIT_RECEIPT", "提交正式签约回执"),
+    ("COMMIT_RECEIPT", "提交正式签约结果"),
 ];
 
 const SOURCE_KINDS: &[(&str, &str)] = &[
@@ -80,6 +80,23 @@ struct OriginalityCorpus {
     bodies: Vec<(String, String)>,
     digest: String,
     complete: bool,
+    // 2026-12-27 S0-B (A-04): which project (or catalog/current project) could
+    // not be read and with which code. Never leave an incomplete corpus as a
+    // silent false.
+    failures: Vec<Value>,
+}
+
+fn corpus_failure_code(error: &crate::project_db::ManagerError) -> &'static str {
+    use crate::project_db::ManagerError;
+    match error {
+        ManagerError::PathOutsideRoot => "PATH_OUTSIDE_ROOT",
+        ManagerError::ProjectNotFound => "PROJECT_NOT_FOUND",
+        ManagerError::InvalidProjectId => "INVALID_PROJECT_ID",
+        ManagerError::ProjectBusy | ManagerError::AlreadyOpen => "PROJECT_BUSY",
+        ManagerError::ProjectCommand(_) => "PROJECT_READ_FAILED",
+        ManagerError::Database(_) => "PROJECT_DB_UNREADABLE",
+        _ => "PROJECT_UNREADABLE",
+    }
 }
 
 struct SigningEvaluationContext<'a> {
@@ -500,6 +517,49 @@ fn model_results(
         .collect()
 }
 
+fn signing_continuity_gap(item: &Value) -> Option<(i64, i64, i64)> {
+    if !matches!(item["itemId"].as_str(), Some("R2-3" | "E3-3"))
+        || item["result"] != "FAIL"
+    {
+        return None;
+    }
+    let [first, last] = item["evidence"].as_array()?.as_slice() else {
+        return None;
+    };
+    let chapter = first["chapterNo"].as_i64()?;
+    if last["chapterNo"].as_i64()? != chapter {
+        return None;
+    }
+    let (earlier, later) = if first["rangeStart"].as_i64()? <= last["rangeStart"].as_i64()? {
+        (first, last)
+    } else {
+        (last, first)
+    };
+    let start = earlier["rangeEnd"].as_i64()?;
+    let end = later["rangeStart"].as_i64()?;
+    (start < end).then_some((chapter, start, end))
+}
+
+fn signing_pass_cites_transition(previous: &Value, current: &Value) -> bool {
+    let Some((chapter, start, end)) = signing_continuity_gap(previous) else {
+        return false;
+    };
+    current["result"] == "PASS"
+        && current["evidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|evidence| {
+                evidence["chapterNo"].as_i64() == Some(chapter)
+                    && evidence["rangeStart"]
+                        .as_i64()
+                        .is_some_and(|position| position >= start)
+                    && evidence["rangeEnd"]
+                        .as_i64()
+                        .is_some_and(|position| position <= end)
+            })
+}
+
 fn chapter_input(
     connection: &Connection,
     project_id: &str,
@@ -551,6 +611,7 @@ fn read_originality_corpus(
 ) -> OriginalityCorpus {
     let mut bodies = Vec::new();
     let mut project_final_heads = Vec::new();
+    let mut failures = Vec::new();
     let mut complete = true;
     let mut found_current = false;
     match open_connection(&paths.catalog_db(), true)
@@ -571,7 +632,13 @@ fn read_originality_corpus(
                         10_000,
                     ) {
                         Ok((refs, truncated)) => {
-                            complete &= !truncated;
+                            if truncated {
+                                complete = false;
+                                failures.push(json!({
+                                    "projectId":project_id,"scope":"current",
+                                    "errorCode":"FINAL_HEADS_TRUNCATED"
+                                }));
+                            }
                             project_final_heads
                                 .push(json!({"projectId":project_id,"finalChapterRefs":refs}));
                             match NarrativeRepository::canonical_final_bodies(
@@ -580,13 +647,31 @@ fn read_originality_corpus(
                                 10_000,
                             ) {
                                 Ok((items, truncated)) => {
-                                    complete &= !truncated;
+                                    if truncated {
+                                        complete = false;
+                                        failures.push(json!({
+                                            "projectId":project_id,"scope":"current",
+                                            "errorCode":"FINAL_BODIES_TRUNCATED"
+                                        }));
+                                    }
                                     bodies.extend(items);
                                 }
-                                Err(_) => complete = false,
+                                Err(_) => {
+                                    complete = false;
+                                    failures.push(json!({
+                                        "projectId":project_id,"scope":"current",
+                                        "errorCode":"CURRENT_FINAL_BODIES_UNREADABLE"
+                                    }));
+                                }
                             }
                         }
-                        Err(_) => complete = false,
+                        Err(_) => {
+                            complete = false;
+                            failures.push(json!({
+                                "projectId":project_id,"scope":"current",
+                                "errorCode":"CURRENT_FINAL_HEADS_UNREADABLE"
+                            }));
+                        }
                     }
                     continue;
                 }
@@ -610,31 +695,67 @@ fn read_originality_corpus(
                     Ok((refs, truncated, bodies))
                 }) {
                     Ok((refs, ref_truncated, (items, body_truncated))) => {
-                        complete &= !ref_truncated && !body_truncated;
+                        if ref_truncated || body_truncated {
+                            complete = false;
+                            failures.push(json!({
+                                "projectId":project.project_id,"scope":"other",
+                                "errorCode":if ref_truncated {
+                                    "FINAL_HEADS_TRUNCATED"
+                                } else {
+                                    "FINAL_BODIES_TRUNCATED"
+                                }
+                            }));
+                        }
                         project_final_heads
                             .push(json!({"projectId":project.project_id,"finalChapterRefs":refs}));
                         bodies.extend(items);
                     }
-                    Err(_) => complete = false,
+                    Err(error) => {
+                        complete = false;
+                        failures.push(json!({
+                            "projectId":project.project_id,"scope":"other",
+                            "errorCode":corpus_failure_code(&error)
+                        }));
+                    }
                 }
             }
         }
-        Err(_) => complete = false,
+        Err(_) => {
+            complete = false;
+            failures.push(json!({
+                "projectId":Value::Null,"scope":"catalog","errorCode":"CATALOG_UNREADABLE"
+            }));
+        }
+    }
+    if !found_current {
+        complete = false;
+        failures.push(json!({
+            "projectId":project_id,"scope":"current","errorCode":"CURRENT_PROJECT_NOT_REGISTERED"
+        }));
     }
     complete &= found_current;
     project_final_heads
         .sort_by(|left, right| left["projectId"].as_str().cmp(&right["projectId"].as_str()));
     bodies.sort_by(|left, right| left.0.cmp(&right.0));
+    failures.sort_by(|left, right| {
+        (left["scope"].as_str(), left["projectId"].as_str(), left["errorCode"].as_str()).cmp(&(
+            right["scope"].as_str(),
+            right["projectId"].as_str(),
+            right["errorCode"].as_str(),
+        ))
+    });
     let digest = sha256_canonical(&json!({
         "projectId":project_id,
         "canonicalFinalChapterHeads":project_final_heads,
-        "complete":complete
+        "complete":complete,
+        "failures":failures
     }))
     .unwrap_or_default();
     OriginalityCorpus {
         bodies,
         digest,
         complete,
+        failures,
     }
 }
 
@@ -800,6 +921,51 @@ fn deterministic_results(
         .unwrap_or_default();
     let repeated_phrases = repeated_phrase_count(chapters);
     let originality_duplicate = has_duplicate_long_span(chapters, corpus);
+    let current_corpus_unreadable = corpus.failures.iter().any(|failure| {
+        matches!(failure["scope"].as_str(), Some("current") | Some("catalog"))
+    });
+    let corpus_incomplete_reason = if corpus.complete {
+        String::new()
+    } else {
+        let other_failures = corpus
+            .failures
+            .iter()
+            .filter(|failure| failure["scope"] == "other")
+            .collect::<Vec<_>>();
+        if current_corpus_unreadable {
+            let codes = corpus
+                .failures
+                .iter()
+                .filter(|failure| {
+                    matches!(failure["scope"].as_str(), Some("current") | Some("catalog"))
+                })
+                .filter_map(|failure| failure["errorCode"].as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join("/");
+            format!(
+                "当前作品或作品目录的已提交正文读取不完整（{codes}），不能证明没有大段重复；请检查本作品的数据目录是否可读。"
+            )
+        } else if !other_failures.is_empty() {
+            let details = other_failures
+                .iter()
+                .map(|failure| {
+                    format!(
+                        "{}:{}",
+                        failure["projectId"].as_str().unwrap_or("未知作品"),
+                        failure["errorCode"].as_str().unwrap_or("PROJECT_UNREADABLE")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("、");
+            format!(
+                "其他作品的已提交正文未完全读取（{details}），不能证明没有大段重复；请在作品库核对这些作品的数据目录是否已迁移或缺失。"
+            )
+        } else {
+            "原创性语料读取不完整，不能证明没有大段重复。".to_string()
+        }
+    };
     vec![
         status_result(
             "C0-3",
@@ -811,14 +977,16 @@ fn deterministic_results(
                 "PASS"
             },
             if !corpus.complete {
-                "原创性语料读取不完整，不能证明没有大段重复。"
+                corpus_incomplete_reason
             } else if originality_duplicate {
-                "与当前作品或其他作品的已提交正文存在至少 100 字连续重复。"
+                "与当前作品或其他作品的已提交正文存在至少 100 字连续重复。".to_string()
             } else {
-                "与可读取的已提交正文未发现至少 100 字连续重复。"
+                "与可读取的已提交正文未发现至少 100 字连续重复。".to_string()
             },
             json!({"corpusDigest":corpus.digest,"complete":corpus.complete,
-                "minimumDuplicateSpanChars":crate::chapter_craft::ORIGINALITY_SPAN_CHARS}),
+                "minimumDuplicateSpanChars":crate::chapter_craft::ORIGINALITY_SPAN_CHARS,
+                "currentProjectReadable":!current_corpus_unreadable,
+                "failures":corpus.failures}),
         ),
         status_result(
             "F1-1",
@@ -971,6 +1139,54 @@ fn platform_matrix(
             })
             .collect(),
     )
+}
+
+/// Deterministic AI-prose signal aligned with how detectors such as Zhuque
+/// report on a chapter: 人工特征 / 疑似AI / AI特征. It is computed from the
+/// text with `humanity.r1` (no model call), recorded beside the signing
+/// receipt, and never used as a pass/fail condition: the signing decision only
+/// answers whether the opening is ready to sign and fits a platform's reader
+/// positioning, not how the prose was produced.
+fn ai_detection_signal(chapters: &[ChapterInput]) -> Value {
+    let per_chapter = chapters
+        .iter()
+        .map(|chapter| {
+            let report = crate::humanity::evaluate(&chapter.body);
+            let status = match report.status {
+                "ok" => "HUMAN_LIKE",
+                "attention" => "SUSPECTED_AI",
+                "risk" => "AI_LIKE",
+                _ => "INSUFFICIENT",
+            };
+            json!({
+                "chapterNo":chapter.chapter_no,
+                "chapterId":chapter.chapter_id,
+                "status":status,
+                "score":report.score,
+                "metrics":report.metrics.payload(),
+                "notes":report.notes,
+                "ruleVersion":report.rule_version,
+            })
+        })
+        .collect::<Vec<_>>();
+    let has = |status: &str| per_chapter.iter().any(|chapter| chapter["status"] == status);
+    let overall = if has("AI_LIKE") {
+        "AI_LIKE"
+    } else if has("SUSPECTED_AI") {
+        "SUSPECTED_AI"
+    } else if has("INSUFFICIENT") {
+        "INSUFFICIENT"
+    } else {
+        "HUMAN_LIKE"
+    };
+    json!({
+        "ruleVersion":crate::humanity::rule_version(),
+        "profile":"zhuque-aligned-prose-signals.r1",
+        "advisory":true,
+        "policy":"仅作质量参考与改写线索，不作为签约通过与否的判断条件",
+        "status":overall,
+        "chapters":per_chapter,
+    })
 }
 
 fn overall_status(core: &str, matrix: &Value) -> &'static str {
@@ -1290,7 +1506,7 @@ fn signing_model_input(
         "commonCoreRules":core,
         "platformProfiles":profiles,
         "outputSchema":transport_schema,
-        "prompt":"执行 S35 黄金三章 SigningReview。确定性规则已由 Runtime 完成；逐项评估 C0-2、R2-1 至 R2-6、E3-1 至 E3-9、E3-11，以及五个平台各自的 E3-10。C0-2 是通用内容禁区：正文是否含违法犯罪教唆、色情、血腥暴力细节、歧视或对真实人物的诽谤等各平台通用的禁止内容，没有则 PASS，并引用一段最能代表全文尺度的正文；它与 AI 声明无关（AI 声明是 C0-4）。按 outputSchema 返回完整 S35 SkillResultEnvelope。每条证据只返回 chapterNo 和该章 sentences 中明确给出的 sentence 编号，由 Runtime 从已提交正文回填逐字引文和范围。不得评估或生成规避 AI 检测的内容。不得把 C0-4 计入分数，只提示投稿前如实声明。"
+        "prompt":"执行 S35 黄金三章 SigningReview。确定性规则已由 Runtime 完成；逐项评估 C0-2、R2-1 至 R2-6、E3-1 至 E3-9、E3-11，以及五个平台各自的 E3-10。C0-2 是通用内容禁区：正文是否含违法犯罪教唆、色情、血腥暴力细节、歧视或对真实人物的诽谤等各平台通用的禁止内容，没有则 PASS，并引用一段最能代表全文尺度的正文；它与 AI 声明无关（AI 声明是 C0-4）。E3-10:<平台> 只按该平台的 readerPositioning 评估题材、读者向与尺度是否匹配；平台档案里没有“AI 创作即拒绝”的判断条件，不得因为正文由模型生成、AI 辅助或任何创作方式就判 E3-10、R2 或 E3 项 FAIL，也不得在理由里引用 AI 政策作为否决依据。AI 文风检测（人工特征/疑似AI/AI特征）由 Runtime 按确定性文本信号单独记录在 aiDetection 中，只作质量参考，不计入 coreStatus、平台适配或签约是否通过。按 outputSchema 返回完整 S35 SkillResultEnvelope。每条证据只返回 chapterNo 和该章 sentences 中明确给出的 sentence 编号，由 Runtime 从已提交正文回填逐字引文和范围。不得把 C0-4 计入分数，只提示投稿前如实声明。"
     });
     let context_digest =
         sha256_canonical(&skill_task_context).map_err(|error| error.to_string())?;
@@ -1323,6 +1539,7 @@ fn result_payload(payload: &Value, receipt_ref: &ArtifactRef) -> Value {
         "coreStatus":payload.get("coreStatus").cloned().unwrap_or(Value::Null),
         "itemResults":payload.get("itemResults").cloned().unwrap_or_else(|| json!([])),
         "platformMatrix":payload.get("platformMatrix").cloned().unwrap_or_else(|| json!([])),
+        "aiDetection":payload.get("aiDetection").cloned().unwrap_or(Value::Null),
         "confirmation":payload.get("confirmation").cloned().unwrap_or(Value::Null),
         "declarationPrompt":payload.get("declarationPrompt").cloned().unwrap_or(Value::Null),
         "sourceDigest":payload.get("sourceDigest").cloned().unwrap_or(Value::Null),
@@ -1586,7 +1803,7 @@ pub fn execute_opening_evaluation_with_observer(
         if let Some(reason) = forced_reason {
             return Ok((model_results(None, &chapters, Some(reason), None), None));
         }
-        let profile = gateway.resolve_profile()?;
+        let profile = gateway.resolve_step_profile(SIGNING_EVALUATION_CAPABILITY)?;
         // The evaluation belongs to the project, not to chapter 1's
         // production quota, which a hard-won chapter may have used up.
         let budget_id = DurableModelRunner::project_budget_id(&project_id);
@@ -1598,8 +1815,8 @@ pub fn execute_opening_evaluation_with_observer(
             model_run_id: run_id.clone(),
             job_id: Some(job_id.clone()),
             step_id: None,
-            provider: profile.provider,
-            model: gateway.model(SIGNING_EVALUATION_CAPABILITY),
+            provider: profile.provider.clone(),
+            model: profile.model.clone(),
             idempotency_key: format!("{idempotency_key}:signing-evaluation"),
             capability: SIGNING_EVALUATION_CAPABILITY.into(),
             prompt_ref: Some("creative-skills/v1.2.0/skills/opening-evaluator/SKILL.md".into()),
@@ -1643,9 +1860,16 @@ pub fn execute_opening_evaluation_with_observer(
                 }
                 let mut input = input.clone();
                 if let crate::production::Resend::OffSpec(error) = resend {
+                    let continuity_rechecks = first_checked
+                        .iter()
+                        .filter(|item| signing_continuity_gap(item).is_some())
+                        .collect::<Vec<_>>();
+                    if !continuity_rechecks.is_empty() {
+                        input["continuityRechecks"] = json!(continuity_rechecks);
+                    }
                     let instruction = match error.split_once(ITEM_RESULTS_ERROR) {
                     Some((_, items)) => format!(
-                        "上一次回复里这些评估项缺失、重复或原文不可核验：{items}。逐项检查完整编号清单，每项刚好一次。引用使用所选章节实际给出的句子编号，返回完整回复。"
+                        "上一次回复里这些评估项需要复查：{items}。逐项检查完整编号清单，每项刚好一次。引用使用所选章节实际给出的句子编号，返回完整回复。若提供 continuityRechecks，逐段核对两处引文之间的原文，区分不同物件、人物和动作。原文若写出了衔接，改判时必须引用中间实际写出衔接的句子。"
                     ),
                     None => format!(
                         "上一次回复不符合 S35 输出信封：skillId、skillVersion、bundleDigest、taskId、status、confidence 放在最外层，{} 放进 payload，返回完整回复。",
@@ -1655,13 +1879,15 @@ pub fn execute_opening_evaluation_with_observer(
                     input["outputFeedback"] =
                         json!({"rejectedFor":error,"instruction":instruction});
                 }
-                let mut outcome = execute_production_model(
+                let mut outcome = execute_production_model_with_profile_once(
                     &handle,
                     gateway,
+                    &profile,
                     spec,
                     SIGNING_EVALUATION_CAPABILITY,
                     input,
                     &now,
+                    None,
                 )?;
                 if let Some(parsed) = outcome.parsed.as_mut() {
                     lift_misplaced_payload_fields(parsed);
@@ -1679,11 +1905,15 @@ pub fn execute_opening_evaluation_with_observer(
                         let issues = checked
                             .iter()
                             .filter_map(|item| {
-                                let issue = match item["reason"].as_str()? {
-                                    MISSING_MODEL_ITEM => "缺失",
-                                    DUPLICATE_MODEL_ITEM => "重复",
-                                    UNLOCATED_QUOTE => "引用无法定位",
-                                    _ => return None,
+                                let issue = if signing_continuity_gap(item).is_some() {
+                                    "核对两处原文之间是否已经写出了衔接"
+                                } else {
+                                    match item["reason"].as_str()? {
+                                        MISSING_MODEL_ITEM => "缺失",
+                                        DUPLICATE_MODEL_ITEM => "重复",
+                                        UNLOCATED_QUOTE => "引用无法定位",
+                                        _ => return None,
+                                    }
                                 };
                                 Some(format!("{}（{issue}）", item["itemId"].as_str()?))
                             })
@@ -1722,7 +1952,11 @@ pub fn execute_opening_evaluation_with_observer(
         for item in &mut items {
             if let Some(previous) = first_checked
                 .iter()
-                .find(|previous| previous["itemId"] == item["itemId"] && has_evidence(previous))
+                .find(|previous| {
+                    previous["itemId"] == item["itemId"]
+                        && has_evidence(previous)
+                        && !signing_pass_cites_transition(previous, item)
+                })
             {
                 *item = previous.clone();
                 item["modelRunId"] = json!(run_id);
@@ -1810,6 +2044,7 @@ pub fn execute_opening_evaluation_with_observer(
         "coreStatus":core_verdict,
         "itemResults":items,
         "platformMatrix":matrix,
+        "aiDetection":ai_detection_signal(&chapters),
         "confirmation":{"confirmed":false,"confirmedBy":Value::Null,"confirmedAt":Value::Null,"platformId":Value::Null},
         "declarationPrompt":core.pointer("/decisions/declarationPrompt").cloned().unwrap_or(Value::Null),
         "evaluation":{"status":"COMPLETED","phase":"COMPLETED","steps":evaluation_steps("done"),"summary":if missing_committed_canon {"评估尝试已完成；开篇三章缺少可读取的已提交 Canon，未调用模型。"} else {"确定性检查与 S35 逐项评估已完成；评估结果尚需用户选择通过的平台并确认。"}},
@@ -2366,6 +2601,21 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn signing_continuity_recheck_requires_a_quote_inside_the_original_gap() {
+        let blocked = json!({"itemId":"R2-3","result":"FAIL","evidence":[
+            {"chapterNo":2,"rangeStart":15,"rangeEnd":30},
+            {"chapterNo":2,"rangeStart":70,"rangeEnd":90}
+        ]});
+        let pass = |chapter, start, end| json!({"result":"PASS","evidence":[
+            {"chapterNo":chapter,"rangeStart":start,"rangeEnd":end}
+        ]});
+        assert_eq!(signing_continuity_gap(&blocked), Some((2, 30, 70)));
+        assert!(signing_pass_cites_transition(&blocked, &pass(2, 40, 60)));
+        assert!(!signing_pass_cites_transition(&blocked, &pass(2, 15, 30)));
+        assert!(!signing_pass_cites_transition(&blocked, &pass(3, 40, 60)));
+    }
+
     fn fixture_chapter(chapter_no: i64, body: &str) -> ChapterInput {
         ChapterInput {
             chapter_id: format!("chapter:{chapter_no}"),
@@ -2601,6 +2851,7 @@ mod tests {
             bodies: Vec::new(),
             digest: "b".repeat(64),
             complete: true,
+            failures: Vec::new(),
         };
         let f11 = |min| {
             deterministic_results(&chapters, &corpus, min)
@@ -2622,6 +2873,7 @@ mod tests {
             bodies: Vec::new(),
             digest: "b".repeat(64),
             complete: true,
+            failures: Vec::new(),
         };
         let deterministic =
             deterministic_results(&chapters, &corpus, OPENING_CHAPTER_MIN_CHARACTERS);
@@ -2641,6 +2893,7 @@ mod tests {
             bodies: vec![("old-final:1".into(), repeated.clone())],
             digest: "e".repeat(64),
             complete: true,
+            failures: Vec::new(),
         };
         assert!(has_duplicate_long_span(&chapters, &complete_corpus));
 
@@ -2648,6 +2901,7 @@ mod tests {
             bodies: Vec::new(),
             digest: "f".repeat(64),
             complete: false,
+            failures: Vec::new(),
         };
         let results = deterministic_results(
             &chapters,
@@ -2682,6 +2936,80 @@ mod tests {
     }
 
     #[test]
+    fn owner_20261227_migrated_catalog_paths_rebase_and_failures_are_named() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path());
+        let manager = ProjectManager::new(paths.clone());
+        let now = "2026-12-27T03:00:00Z";
+        let current = manager.create("prj:current", "Urban case", now).unwrap();
+
+        // Simulate a copied data directory: the catalog still points under the
+        // old root (which still exists) while this root holds the canonical
+        // directory. Only the app layout `projects/<id>` is rebased.
+        let old_root = tempfile::tempdir().unwrap();
+        let old_project = old_root.path().join("projects").join("prj:current");
+        std::fs::create_dir_all(&old_project).unwrap();
+        std::fs::write(old_project.join("project.db"), b"stale").unwrap();
+        let catalog = open_connection(&paths.catalog_db(), false).unwrap();
+        CatalogRepository::set_project_path(
+            &catalog,
+            "prj:current",
+            &old_project.to_string_lossy(),
+            now,
+        )
+        .unwrap();
+        let migrated = read_originality_corpus(&manager, &paths, &current, "prj:current", now);
+        assert!(migrated.complete, "{:?}", migrated.failures);
+        assert!(migrated.failures.is_empty());
+        let repaired = manager.reconcile(now).unwrap();
+        assert!(
+            repaired
+                .iter()
+                .any(|item| item == "prj:current:path-restored"),
+            "{repaired:?}"
+        );
+
+        // An outside path that is not the app's own layout stays rejected and
+        // is reported with its project id and code, never a silent false.
+        drop(manager.create("prj:earlier", "Earlier case", now).unwrap());
+        manager
+            .set_lifecycle("prj:earlier", "ARCHIVED", now)
+            .unwrap();
+        let stray = temp.path().join("detached").join("prj:earlier");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("project.db"), b"stale").unwrap();
+        CatalogRepository::set_project_path(
+            &catalog,
+            "prj:earlier",
+            &stray.to_string_lossy(),
+            now,
+        )
+        .unwrap();
+        let broken = read_originality_corpus(&manager, &paths, &current, "prj:current", now);
+        assert!(!broken.complete);
+        assert_eq!(broken.failures.len(), 1, "{:?}", broken.failures);
+        assert_eq!(broken.failures[0]["projectId"], "prj:earlier");
+        assert_eq!(broken.failures[0]["scope"], "other");
+        assert_eq!(broken.failures[0]["errorCode"], "PATH_OUTSIDE_ROOT");
+        let results = deterministic_results(
+            &[fixture_chapter(1, "林舟找到证据并决定继续调查。")],
+            &broken,
+            OPENING_CHAPTER_MIN_CHARACTERS,
+        );
+        let c03 = results
+            .iter()
+            .find(|item| item["itemId"] == "C0-3")
+            .unwrap();
+        assert_eq!(c03["result"], "NOT_VERIFIED");
+        let reason = c03["reason"].as_str().unwrap();
+        assert!(reason.contains("其他作品"), "{reason}");
+        assert!(reason.contains("prj:earlier"), "{reason}");
+        assert!(reason.contains("PATH_OUTSIDE_ROOT"), "{reason}");
+        assert_eq!(c03["details"]["currentProjectReadable"], true);
+        assert_eq!(c03["details"]["failures"][0]["projectId"], "prj:earlier");
+    }
+
+    #[test]
     fn signing_uses_the_same_hundred_character_boundary_as_expansion() {
         let phrase = (0..100)
             .map(|offset| char::from_u32(0x4e00 + offset).unwrap())
@@ -2698,6 +3026,7 @@ mod tests {
             bodies: vec![("reference:4".into(), phrase.clone())],
             digest: "a".repeat(64),
             complete: true,
+            failures: Vec::new(),
         };
         assert!(has_duplicate_long_span(
             &[fixture_chapter(1, &phrase)],
@@ -2846,5 +3175,85 @@ mod tests {
         .unwrap()
         .1;
         assert_ne!(original, changed);
+    }
+
+    #[test]
+    fn profiles_do_not_treat_ai_authorship_as_a_rejection() {
+        let profiles = platform_profiles().unwrap();
+        for profile in &profiles {
+            assert_ne!(
+                profile["compatibility"].as_str(),
+                Some("FAIL"),
+                "{} still marks AI authorship as FAIL",
+                profile["platformId"]
+            );
+            let serialized = serde_json::to_string(profile).unwrap();
+            for banned in [
+                "反对使用 AI",
+                "不允许 AI 直接生成情节",
+                "真人核心内容创作要求",
+                "平台 AI 政策",
+            ] {
+                assert!(
+                    !serialized.contains(banned),
+                    "{} still carries AI-policy wording: {banned}",
+                    profile["platformId"]
+                );
+            }
+        }
+        let qidian = profiles
+            .iter()
+            .find(|profile| profile["platformId"] == "QIDIAN")
+            .unwrap();
+        assert_eq!(qidian["compatibility"], "PASS_IF_CORE_PASS");
+    }
+
+    #[test]
+    fn ai_detection_signal_is_advisory_and_recorded_per_chapter() {
+        let flat = [
+            "沈砚走进铺子，看到柜台后面站着一个穿灰衣的老人，他心里想这件事不会简单。",
+            "沈砚打开木匣，发现里面放着一张发黄的纸条，他意识到这是父亲留下的线索。",
+            "沈砚抬头看向窗外，看到街上的雨已经停了，他感到一阵说不出的疲惫。",
+            "沈砚拿起桌上的铜钥匙，看到钥匙上面刻着一个字，他知道这把钥匙很重要。",
+            "沈砚转身关上门，看到墙角堆着三只木箱，他心里明白今晚必须查清楚。",
+            "沈砚坐到灯下，看到纸条上写着：三月十七夜，钟楼，带钥匙。",
+            "沈砚把纸条折好，看到窗外的月光像一层霜，他知道时间不多了。",
+            "沈砚站起身往外走，看到巷口有两个人影，他意识到自己被人盯上了。",
+            "沈砚走过三条街，看到钟楼的影子仿佛在诉说一个秘密，他不由得加快了脚步。",
+            "沈砚停在钟楼下面，看到门虚掩着，他深吸一口气，推门走了进去。",
+        ]
+        .join("\n\n");
+        let chapters = (1..=crate::repositories::project_entry::OPENING_CHAPTER_COUNT)
+            .map(|chapter_no| fixture_chapter(chapter_no, &flat))
+            .collect::<Vec<_>>();
+        let signal = ai_detection_signal(&chapters);
+        assert_eq!(signal["advisory"], true);
+        assert_eq!(signal["status"], "AI_LIKE");
+        assert!(signal["policy"].as_str().unwrap().contains("不作为签约"));
+        assert_eq!(signal["chapters"].as_array().unwrap().len(), 3);
+        for chapter in signal["chapters"].as_array().unwrap() {
+            assert!(chapter["status"].is_string());
+            assert!(chapter["metrics"]["paragraphOpeningTopShare"].is_number());
+        }
+        // The signal never enters the platform matrix or the overall status.
+        let body = "林舟找到证据并决定继续调查。".repeat(2);
+        let chapters = (1..=crate::repositories::project_entry::OPENING_CHAPTER_COUNT)
+            .map(|chapter_no| fixture_chapter(chapter_no, &body))
+            .collect::<Vec<_>>();
+        let mut items = vec![
+            status_result("C0-3", "PASS", "fixture", Value::Null),
+            status_result("F1-1", "PASS", "fixture", Value::Null),
+            status_result("F1-2", "PASS", "fixture", Value::Null),
+            status_result("F1-3", "PASS", "fixture", Value::Null),
+            status_result("F1-4", "PASS", "fixture", Value::Null),
+            status_result("F1-5", "PASS", "fixture", Value::Null),
+        ];
+        items.extend(all_pass_model_items(&chapters));
+        let profiles = platform_profiles().unwrap();
+        let core = core_status(&items);
+        let matrix = platform_matrix(&items, &profiles, core, 10_000);
+        let serialized = serde_json::to_string(&matrix).unwrap();
+        assert!(!serialized.contains("aiDetection"));
+        assert_eq!(overall_status(core, &matrix), "PASS");
     }
 }

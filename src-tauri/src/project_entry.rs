@@ -1340,12 +1340,12 @@ pub fn commit_selection(
         }
         selected.push(row);
     }
+    let current_generation = project_entry::latest_generation(connection, project_id, "ProjectPitch")
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "B11_PITCH_GENERATION_MISMATCH".to_string())?;
     if selected
         .iter()
-        .map(|row| row.payload["generation"].clone())
-        .collect::<Vec<_>>()
-        .windows(2)
-        .any(|pair| pair[0] != pair[1])
+        .any(|row| row.payload["generation"].as_i64() != Some(current_generation))
     {
         return Err("B11_PITCH_GENERATION_MISMATCH".into());
     }
@@ -2303,9 +2303,21 @@ pub fn assistant_repair_plan_for_kind(
             }
         }
         "RECOMPILE_CHAPTER_PLAN" => {
-            let Some(topology) = project_entry::opening_topology(connection, project_id)
-                .map_err(|error| error.to_string())?
-            else {
+            use crate::repositories::narrative::NarrativeRepository;
+            let opening_chapter = project_entry::next_opening_chapter_id(connection, project_id)
+                .map_err(|error| error.to_string())?;
+            let chapter_id = if opening_chapter.is_some() {
+                opening_chapter
+            } else if let Some(volume_id) =
+                NarrativeRepository::current_volume_id(connection, project_id)
+                    .map_err(|error| error.to_string())?
+            {
+                NarrativeRepository::next_unsubmitted_chapter_id(connection, project_id, &volume_id)
+                    .map_err(|error| error.to_string())?
+            } else {
+                None
+            };
+            let Some(chapter_id) = chapter_id else {
                 return repair_plan_response(
                     project_id,
                     question,
@@ -2327,7 +2339,7 @@ pub fn assistant_repair_plan_for_kind(
                 connection,
                 project_id,
                 "ChapterPlan",
-                &topology.chapter_id,
+                &chapter_id,
             )
             .map_err(|error| error.to_string())?
             else {
@@ -2348,9 +2360,15 @@ pub fn assistant_repair_plan_for_kind(
                     now,
                 );
             };
-            let mut authority = json!({
-                "projectId":project_id,"volumeId":topology.volume_id,"chapterId":topology.chapter_id,
-                "executionMode":"OPENING_BOOTSTRAP","scope":"CHAPTER","entityIds":[],"references":[]
+            let volume_id = NarrativeRepository::chapter_volume_id(connection, project_id, &chapter_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "CHAPTER_NOT_FOUND".to_string())?;
+            let execution_mode = crate::planning::resolve_chapter_execution_mode(
+                connection, project_id, &chapter_id,
+            )?;
+            let authority = json!({
+                "projectId":project_id,"volumeId":volume_id,"chapterId":chapter_id,
+                "executionMode":execution_mode,"scope":"CHAPTER","entityIds":[],"references":[],"chapterPlan":plan_row.payload.clone()
             });
             let input = crate::commands::context_input_from_authority(
                 connection, &authority, project_id, revision,
@@ -2403,7 +2421,6 @@ pub fn assistant_repair_plan_for_kind(
                     now,
                 );
             }
-            authority["executionMode"] = json!("OPENING_BOOTSTRAP");
             let mut executable_plan = plan_row.payload.clone();
             executable_plan["compiledFromProjectRevision"] = json!(revision);
             executable_plan["compiledFromStateDigest"] = json!(current_digest);
@@ -2411,9 +2428,9 @@ pub fn assistant_repair_plan_for_kind(
                 operation: "recompile_chapter_plan".into(),
                 target: "当前章节规划".into(),
                 params: json!({
-                    "chapterId":topology.chapter_id,
+                    "chapterId":chapter_id,
                     "plan":executable_plan,
-                    "executionMode":"OPENING_BOOTSTRAP",
+                    "executionMode":execution_mode,
                     "entityIds":[],"references":[]
                 }),
                 postconditions: json!({}),
@@ -2436,9 +2453,9 @@ pub fn assistant_repair_plan_for_kind(
             )
         }
         "REPLAN_VOLUME_ROUTE" => {
-            let Some(topology) = project_entry::opening_topology(connection, project_id)
-                .map_err(|error| error.to_string())?
-            else {
+            let Some(volume_id) = crate::repositories::narrative::NarrativeRepository::current_volume_id(
+                connection, project_id,
+            ).map_err(|error| error.to_string())? else {
                 return repair_plan_response(
                     project_id,
                     question,
@@ -2459,7 +2476,7 @@ pub fn assistant_repair_plan_for_kind(
             let route_ref = crate::repositories::narrative::NarrativeRepository::volume_plan_route(
                 connection,
                 project_id,
-                &topology.volume_id,
+                &volume_id,
             )
             .map_err(|error| error.to_string())?;
             let Some(route_ref) = route_ref else {
@@ -2485,7 +2502,7 @@ pub fn assistant_repair_plan_for_kind(
             let operation = crate::repair::RepairOperation {
                 operation: "replan_volume_route".into(),
                 target: "当前卷安排".into(),
-                params: json!({"volumeId":topology.volume_id,"trigger":"ASSISTANT_DIAGNOSIS","reason":question,"evidenceRefs":route_sources}),
+                params: json!({"volumeId":volume_id,"trigger":"ASSISTANT_DIAGNOSIS","reason":question,"evidenceRefs":route_sources}),
                 postconditions: json!({}),
             };
             repair_plan_response(
@@ -2500,7 +2517,7 @@ pub fn assistant_repair_plan_for_kind(
                 Some(operation),
                 "B09::VolumeLifecycleOwner",
                 vec!["当前卷安排".into()],
-                vec![topology.volume_id],
+                vec![volume_id],
                 vec![json!({"kind":"volume_route_replanned","expected":true})],
                 now,
             )

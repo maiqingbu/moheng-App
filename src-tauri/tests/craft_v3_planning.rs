@@ -5,7 +5,9 @@
 
 mod craft_v3_support;
 
-use ai_novel_production_system_core::commands::{query_production_center_impl, KernelState};
+use ai_novel_production_system_core::commands::{
+    execute_command_impl, query_production_center_impl, KernelState,
+};
 use ai_novel_production_system_core::production::{
     ProductionModelGateway, ProductionModelResponse, ResolvedProviderProfile,
 };
@@ -101,10 +103,23 @@ impl ProductionModelGateway for CraftGateway {
                     alone["place"] = json!("远处天台");
                     alone["people"].as_array_mut().unwrap().truncate(1);
                     scenes.extend([third, alone]);
+                    // Batch 74: every added scene brings a landmark, so the
+                    // fold leaves one for each of the three scenes it keeps.
+                    let landmarks = plan["craft"]["landmarks"].as_array().unwrap().clone();
+                    let (first, second) = (
+                        landmarks[0]["action"].clone(),
+                        landmarks[1]["action"].clone(),
+                    );
+                    plan["craft"]["landmarks"] = json!([
+                        {"scene":1,"action":first.clone()},
+                        {"scene":2,"action":second.clone()},
+                        {"scene":3,"action":first},
+                        {"scene":4,"action":second}
+                    ]);
                 }
                 plan
             }
-            "RENDER_CHAPTER_CRAFT" => json!({"body":"林满推开面馆的门，把账本放在了灶台边。"}),
+            "RENDER_CHAPTER_CRAFT" => json!({"body":ranged_body(input)}),
             "AUDIT_EXTRACT" => audit_no_change(),
             other => return Err(format!("unexpected capability: {other}")),
         };
@@ -245,10 +260,12 @@ fn a_project_with_a_confirmed_story_bible_plans_r2_chapters_with_bible_and_ledge
 }
 
 #[test]
-fn a_plan_with_a_short_horizon_and_craft_problems_gets_all_of_them_back_at_once() {
+fn a_plan_with_a_short_horizon_and_craft_problems_only_sends_back_the_craft() {
     // Real run 2026-10-25: chapter 8 was rejected for its horizon, then for
     // its craft, and each replan fixed only what it was told and undid the
-    // other, until the plans ran out.
+    // other, until the plans ran out. 2026-12-22 cost review: the tentative
+    // preview is fitted deterministically before any check, so only the
+    // craft problem still needs the model's attention.
     let temp = tempfile::tempdir().unwrap();
     let gateway = Arc::new(CraftGateway {
         short_horizon_once: AtomicBool::new(true),
@@ -294,7 +311,7 @@ fn a_plan_with_a_short_horizon_and_craft_problems_gets_all_of_them_back_at_once(
     assert!(inputs[0]["horizonPreviewCapacity"].as_i64().unwrap() >= 3);
     let problems = inputs[1]["planFeedback"]["problems"].to_string();
     assert!(
-        problems.contains("horizonPreview") && problems.contains("温度或幽默"),
+        problems.contains("温度或幽默") && !problems.contains("horizonPreview"),
         "{problems}"
     );
 }
@@ -368,9 +385,10 @@ fn a_plan_still_vague_after_its_replans_is_written_with_a_plan_reminder() {
 }
 
 #[test]
-fn a_plan_whose_horizon_stays_short_is_written_with_a_plan_reminder() {
+fn a_plan_whose_horizon_stays_short_is_padded_without_a_stale_reminder() {
     // LD-1 step 2: the preview is padded with tentative slots so the plan's
-    // contract holds, and the short preview is reported.
+    // contract holds. Batch 76: the padding happens before the plan check, so
+    // the author no longer receives a reminder for a problem already repaired.
     let temp = tempfile::tempdir().unwrap();
     let gateway = Arc::new(CraftGateway {
         short_horizon_always: true,
@@ -412,14 +430,26 @@ fn a_plan_whose_horizon_stays_short_is_written_with_a_plan_reminder() {
     );
     assert_eq!(result["finalStatus"], "committed");
     let connection = state.manager.open(&project_id, "", NOW).unwrap();
-    let payload: String = connection
+    let reminders: i64 = connection
         .query_row(
-            "SELECT payload_json FROM decisions WHERE project_id=?1 AND decision_type='AUDIT_REMINDER' AND json_extract(payload_json,'$.category')='计划提醒'",
+            "SELECT COUNT(*) FROM decisions WHERE project_id=?1 AND decision_type='AUDIT_REMINDER' AND json_extract(payload_json,'$.category')='计划提醒'",
             [&project_id],
             |row| row.get(0),
         )
         .unwrap();
-    assert!(payload.contains("horizonPreview"), "{payload}");
+    assert_eq!(reminders, 0, "a repaired horizon must not stay as a reminder");
+    let plan_payload: String = connection
+        .query_row(
+            "SELECT p.payload_json FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.artifact_type='ChapterPlan' ORDER BY a.version DESC LIMIT 1",
+            [&project_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let plan: Value = serde_json::from_str(&plan_payload).unwrap();
+    assert!(
+        plan["horizonPreview"].as_array().map_or(0, Vec::len) >= 3,
+        "{plan}"
+    );
 }
 
 #[test]
@@ -601,7 +631,7 @@ fn qc1_chapter_one_carries_its_imminent_threat_in_the_first_scene() {
 }
 
 #[test]
-fn qc1_chapter_one_without_an_imminent_threat_is_written_with_a_plan_reminder() {
+fn qc1_chapter_one_without_an_imminent_threat_is_not_written() {
     let temp = tempfile::tempdir().unwrap();
     let gateway = Arc::new(CraftGateway {
         no_opening_threat: true,
@@ -631,33 +661,39 @@ fn qc1_chapter_one_without_an_imminent_threat_is_written_with_a_plan_reminder() 
         json!({"projectId":project_id,"scope":"PROJECT","pageSize":20}),
     )
     .unwrap();
-    let result = command(
+    // The opening pressure is part of the golden-three law: the last lenient
+    // pass may not wave a chapter through without it.
+    let result = execute_command_impl(
         &state,
-        &project_id,
-        "nothreat:production",
-        "production_start",
         json!({
-            "chapterId":center["nextChapter"]["id"],"volumeId":center["nextChapter"]["volumeId"],
-            "executionMode":"OPENING_BOOTSTRAP","entityIds":[],"references":[],"skillsEnabled":false
+            "type":"production_start","commandId":"nothreat:production","idempotencyKey":"nothreat:production:key",
+            "projectId":project_id,"expectedRevision":state.manager.project_revision(&project_id).unwrap(),
+            "requestedAt":NOW,
+            "payload":{
+                "chapterId":center["nextChapter"]["id"],"volumeId":center["nextChapter"]["volumeId"],
+                "executionMode":"OPENING_BOOTSTRAP","entityIds":[],"references":[],"skillsEnabled":false
+            }
         }),
     );
-    assert_eq!(result["finalStatus"], "committed", "{result}");
+    let error = format!("{}", result.err().expect("缺开篇压力的开篇章不应被写出"));
+    assert!(error.contains("开篇压力"), "{error}");
     let inputs = gateway.plan_inputs.lock().unwrap();
-    assert!(inputs[1]["planFeedback"]["problems"]
+    assert_eq!(inputs.len(), 3);
+    assert!(inputs[2]["planFeedback"]["problems"]
         .as_array()
         .unwrap()
         .iter()
         .any(|problem| problem.as_str().unwrap().contains("开篇压力")));
     drop(inputs);
     let connection = state.manager.open(&project_id, "", NOW).unwrap();
-    let payload: String = connection
+    let committed: i64 = connection
         .query_row(
-            "SELECT payload_json FROM decisions WHERE project_id=?1 AND decision_type='AUDIT_REMINDER' AND json_extract(payload_json,'$.category')='计划提醒'",
+            "SELECT COUNT(*) FROM chapters WHERE project_id=?1 AND status='COMMITTED'",
             [&project_id],
             |row| row.get(0),
         )
         .unwrap();
-    assert!(payload.contains("开篇压力"), "{payload}");
+    assert_eq!(committed, 0);
 }
 
 #[test]
@@ -724,10 +760,11 @@ fn qc1_a_plan_missing_required_fields_is_sent_back_then_completed_with_a_plan_re
 }
 
 #[test]
-fn qc1_a_vague_opening_threat_is_sent_back_for_an_event_a_deadline_and_an_opening() {
+fn qc1_a_vague_opening_threat_is_sent_back_and_not_written() {
     // Acceptance 2026-10-26 (fifth run): "失去现实存在感，今晚十二点前"
     // never reached the page; the threat must be something that happens,
-    // by a time, shown in the opening.
+    // by a time, shown in the opening. It is part of the golden-three law,
+    // so the lenient last pass may not write the chapter anyway.
     let temp = tempfile::tempdir().unwrap();
     let gateway = Arc::new(CraftGateway {
         vague_threat: true,
@@ -757,17 +794,20 @@ fn qc1_a_vague_opening_threat_is_sent_back_for_an_event_a_deadline_and_an_openin
         json!({"projectId":project_id,"scope":"PROJECT","pageSize":20}),
     )
     .unwrap();
-    let result = command(
+    let result = execute_command_impl(
         &state,
-        &project_id,
-        "vague:production",
-        "production_start",
         json!({
-            "chapterId":center["nextChapter"]["id"],"volumeId":center["nextChapter"]["volumeId"],
-            "executionMode":"OPENING_BOOTSTRAP","entityIds":[],"references":[],"skillsEnabled":false
+            "type":"production_start","commandId":"vague:production","idempotencyKey":"vague:production:key",
+            "projectId":project_id,"expectedRevision":state.manager.project_revision(&project_id).unwrap(),
+            "requestedAt":NOW,
+            "payload":{
+                "chapterId":center["nextChapter"]["id"],"volumeId":center["nextChapter"]["volumeId"],
+                "executionMode":"OPENING_BOOTSTRAP","entityIds":[],"references":[],"skillsEnabled":false
+            }
         }),
     );
-    assert_eq!(result["finalStatus"], "committed", "{result}");
+    let error = format!("{}", result.err().expect("含混的开篇压力不应被写出"));
+    assert!(error.contains("开篇压力"), "{error}");
     let inputs = gateway.plan_inputs.lock().unwrap();
     let problems = inputs[1]["planFeedback"]["problems"].to_string();
     assert!(

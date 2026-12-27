@@ -14,6 +14,7 @@ export const decisionWorkspaces: Record<DecisionCategory, { path: string; label:
   Retcon: { path: 'history', label: '去版本历史处理' },
   大规模修复: { path: 'production', label: '去写作页授权修复' },
   完结冲突: { path: 'completion', label: '去完结准备处理' },
+  剧情事实: { path: 'read', label: '去稿件页对照本章' },
   审计提醒: { path: 'read', label: '去稿件页阅读本章' },
   计划提醒: { path: 'production', label: '去写作页查看' },
   规划提醒: { path: 'volumes', label: '去故事页查看本卷' }

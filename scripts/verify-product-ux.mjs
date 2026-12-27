@@ -9,8 +9,14 @@ const read = relative => fs.existsSync(path.join(root, relative)) ? fs.readFileS
 export const ACTIVE_USER_SURFACE = [
   'src/ui/components/AppShell.vue',
   'src/ui/components/CommandFeedback.vue',
+  'src/ui/components/AutoPilotPanel.vue',
   'src/ui/components/ProjectSwitcher.vue',
   'src/ui/components/RuntimeBanner.vue',
+  'src/ui/components/ProjectAssistantDock.vue',
+  'src/ui/components/VolumePlanningProgress.vue',
+  'src/ui/components/NarrativeValidation.vue',
+  'src/ui/components/ContinuityPanel.vue',
+  'src/ui/components/ChapterLengthPicker.vue',
   'src/ui/pages/CanonGraph.vue',
   'src/ui/pages/CreationLaunch.vue',
   'src/ui/pages/DecisionInbox.vue',
@@ -26,9 +32,9 @@ export const ACTIVE_USER_SURFACE = [
   'src/ui/pages/SettingsPage.vue',
   'src/ui/pages/StorySetup.vue',
   'src/ui/pages/CraftSetup.vue',
-  'src/ui/pages/UnavailableFeature.vue',
   'src/ui/pages/VolumeManager.vue',
   'src/ui/pages/VolumeWorkspace.vue',
+  'src/ui/pages/WorkMemory.vue',
   'src/ui/pages/LongFormHealth.vue',
   'src/ui/pages/Completion.vue',
 ]
@@ -50,6 +56,55 @@ const forbiddenVisiblePatterns = [
   /根据架构要求|正式实现必须|不常驻页面内存|AI 推荐理由|根据你提供的上下文|作为 AI|以下是详细分析|希望这些建议/,
 ]
 
+// 2026-12-23 (P4-01/P4-04): author-facing copy must not expose engineering
+// jargon, raw enum/code values, internal identifiers or JSON in interpolations.
+const forbiddenDevJargonPatterns = [
+  /回执|后端|投影|幂等|散列|哈希|结构化检查|确定性规则|规则版本|台账|摄取|管线|运行时/,
+  /JSON/,
+  /\b(?:DIRECTOR|LONG_FORM|OPENING_BOOTSTRAP|SUGGESTED|RECOMMENDED)\b/,
+]
+
+const rawExpressionFieldPattern = /(?:ruleVersion|executionMode|sourceDigest|platformId|receipt\.id|artifactRef|contextManifestRef|sourceEvidenceRefs|routeVersion|generatedRevision|projectRevision|priorityScore|\.(?:kind|role|status|mode|phase|lifecycle|riskLevel|memoryType|eventType|severity|state|model|category))\s*$/
+
+const rawSensitiveFieldPattern = /(?:^|[^\w$])(?:[A-Za-z_$][\w$]*\??\.)+(?:ruleVersion|executionMode|sourceDigest|routeVersion|generatedRevision|projectRevision|priorityScore|kind|role|status|mode|phase|lifecycle|riskLevel|memoryType|eventType|severity|state|model|category)\b/
+
+function stripMapperCalls(expression) {
+  let current = expression
+  for (let round = 0; round < 6; round += 1) {
+    const next = current.replace(/\b[A-Za-z_$][\w$]*\s*\([^()]*\)/g, ' ')
+    if (next === current) break
+    current = next
+  }
+  return current
+}
+
+function isComparedOperand(expression, index, length) {
+  const before = expression.slice(Math.max(0, index - 8), index)
+  const after = expression.slice(index + length, index + length + 8)
+  return /(?:===|!==|==|!=)\s*$/.test(before) || /^\s*(?:===|!==|==|!=)/.test(after)
+}
+
+function rawExpressionLeaks(source) {
+  const template = source.match(/<template>([\s\S]*)<\/template>/)?.[1] ?? ''
+  return [...template.matchAll(/\{\{([\s\S]*?)\}\}/g)].map(match => match[1].trim()).filter(expression => {
+    if (/JSON\.stringify/.test(expression)) return true
+    if (/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[[^\]]+\])*$/.test(expression) && rawExpressionFieldPattern.test(expression)) return true
+    if (/^[A-Za-z_$][\w$]*\[[^\]]+\]$/.test(expression)) return false
+    const stripped = stripMapperCalls(expression)
+    const pattern = new RegExp(rawSensitiveFieldPattern.source, 'g')
+    for (const match of stripped.matchAll(pattern)) {
+      if (!isComparedOperand(stripped, match.index ?? 0, match[0].length)) return true
+    }
+    return false
+  })
+}
+
+function rawErrorMessageLeaks(source) {
+  const template = source.match(/<template>([\s\S]*)<\/template>/)?.[1] ?? ''
+  const leaks = [...template.matchAll(/\{\{\s*(error|loadError|actionError|pageError|assistantError)\s*\}\}/g)].map(match => match[0])
+  return leaks.length && !/productErrorMessage/.test(source) ? leaks : []
+}
+
 const aiTracePatterns = [
   /作为\s*AI/,
   /根据你提供的(?:信息|上下文)/,
@@ -59,7 +114,7 @@ const aiTracePatterns = [
 ]
 
 function templateText(source) {
-  return source.match(/<template>([\s\S]*?)<\/template>/)?.[1]
+  return source.match(/<template>([\s\S]*)<\/template>/)?.[1]
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/\{\{[\s\S]*?\}\}/g, ' ')
     // PageHeader props are rendered user-facing copy even though they live
@@ -69,6 +124,13 @@ function templateText(source) {
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim() ?? ''
+}
+
+function templateExpressions(source) {
+  const template = source.match(/<template>([\s\S]*)<\/template>/)?.[1] ?? ''
+  return [...template.matchAll(/\{\{([\s\S]*?)\}\}/g)].map(match => match[1]).join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 function findMatches(text, patterns) {
@@ -86,6 +148,9 @@ export function evaluateProductUx({ sourceReader = read } = {}) {
   const activeFiles = ACTIVE_USER_SURFACE.map(relative => ({ relative, source: sourceReader(relative) }))
   const missing = activeFiles.filter(item => !item.source).map(item => item.relative)
   const visibleLeaks = activeFiles.flatMap(item => findMatches(templateText(item.source), forbiddenVisiblePatterns).map(match => ({ file: item.relative, ...match })))
+  const jargonLeaks = activeFiles.flatMap(item => findMatches(templateText(item.source), forbiddenDevJargonPatterns).map(match => ({ file: item.relative, ...match })))
+  const expressionLeaks = activeFiles.flatMap(item => rawExpressionLeaks(item.source).map(match => ({ file: item.relative, match })))
+  const errorMessageLeaks = activeFiles.flatMap(item => rawErrorMessageLeaks(item.source).map(match => ({ file: item.relative, match })))
   const aiLeaks = activeFiles.flatMap(item => findMatches(templateText(item.source), aiTracePatterns).map(match => ({ file: item.relative, ...match })))
   const feedback = sourceReader('src/ui/components/CommandFeedback.vue')
   const history = sourceReader('src/ui/pages/HistoryCenter.vue')
@@ -156,9 +221,42 @@ export function evaluateProductUx({ sourceReader = read } = {}) {
     && /function decideWithdrawRequest/.test(historyStore)
     && /RESPONSIBILITY_WITHDRAW_NOT_PENDING:\s*'[\u4e00-\u9fff]/.test(language)
     && /WITHDRAW_APPROVED/.test(language)
+  const workMemoryPage = sourceReader('src/ui/pages/WorkMemory.vue')
+  const workMemoryPresentation = sourceReader('src/ui/presentation/workMemoryPresentation.ts')
+  const workspaceAreas = sourceReader('src/ui/presentation/workspaceAreas.ts')
+  const harness = sourceReader('src-tauri/src/harness/mod.rs')
+  const assistantAnswer = sourceReader('src-tauri/src/assistant_answer.rs')
+  const commandsSource = sourceReader('src-tauri/src/commands.rs')
   const checks = {
-    active_ui_language: missing.length === 0 && visibleLeaks.length === 0,
+    active_ui_language: missing.length === 0 && visibleLeaks.length === 0 && jargonLeaks.length === 0 && expressionLeaks.length === 0 && errorMessageLeaks.length === 0,
+    long_term_memory_surface: /WorkMemory/.test(router)
+      && /\/projects\/:id\/memory/.test(router)
+      && /作品记忆/.test(workspaceAreas)
+      && /queryMemoryView/.test(contracts)
+      && /query_memory_view/.test(tauriPort)
+      && /queryMemoryView/.test(historyStore)
+      && /loadMemory/.test(historyStore)
+      && /memoryEntryTitle/.test(workMemoryPage)
+      && /memoryEmptyCopy/.test(workMemoryPage)
+      && /memoryEntryTitle/.test(workMemoryPresentation)
+      && /canonEventTypeLabel/.test(workMemoryPresentation),
+    assistant_memory_capability: /query_work_memory/.test(harness)
+      && /query_work_memory/.test(assistantAnswer)
+      && /query_work_memory/.test(commandsSource)
+      && /query_work_memory/.test(assistantPresentation)
+      && /query_work_memory:\s*'查作品记忆'/.test(assistantPresentation),
+    dead_entry_surface: /toggleAdvanced/.test(sourceReader('src/ui/pages/SettingsPage.vue'))
+      && /setAdvancedMode/.test(historyStore)
+      && /volume_replan_route/.test(volume)
+      && /volume-replan/.test(volume)
+      && /impact_resume/.test(history)
+      && /resumeAssistantCheckpoint/.test(sourceReader('src/ui/components/ProjectAssistantDock.vue'))
+      && /resumeAssistantCheckpoint/.test(historyStore)
+      && !/queryNarrativeState|queryVolumeProgress|queryContextManifest|queryPlanStale|queryEndgameStatus/.test(tauriPort)
+      && !/pub fn query_chapter\(/.test(commandsSource)
+      && !/^        query_chapter,$/m.test(commandsSource),
     presentation_mapping: /commandMessage/.test(feedback) && /productErrorMessage/.test(library) && /scopeLabel/.test(history) && /statusLabel/.test(canon) && /productErrorMessage/.test(production) && /sanitizeProductText/.test(volume) && /versionReason/.test(reader) && /export function (?:statusLabel|productErrorMessage|receiptSummary)/.test(language),
+    frontend_field_mapping: /productErrorMessage\(cause/.test(workMemoryPage) && /sanitizeProductText\(item\.detail/.test(workMemoryPage) && /sanitizeProductText\(item\.outcome/.test(workMemoryPage) && /decisionCategoryLabel/.test(sourceReader('src/ui/pages/DecisionInbox.vue')) && /sanitizeProductText\(impact\.detail/.test(sourceReader('src/ui/pages/DecisionInbox.vue')) && /modelRunDetail\(run\)/.test(production) && !/\{\{\s*run\.model\s*\}\}/.test(production) && /v-if="store\.advancedMode" label="记录版本"/.test(volume) && /v-if="store\.advancedMode" label="规划压力"/.test(volume) && /v-if="store\.advancedMode" label="规划版本"/.test(volume) && /v-if="store\.advancedMode"[^>]*>.*?容量预算/.test(volume) && /sanitizeProductText\(entry\.summary/.test(historyCenter) && /sanitizeProductText\(item\.detail/.test(canon),
     assistant_leakage: /productErrorMessage/.test(assistant) && /sanitizeProductText/.test(assistant) && !forbiddenVisiblePatterns.some(pattern => pattern.test(templateText(assistant))),
     dynamic_presentation_leakage: dynamicTokenCoverage && /containsInternalProductToken/.test(language),
     assistant_dynamic_leakage: /containsInternalProductToken/.test(assistantPresentation) && /safeAssistantFallback/.test(assistantPresentation),
@@ -182,7 +280,7 @@ export function evaluateProductUx({ sourceReader = read } = {}) {
       && /type:\s*['"]impact_preflight['"]/.test(readerRevision)
       && /store\.loadExportCapability\(projectId\)/.test(reader)
       && /store\.loadLatestExportReceipt\(projectId\)/.test(reader)
-      && /store\.createExport\(requestId,\s*['"]TXT['"],\s*projectId\)/.test(reader)
+      && /store\.createExport\(requestId,\s*['"]TXT['"],\s*projectId(?:,[^)]*)?\)/.test(reader)
       && /store\.queryExportReceipt\(requestId,\s*projectId\)/.test(reader)
       && /watch\(\(\)\s*=>\s*store\.currentProjectId/.test(reader)
       && /onUnmounted\(/.test(reader)
@@ -197,7 +295,7 @@ export function evaluateProductUx({ sourceReader = read } = {}) {
       && /if\s*\(isReaderProposalOnlySource\(activeChange\.value\.source\)\)/.test(historyCenter)
       && /v-if="!readerProposalOnly"[^>]*@click="approveAndApply"/.test(historyCenter)
       && /章节修改建议仅作为意见留存/.test(historyCenter)
-      && /readerProposalStatusLabel\(activeChange\.value\.status\)/.test(historyCenter)
+      && /readerProposalStatusLabel\(activeChange\.value\.status/.test(historyCenter)
       && /historyEntryStatusLabel\(entry\)/.test(historyCenter)
       && /historyEntryStatusClass\(entry\)/.test(historyCenter)
       && /readerHistoryStatusLabel/.test(readerRevision)
@@ -257,8 +355,12 @@ export function evaluateProductUx({ sourceReader = read } = {}) {
   const result = {
     schema: 'post-b12-product-ux-gate-r1-r2',
     sourceCommit: sourceCommit(),
-    activeUserSurface: { files: ACTIVE_USER_SURFACE, missing, visibleLeaks, status: checks.active_ui_language ? 'PASS' : 'FAIL' },
+    activeUserSurface: { files: ACTIVE_USER_SURFACE, missing, visibleLeaks, jargonLeaks, expressionLeaks, errorMessageLeaks, status: checks.active_ui_language ? 'PASS' : 'FAIL' },
+    longTermMemorySurface: { status: checks.long_term_memory_surface ? 'PASS' : 'FAIL' },
+    assistantMemoryCapability: { status: checks.assistant_memory_capability ? 'PASS' : 'FAIL' },
+    deadEntrySurface: { status: checks.dead_entry_surface ? 'PASS' : 'FAIL' },
     presentationMapping: { status: checks.presentation_mapping ? 'PASS' : 'FAIL' },
+    frontendFieldMapping: { status: checks.frontend_field_mapping ? 'PASS' : 'FAIL' },
     assistantLeakage: { status: checks.assistant_leakage ? 'PASS' : 'FAIL' },
     dynamicPresentationLeakage: { status: checks.dynamic_presentation_leakage ? 'PASS' : 'FAIL', verifiedBy: 'runtime presentation fixtures in verify:product-ux' },
     assistantDynamicLeakage: { status: checks.assistant_dynamic_leakage ? 'PASS' : 'FAIL', verifiedBy: 'runtime Assistant fixtures in verify:product-ux' },

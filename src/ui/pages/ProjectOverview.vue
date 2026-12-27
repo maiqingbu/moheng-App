@@ -2,8 +2,10 @@
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore } from '../stores/projectStore'
+import { projectModeLabel } from '../presentation/projectLabels'
 import { phaseLabel, signingLabels } from '../presentation/projectLabels'
 import { homeNextStep } from '../presentation/homeNextStep'
+import AutoPilotPanel from '../components/AutoPilotPanel.vue'
 
 const store = useProjectStore()
 const router = useRouter()
@@ -50,7 +52,7 @@ const healthNote = computed(() => overview.value?.healthSummary.note ?? '正式�
 
 <template>
   <div v-if="project && overview" class="prototype-overview">
-    <div class="prototype-pagehead"><div><h2>{{ project.title }}</h2><p>{{ [project.subtitle, project.platform, project.genre].filter(Boolean).join(' · ') }}</p></div></div>
+    <div class="prototype-pagehead"><div><h2>{{ project.title }}</h2><p>{{ [project.subtitle, project.platform, project.genre, projectModeLabel(project.mode)].filter(Boolean).join(' · ') }}</p></div></div>
 
     <section class="home-next" aria-labelledby="home-next-title">
       <div class="home-next-copy">
@@ -60,6 +62,8 @@ const healthNote = computed(() => overview.value?.healthSummary.note ?? '正式�
       </div>
       <button class="prototype-btn home-next-action" type="button" @click="router.push(nextStep.to)">{{ nextStep.action }}</button>
     </section>
+
+    <div class="section" style="margin-top:16px"><AutoPilotPanel /></div>
 
     <div class="prototype-grid3 home-metrics">
       <div class="prototype-panel"><div class="prototype-metric-label">已写</div><div class="prototype-metric">{{ project.committedChapters }} 章</div></div>

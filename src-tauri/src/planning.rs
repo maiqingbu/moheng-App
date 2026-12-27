@@ -54,6 +54,27 @@ pub fn normalize_chapter_plan_model_output(
     crate::craft_plan::fold_opening_threat(&mut plan);
     crate::craft_plan::drop_unchosen_beats(&mut plan);
     crate::craft_plan::drop_closed_loops(&mut plan);
+    // Batch 74 live run: the planner sometimes writes a scene's events as one
+    // sentence instead of a list, and the r2 contract then rejects the whole
+    // plan after three attempts. A single sentence is a usable one-event list.
+    if let Some(scenes) = plan
+        .pointer_mut("/craft/scenes")
+        .and_then(Value::as_array_mut)
+    {
+        for scene in scenes {
+            let Some(events) = scene.get_mut("events") else {
+                continue;
+            };
+            if let Some(sentence) = events
+                .as_str()
+                .map(str::trim)
+                .filter(|sentence| !sentence.is_empty())
+                .map(ToOwned::to_owned)
+            {
+                *events = json!([sentence]);
+            }
+        }
+    }
     if let Some(object) = plan.as_object_mut() {
         object.retain(|key, _| {
             matches!(
@@ -97,6 +118,33 @@ pub fn normalize_chapter_plan_model_output(
             }
         }
     }
+    // Owner decision 2026-12-12: chapters 1-3 must state what changed for the
+    // protagonist. A plan that names that change only in the required spine
+    // still says it, so the opening gate reads the story it states rather than
+    // the optional beat the planner happened to fill.
+    let opening_chapter = authoritative_bindings
+        .get("chapterNumber")
+        .and_then(Value::as_i64)
+        .is_some_and(|chapter| (1..=3).contains(&chapter));
+    if opening_chapter {
+        if let Some(craft) = plan.get_mut("craft").and_then(Value::as_object_mut) {
+            let missing = craft
+                .get("protagonistWin")
+                .and_then(Value::as_str)
+                .is_none_or(|change| change.trim().is_empty());
+            let change = craft
+                .get("spine")
+                .and_then(|spine| spine.get("change"))
+                .and_then(Value::as_str)
+                .filter(|change| !change.trim().is_empty())
+                .map(str::to_owned);
+            if missing {
+                if let Some(change) = change {
+                    craft.insert("protagonistWin".into(), json!(change));
+                }
+            }
+        }
+    }
     // Batch 17 acceptance: a craft object may carry fields the r2 contract
     // does not define (the planner nested `openingThreat` there), which
     // rejects the whole plan after two wasted attempts. Keep only the
@@ -119,6 +167,7 @@ pub fn normalize_chapter_plan_model_output(
                     | "openLoops"
                     | "closedLoopIds"
                     | "conflictSignature"
+                    | "landmarks"
             )
         });
         if let Some(change) = craft
@@ -179,6 +228,27 @@ pub fn normalize_chapter_plan_model_output(
             .and_then(Value::as_object_mut)
         {
             signature.retain(|key, _| matches!(key.as_str(), "place" | "people" | "action"));
+        }
+        // Batch 74: a plan states one landmark per scene, an action the reader
+        // can watch happen; the prose check requires it word for word on the
+        // page. Invalid entries leave here, so the plan checks report what is
+        // missing instead of rejecting the whole plan on shape.
+        if let Some(landmarks) = craft.remove("landmarks") {
+            let cleaned = landmarks
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let scene = item.get("scene").and_then(|scene| {
+                        scene
+                            .as_i64()
+                            .or_else(|| scene.as_f64().map(|number| number.round() as i64))
+                    })?;
+                    let action = item.get("action").and_then(Value::as_str)?.trim();
+                    (scene >= 1 && !action.is_empty()).then(|| json!({"scene":scene,"action":action}))
+                })
+                .collect::<Vec<_>>();
+            craft.insert("landmarks".into(), Value::Array(cleaned));
         }
     }
     // A plan carrying the CRAFT v3 decisions is r2, which replaces the
@@ -3153,6 +3223,49 @@ pub fn horizon_slot_range(remaining_chapter_capacity: i64) -> (usize, usize) {
     (if capacity >= 3 { 3 } else { 0 }, capacity)
 }
 
+/// 2026-12-22 cost review: the model returned 2 or 8 horizon slots where the
+/// contract wanted 3..capacity, and the whole 24k-token plan was sent again
+/// just to re-count a tentative preview. Fit the preview deterministically on
+/// every round: invalid slots are dropped, extra slots truncated, missing
+/// slots filled with the same placeholder the lenient pass already used.
+pub fn fit_horizon_preview(plan: &mut Value, remaining_chapter_capacity: i64) {
+    let (minimum, maximum) = horizon_slot_range(remaining_chapter_capacity);
+    let Some(object) = plan.as_object_mut() else {
+        return;
+    };
+    let incoming = object.get("horizonPreview").cloned().unwrap_or(Value::Null);
+    let mut fitted = Vec::new();
+    for item in incoming.as_array().into_iter().flatten() {
+        if fitted.len() >= maximum {
+            break;
+        }
+        let objective = item
+            .get("objective")
+            .and_then(Value::as_str)
+            .or_else(|| item.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let Some(objective) = objective else {
+            continue;
+        };
+        let slot = fitted.len() + 1;
+        fitted.push(json!({
+            "slotNo": slot,
+            "objective": objective,
+            "tentative": true
+        }));
+    }
+    while fitted.len() < minimum {
+        let slot = fitted.len() + 1;
+        fitted.push(json!({
+            "slotNo": slot,
+            "objective": "待后续规划确定",
+            "tentative": true
+        }));
+    }
+    object.insert("horizonPreview".into(), Value::Array(fitted));
+}
+
 /// LD-1 step 2: the last lenient pass fits a plan its planner could not fix
 /// to its contract, and returns what it changed for the plan reminder. A
 /// short preview gets tentative slots up to the minimum; a scene with fewer
@@ -3162,13 +3275,7 @@ pub fn horizon_slot_range(remaining_chapter_capacity: i64) -> (usize, usize) {
 /// in `craft_plan`). The
 /// changes come back as one plan-craft problem.
 pub fn fit_lenient_plan_shape(plan: &mut Value, remaining_chapter_capacity: i64) -> Option<String> {
-    let (minimum, _) = horizon_slot_range(remaining_chapter_capacity);
-    if let Some(horizon) = plan.get_mut("horizonPreview").and_then(Value::as_array_mut) {
-        while horizon.len() < minimum {
-            let slot = horizon.len() + 1;
-            horizon.push(json!({"slotNo":slot,"objective":"待后续规划确定","tentative":true}));
-        }
-    }
+    fit_horizon_preview(plan, remaining_chapter_capacity);
     use crate::craft_plan::{event_count, text, MIN_SCENE_PEOPLE, SCENE_COUNT, SCENE_EVENTS};
     let mut notes = crate::craft_plan::complete_plan_fields(plan)
         .into_iter()
@@ -3183,12 +3290,19 @@ pub fn fit_lenient_plan_shape(plan: &mut Value, remaining_chapter_capacity: i64)
             )
         })
     };
-    let Some(scenes) = plan
+    if !plan.pointer("/craft/scenes").is_some_and(Value::is_array) {
+        return as_problem(notes);
+    }
+    // Batch 74: landmarks are one per scene, so they follow a fold: the
+    // folded scene's landmark leaves with its event, later scenes keep theirs.
+    let mut landmarks = plan
+        .pointer_mut("/craft/landmarks")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take);
+    let scenes = plan
         .pointer_mut("/craft/scenes")
         .and_then(Value::as_array_mut)
-    else {
-        return as_problem(notes);
-    };
+        .expect("scenes checked above");
     let reported = scenes.len();
     scenes.retain(Value::is_object);
     if scenes.len() != reported {
@@ -3215,6 +3329,19 @@ pub fn fit_lenient_plan_shape(plan: &mut Value, remaining_chapter_capacity: i64)
             text(&scene["place"]),
             text(&into["place"])
         ));
+        if let Some(landmarks) = landmarks.as_mut() {
+            let folded = (from + 1) as i64;
+            landmarks.retain(|item| item["scene"].as_i64() != Some(folded));
+            for item in landmarks.iter_mut() {
+                if let Some(shifted) = item["scene"]
+                    .as_i64()
+                    .filter(|scene| *scene > folded)
+                    .map(|scene| scene - 1)
+                {
+                    item["scene"] = json!(shifted);
+                }
+            }
+        }
         into["conflict"] = json!(format!(
             "{}；{}",
             text(&into["conflict"]),
@@ -3257,6 +3384,9 @@ pub fn fit_lenient_plan_shape(plan: &mut Value, remaining_chapter_capacity: i64)
                 events.truncate(most);
             }
         }
+    }
+    if let Some(landmarks) = landmarks {
+        plan["craft"]["landmarks"] = json!(landmarks);
     }
     as_problem(notes)
 }
@@ -4136,6 +4266,34 @@ mod tests {
     }
 
     #[test]
+    fn batch74_landmarks_are_kept_and_cleaned() {
+        let mut plan = craft_chapter_plan("门禁记录少了一页");
+        plan["craft"]["landmarks"] = json!([
+            {"scene":1.0,"action":" 把登记本翻到最后一页 "},
+            {"scene":2,"action":"   "},
+            {"scene":3,"action":"把断掉的封条收进口袋","extra":"drop"}
+        ]);
+        let normalized = normalize_chapter_plan_model_output(
+            plan,
+            &[],
+            &json!({
+                "chapterId":"chapter:1",
+                "compiledFromProjectRevision":1,
+                "compiledFromStateDigest":"a".repeat(64),
+                "contextManifestRef":{"artifactId":"context:1","version":1,"payloadHash":"b".repeat(64)}
+            }),
+        );
+        assert_eq!(
+            normalized["craft"]["landmarks"],
+            json!([
+                {"scene":1,"action":"把登记本翻到最后一页"},
+                {"scene":3,"action":"把断掉的封条收进口袋"}
+            ])
+        );
+        assert!(validate_chapter_plan(&normalized).is_ok());
+    }
+
+    #[test]
     fn model_plan_normalization_repairs_only_typed_container_shapes() {
         let plan = json!({
             "requiredStateOutcomes":["完成首次委托"],
@@ -4575,6 +4733,23 @@ mod tests {
         assert_eq!(
             validate_task_reality(&chapter, &reserved_route, &[("task:b", "ACTIVE")]),
             Err("TASK_SCOPE_VIOLATION".into())
+        );
+    }
+
+    #[test]
+    fn a_scene_written_as_one_event_sentence_becomes_a_one_event_list() {
+        // Batch 74 live run: a scene's events written as one sentence made the
+        // r2 contract reject the plan after three attempts.
+        let plan = json!({
+            "craft":{"scenes":[{
+                "place":"户籍司值房","people":[{"name":"沈砚","wants":"抄完","hides":"怕","whyHere":"当值"}],
+                "conflict":"名字在褪色","events":"沈砚低头抄写时，发现工牌背面的名字正一划一划地淡去。","readerQuestion":"谁在抹掉他？"
+            }],"endHook":"名字消失了"}
+        });
+        let normalized = normalize_chapter_plan_model_output(plan, &[], &json!({}));
+        assert_eq!(
+            normalized["craft"]["scenes"][0]["events"],
+            json!(["沈砚低头抄写时，发现工牌背面的名字正一划一划地淡去。"])
         );
     }
 }

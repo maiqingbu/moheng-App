@@ -52,6 +52,8 @@ pub struct ExportReceipt {
     pub request_id: String,
     pub project_id: String,
     pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
     pub file_name: String,
     pub final_path: String,
     pub created_at_epoch_ms: u128,
@@ -76,6 +78,7 @@ struct ExportJob<'a> {
     project_id: &'a str,
     request_id: &'a str,
     key: &'a str,
+    volume_id: Option<&'a str>,
 }
 
 impl<W> HashingWriter<W> {
@@ -135,6 +138,8 @@ pub fn create_export(
     project_id: &str,
     request_id: &str,
     format: &str,
+    volume_id: Option<&str>,
+    output_dir: Option<&Path>,
 ) -> Result<ExportReceipt, String> {
     if request_id.trim().is_empty() || request_id.chars().count() > 200 {
         return Err("EXPORT_REQUEST_ID_INVALID".into());
@@ -144,18 +149,25 @@ pub fn create_export(
     }
 
     let key = export_key(project_id, request_id, format);
+    // The project's own exports folder always holds job bookkeeping (progress
+    // and the location marker); the finished export folder is written to the
+    // folder the author chose, or there by default.
     let exports_dir = ensure_exports_dir(project_dir)?;
-    let final_dir = exports_dir.join(format!("export-{key}"));
+    let target_root = match output_dir {
+        Some(dir) => validate_output_dir(dir)?,
+        None => exports_dir.clone(),
+    };
+    let final_dir = target_root.join(format!("export-{key}"));
     if let Some(receipt) = read_existing_receipt(&final_dir)? {
-        return Ok(receipt);
+        return check_export_scope(receipt, volume_id);
     }
 
-    let staging_dir = exports_dir.join(format!(".staging-{key}"));
+    let staging_dir = target_root.join(format!(".staging-{key}"));
     match fs::create_dir(&staging_dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             if let Some(receipt) = read_existing_receipt(&final_dir)? {
-                return Ok(receipt);
+                return check_export_scope(receipt, volume_id);
             }
             return Err("EXPORT_ALREADY_RUNNING".into());
         }
@@ -166,12 +178,14 @@ pub fn create_export(
         project_id,
         request_id,
         key: &key,
+        volume_id,
     };
 
     let receipt = run_staged_write(&staging_dir, &progress_path, || {
         crate::repositories::export::with_current_final_chapters(
             connection,
             project_id,
+            volume_id,
             |revision, chapters| {
                 create_staged_export_from_snapshot(
                     connection,
@@ -189,11 +203,69 @@ pub fn create_export(
         let _ = fs::remove_dir_all(&staging_dir);
         let _ = fs::remove_file(&progress_path);
         if let Some(receipt) = read_existing_receipt(&final_dir)? {
-            return Ok(receipt);
+            return check_export_scope(receipt, volume_id);
         }
         return Err("EXPORT_FINALIZE_FAILED".into());
     }
     let _ = fs::remove_file(&progress_path);
+    if target_root != exports_dir {
+        let _ = write_location_marker(&exports_dir, &key, &target_root);
+    }
+    Ok(receipt)
+}
+
+/// A chosen export folder must be an absolute, real directory. It is created
+/// when missing so the author can pick a new folder; symlinks are refused so
+/// the export cannot be redirected somewhere unexpected.
+pub fn validate_output_dir(dir: &Path) -> Result<PathBuf, String> {
+    if !dir.is_absolute() {
+        return Err("EXPORT_PATH_INVALID".into());
+    }
+    fs::create_dir_all(dir).map_err(|_| "EXPORT_PATH_INVALID".to_string())?;
+    let metadata = fs::symlink_metadata(dir).map_err(|_| "EXPORT_PATH_INVALID".to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("EXPORT_PATH_INVALID".into());
+    }
+    Ok(dir.to_path_buf())
+}
+
+fn location_marker_path(exports_dir: &Path, key: &str) -> PathBuf {
+    exports_dir.join(format!(".location-{key}.json"))
+}
+
+/// Remembers where a custom-folder export was finalized so receipt queries
+/// still find it after a restart.
+fn write_location_marker(
+    exports_dir: &Path,
+    key: &str,
+    target_root: &Path,
+) -> Result<(), String> {
+    let path = location_marker_path(exports_dir, key);
+    let temporary = exports_dir.join(format!(".location-{key}.tmp-{}", uuid::Uuid::new_v4()));
+    let bytes = serde_json::to_vec(&json!({"outputDirectory": target_root.to_string_lossy()}))
+        .map_err(|_| "EXPORT_IO_ERROR".to_string())?;
+    fs::write(&temporary, &bytes).map_err(|_| "EXPORT_IO_ERROR".to_string())?;
+    if fs::rename(&temporary, &path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err("EXPORT_IO_ERROR".into());
+    }
+    Ok(())
+}
+
+fn read_location_dir(exports_dir: &Path, key: &str) -> Option<PathBuf> {
+    let bytes = fs::read(location_marker_path(exports_dir, key)).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let path = PathBuf::from(value.get("outputDirectory")?.as_str()?);
+    (path.is_absolute() && path.is_dir()).then_some(path)
+}
+
+fn check_export_scope(
+    receipt: ExportReceipt,
+    volume_id: Option<&str>,
+) -> Result<ExportReceipt, String> {
+    if receipt.volume_id.as_deref() != volume_id {
+        return Err("EXPORT_SCOPE_MISMATCH".into());
+    }
     Ok(receipt)
 }
 
@@ -349,6 +421,7 @@ fn create_staged_export_from_snapshot(
         request_id: job.request_id.into(),
         project_id: job.project_id.into(),
         format: "TXT".into(),
+        volume_id: job.volume_id.map(str::to_owned),
         file_name: "book.txt".into(),
         final_path: final_path.to_string_lossy().into_owned(),
         created_at_epoch_ms: now_epoch_ms(),
@@ -508,6 +581,12 @@ pub fn query_receipt(
     if let Some(receipt) = read_existing_receipt(&final_dir)? {
         return serde_json::to_value(receipt).map_err(|_| "EXPORT_RECEIPT_SERIALIZE_FAILED".into());
     }
+    if let Some(custom_root) = read_location_dir(&exports_dir, &key) {
+        if let Some(receipt) = read_existing_receipt(&custom_root.join(format!("export-{key}")))? {
+            return serde_json::to_value(receipt)
+                .map_err(|_| "EXPORT_RECEIPT_SERIALIZE_FAILED".into());
+        }
+    }
     let progress_path = exports_dir.join(format!(".progress-{key}.json"));
     let progress_meta =
         fs::symlink_metadata(&progress_path).map_err(|_| "EXPORT_RECEIPT_NOT_FOUND".to_string())?;
@@ -522,18 +601,38 @@ pub fn query_latest_receipt(project_dir: &Path) -> Result<Value, String> {
     let Some(exports_dir) = existing_exports_dir(project_dir)? else {
         return Ok(json!({"status":"NONE"}));
     };
-    let entries = fs::read_dir(exports_dir).map_err(|_| "EXPORT_RECEIPT_QUERY_FAILED")?;
+    let entries = fs::read_dir(&exports_dir).map_err(|_| "EXPORT_RECEIPT_QUERY_FAILED")?;
     let mut latest: Option<ExportReceipt> = None;
     for entry in entries {
         let entry = entry.map_err(|_| "EXPORT_RECEIPT_QUERY_FAILED".to_string())?;
         let file_type = entry
             .file_type()
             .map_err(|_| "EXPORT_RECEIPT_QUERY_FAILED".to_string())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Custom-folder exports leave a `.location-<key>.json` marker here.
+        if file_type.is_file() && name.starts_with(".location-") && name.ends_with(".json") {
+            let key = name
+                .trim_start_matches(".location-")
+                .trim_end_matches(".json");
+            if let Some(custom_root) = read_location_dir(&exports_dir, key) {
+                if let Ok(Some(receipt)) =
+                    read_existing_receipt(&custom_root.join(format!("export-{key}")))
+                {
+                    if latest.as_ref().is_none_or(|current| {
+                        receipt.created_at_epoch_ms > current.created_at_epoch_ms
+                            || (receipt.created_at_epoch_ms == current.created_at_epoch_ms
+                                && receipt.receipt_id > current.receipt_id)
+                    }) {
+                        latest = Some(receipt);
+                    }
+                }
+            }
+            continue;
+        }
         if !file_type.is_dir() || file_type.is_symlink() {
             continue;
         }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
         if !name.starts_with("export-") {
             continue;
         }
@@ -569,6 +668,42 @@ fn read_receipt(path: &Path) -> Result<ExportReceipt, String> {
         return Err("EXPORT_RECEIPT_CORRUPT".into());
     }
     Ok(receipt)
+}
+
+/// A historical version is not the official deliverable; it is written beside
+/// the exports so the author can compare it outside the app. The file name
+/// carries the chapter and version the author sees, nothing internal.
+pub fn write_chapter_version_text(
+    project_dir: &Path,
+    chapter_number: u64,
+    chapter_title: &str,
+    label: &str,
+    body: &str,
+    output_dir: Option<&Path>,
+) -> Result<String, String> {
+    let dir = match output_dir {
+        Some(dir) => validate_output_dir(dir)?,
+        None => ensure_exports_dir(project_dir)?.join("versions"),
+    };
+    fs::create_dir_all(&dir).map_err(|_| "EXPORT_IO_ERROR".to_string())?;
+    let safe_title = chapter_title
+        .chars()
+        .map(|ch| if ch.is_control() || matches!(ch, '/' | '\\' | ':') { '_' } else { ch })
+        .take(40)
+        .collect::<String>();
+    let name = if safe_title.trim().is_empty() {
+        format!("第{chapter_number}章-{label}.txt")
+    } else {
+        format!("第{chapter_number}章-{}-{label}.txt", safe_title.trim())
+    };
+    let path = dir.join(name);
+    let staging = path.with_extension("txt.writing");
+    fs::write(&staging, body.as_bytes()).map_err(|_| "EXPORT_IO_ERROR".to_string())?;
+    if fs::rename(&staging, &path).is_err() {
+        let _ = fs::remove_file(&staging);
+        return Err("EXPORT_FINALIZE_FAILED".into());
+    }
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn ensure_exports_dir(project_dir: &Path) -> Result<PathBuf, String> {
@@ -758,5 +893,66 @@ mod tests {
         let key = export_key("project", "../../private", "TXT");
         assert_eq!(key.len(), 64);
         assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn chosen_output_dir_must_be_absolute_and_not_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            validate_output_dir(Path::new("relative/out")).unwrap_err(),
+            "EXPORT_PATH_INVALID"
+        );
+        let real = temp.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = temp.path().join("link");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(
+                validate_output_dir(&link).unwrap_err(),
+                "EXPORT_PATH_INVALID"
+            );
+        }
+        let created = validate_output_dir(&temp.path().join("new")).unwrap();
+        assert!(created.is_dir());
+    }
+
+    #[test]
+    fn custom_output_directory_receives_version_text_and_receipt_is_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_dir = temp.path().join("project");
+        fs::create_dir_all(&project_dir).unwrap();
+        let chosen = temp.path().join("作者导出");
+        let version_path =
+            write_chapter_version_text(&project_dir, 3, "雨夜", "v1", "正文", Some(&chosen))
+                .unwrap();
+        assert!(Path::new(&version_path).starts_with(&chosen));
+        assert!(Path::new(&version_path).is_file());
+        // The default location is still untouched for a version export.
+        assert!(!project_dir.join("exports").join("versions").exists());
+
+        let exports_dir = ensure_exports_dir(&project_dir).unwrap();
+        let key = export_key("project:a", "req-1", "TXT");
+        let dir = chosen.join(format!("export-{key}"));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("book.txt");
+        fs::write(&file, "文").unwrap();
+        let receipt = json!({
+            "schema":"moheng.export-receipt.v1","status":"COMPLETED","receiptId":"export-receipt:custom",
+            "requestId":"req-1","projectId":"project:a","format":"TXT","fileName":"book.txt",
+            "finalPath":file,"createdAtEpochMs":7,"elapsedMs":0,"sourceProjectRevision":1,
+            "chapters":[],"sourceCharacterCount":1,"outputCharacterCount":1,"outputByteCount":3,
+            "sha256":"fixture","maxChunkCharacters":8192,"maxWorkingBufferBytes":8192
+        });
+        fs::write(dir.join("receipt.json"), receipt.to_string()).unwrap();
+        write_location_marker(&exports_dir, &key, &chosen).unwrap();
+
+        let found = query_receipt(&project_dir, "project:a", "req-1").unwrap();
+        assert_eq!(found["receiptId"], "export-receipt:custom");
+        assert!(found["finalPath"].as_str().unwrap().starts_with(&chosen.to_string_lossy().to_string()));
+        assert_eq!(
+            query_latest_receipt(&project_dir).unwrap()["receiptId"],
+            "export-receipt:custom"
+        );
     }
 }

@@ -1,4 +1,5 @@
 // FX-21: how the project assistant understood a question (backend intent).
+import { toRaw } from 'vue'
 import type { AssistantIntentResolution, SetupChangeDraft, SetupDraftItem } from '../../application/contracts'
 
 const intentLabels: Record<string, string> = {
@@ -71,7 +72,7 @@ export function setupPathLabel(path: string): string {
 
 /** P3: the patch for a draft: its touched fields as they are, with each item's value set. */
 export function setupDraftPatch(base: Record<string, unknown>, items: SetupDraftItem[]): Record<string, unknown> {
-  const patch = structuredClone(base) as Record<string, unknown>
+  const patch = structuredClone(toRaw(base)) as Record<string, unknown>
   for (const item of items) {
     const parts = item.path.split('.')
     let node = patch as Record<string, unknown>

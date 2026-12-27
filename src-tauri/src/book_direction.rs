@@ -2087,6 +2087,9 @@ pub fn reminders(direction: &Value, on_stage: &BTreeSet<&str>, chapter_no: i64) 
     };
     for antagonist in appearances.iter().filter(|person| person["role"] == "反派") {
         let name = text(&antagonist["name"]);
+        if name.is_empty() {
+            continue;
+        }
         let last = antagonist["lastChapter"].as_i64();
         if on_stage.contains(name) || chapter_no - last.unwrap_or(0) < ANTAGONIST_ABSENCE {
             continue;

@@ -1,5 +1,6 @@
 /* @vitest-environment happy-dom */
 import { describe, expect, it } from 'vitest'
+import { reactive } from 'vue'
 import fs from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,6 +9,15 @@ import { assistantIntentLabel, changeTypeForIntent, setupChangeRequest, setupDra
 const source = (path: string) => fs.readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../', path), 'utf8')
 
 describe('FX-21 助手语义理解', () => {
+  it('can submit a reactive plan draft without modifying the source', () => {
+    const sourcePlan = reactive({ tasks: [{ objective: '旧目标' }] })
+    const patch = setupDraftPatch(sourcePlan, [
+      { path: 'tasks.0.objective', before: '旧目标', after: '新目标' },
+    ])
+    expect(patch).toEqual({ tasks: [{ objective: '新目标' }] })
+    expect(sourcePlan.tasks[0].objective).toBe('旧目标')
+  })
+
   it('Given 后端给出的修改意图 When 发起修改 Then 按意图而不是关键词决定事实修订', () => {
     expect(changeTypeForIntent({ intent: 'RETCON', source: 'MODEL' })).toBe('RETCON')
     expect(changeTypeForIntent({ intent: 'CHANGE', source: 'KEYWORD' })).toBe('CHANGE')

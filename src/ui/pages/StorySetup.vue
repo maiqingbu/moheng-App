@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import CommandFeedback from '../components/CommandFeedback.vue'
 import { useProjectStore } from '../stores/projectStore'
+import { productErrorMessage } from '../presentation/productLanguage'
 
 const store = useProjectStore()
 const router = useRouter()
@@ -32,7 +33,7 @@ onMounted(async () => {
       if (typeof value === 'string') core[key] = value
       else if (Array.isArray(value)) core[key] = value.filter((item): item is string => typeof item === 'string').join('\n')
     }
-  } catch { loadError.value = '故事核心暂时无法读取，请重新打开本页后再保存。' }
+  } catch (cause) { loadError.value = productErrorMessage(cause, '故事核心暂时无法读取，请重新打开本页后再保存。') }
 })
 
 const lines = (value: string) => value.split('\n').map(item => item.trim()).filter(Boolean)

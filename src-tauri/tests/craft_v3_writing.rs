@@ -96,8 +96,6 @@ fn inputs(calls: &[(String, Value)], capability: &str) -> Vec<Value> {
 const TROPE_SENTENCE: &str = "林满倒吸一口凉气，转身进了面馆。";
 /// Round 16: one line in each opening chapter, a third use in chapter 3.
 const COUGH_LINE: &str = "陈婆的咳声从甬道那头传下来，一下，两下，第三下咽回去了。";
-/// Clashes with chapter 1's detail that 林满 takes his soy milk unsweetened.
-const SUGAR_SENTENCE: &str = "林满往豆浆里加了两勺糖。";
 const PLACE_QUOTE: &str = "坛沿浊黄水光到了最高处，就是不溢。";
 const PLACE_FOLLOWING: &str = "水光向上拱起，漫过沿口。";
 const COMPLETED_EVENT: &str = "镜背夹层无声弹开。";
@@ -114,21 +112,46 @@ const COPIED_SENTENCE: &str = "巷口的风把铁门吹开了一条缝。";
 /// A chapter in the 番茄 range. Disjoint character sequences fill the mock
 /// prose so only the deliberate repetitions exercise the repetition rules.
 fn long_body(chapter: usize) -> String {
+    prose_block(chapter, true)
+}
+
+/// The prose of an earlier chapter replayed into this one: it carries no
+/// landmark statements, which belong to the chapter being written.
+fn old_prose(chapter: usize) -> String {
+    prose_block(chapter, false)
+}
+
+fn prose_block(chapter: usize, landmarks: bool) -> String {
     let mut lines = (0..80)
         .map(|index| {
             if chapter == 1 && index == 0 {
                 return "货单第1页写着1箱桐油，老董按了第1个手印。".into();
             }
-            let offset = ((chapter * 80 + index) * 24) as u32;
-            let filler = (offset..offset + 20)
+            let offset = ((chapter * 80 + index) * 26) as u32;
+            let filler = (offset..offset + 22)
                 .map(|n| char::from_u32(0x4e00 + n).unwrap())
                 .collect::<String>();
-            format!("桐油记录{filler}。")
+            if index == 52 {
+                return format!("桐油记录{filler}。");
+            }
+            match index % 17 {
+                0 => format!("{filler}？"),
+                5 => format!("{filler}……"),
+                11 => format!("{filler}！"),
+                _ => format!("{filler}。"),
+            }
         })
         .collect::<Vec<_>>();
-    if chapter <= 2 {
+    if chapter == 1 {
+        // The trope is in the first draft only, so a later chapter that keeps
+        // it is not a copy of this one (batch 73's quality gate counts that).
         lines.insert(40, TROPE_SENTENCE.to_string());
-        lines.insert(10, SUGAR_SENTENCE.to_string());
+    }
+    if landmarks {
+        // Batch 74: the chapter must show each planned landmark word for word.
+        let (first, second) = landmark_actions(chapter as i64);
+        lines.insert(1, format!("林满{first}。"));
+        lines.insert(2, format!("林满{second}。"));
     }
     lines.join("\n")
 }
@@ -275,6 +298,11 @@ impl ProductionModelGateway for CraftGateway {
                     return Ok(ProductionModelResponse::deterministic(reply.clone()));
                 }
                 let mut body = long_body(chapter);
+                // Batch 74: this test needs the trope in the second chapter's
+                // body; keeping it out of chapter 1 avoids a cross-chapter copy.
+                if self.replay_in_polish && chapter == 2 {
+                    body = body.replacen('\n', &format!("\n{TROPE_SENTENCE}\n"), 1);
+                }
                 if self.sugar_all_chapters && chapter > 2 {
                     body =
                         body.replacen('\n', &format!("\n林满往豆浆里加了第{chapter}勺糖。\n"), 1);
@@ -285,13 +313,24 @@ impl ProductionModelGateway for CraftGateway {
                 if self.repeat_prior_phrase_on_render && chapter == 1 {
                     body = body.replacen('\n', &format!("\n老董{R69_REPEATED_PHRASE}\n"), 1);
                 }
-                if self.cough_line && chapter <= 2 {
-                    body = body.replacen('\n', &format!("\n{COUGH_LINE}\n"), 1);
+                if self.cough_line && chapter == 1 {
+                    // Batch 73 holds a chapter that copies a sentence from the
+                    // previous one, so both earlier uses sit in chapter 1 (the
+                    // within-chapter allowance is three) and the checkpoint of
+                    // chapter 3 adds the third.
+                    body = body.replacen(
+                        '\n',
+                        &format!("\n{COUGH_LINE}\n他把账页翻过去一页。\n{COUGH_LINE}\n"),
+                        1,
+                    );
                 }
                 if self.copies_sentence_across_chapters {
                     body = body.replacen('\n', &format!("\n{COPIED_SENTENCE}\n"), 1);
                 }
-                if self.place_state {
+                // Batch 74: the place line goes into the first chapter only;
+                // a later chapter that repeats it would be a copy (and the
+                // quality gate now holds copies).
+                if self.place_state && chapter == 1 {
                     body = body.replacen('\n', &format!("\n{PLACE_QUOTE}{PLACE_FOLLOWING}\n"), 1);
                 }
                 if self.repeated_event || (self.replay_in_polish && chapter == 1) {
@@ -306,7 +345,7 @@ impl ProductionModelGateway for CraftGateway {
                         } else {
                             ""
                         };
-                        body = format!("{body}\n{}\n{}\n{gap}{event}", long_body(8), long_body(9));
+                        body = format!("{body}\n{}\n{}\n{gap}{event}", old_prose(8), old_prose(9));
                     } else {
                         body = body.replacen('\n', &format!("\n{event}\n"), 1);
                     }
@@ -372,7 +411,7 @@ impl ProductionModelGateway for CraftGateway {
                 // Batch 9: the chapter sits at its ceiling when the last
                 // repeat is fixed; the repair grows it and the trim brings it
                 // back without cutting the repair's own passage.
-                let replacement = format!("{CONTINUED_EVENT}{}", counted(&long_body(8), 1_100));
+                let replacement = format!("{CONTINUED_EVENT}{}", counted(&old_prose(8), 1_100));
                 json!({"edits":[{"quote":REPEATED_EVENT,"replacement":replacement}]})
             }
             "REWRITE_PASSAGES"
@@ -507,8 +546,19 @@ impl ProductionModelGateway for CraftGateway {
                         }));
                     }
                     if self.worn_look {
+                        // Batch 74: the quote must be a sentence this chapter
+                        // actually wrote, so the detail survives the citation
+                        // check in every chapter the audit runs on.
+                        let quote = input["body"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| line.starts_with("林满") && line.ends_with('。'))
+                            .unwrap_or("林满")
+                            .to_owned();
                         audit["continuityDetails"].as_array_mut().unwrap().push(json!({
-                            "subject":"林满","kind":"APPEARANCE","detail":"左手腕缠着一圈蓝布条","quote":"林满没吭声，转身进了面馆。"
+                            "subject":"林满","kind":"APPEARANCE","detail":"左手腕缠着一圈蓝布条","quote":quote
                         }));
                     }
                     if self.appearance_regression {
@@ -821,7 +871,9 @@ fn an_old_audit_checkpoint_with_repetition_is_rechecked_as_prose_before_audit() 
     };
     assert!(produce("audit-checkpoint-f1:first", None).is_err());
     let job = replace_failed_audit_checkpoint(&state, &project_id, chapter, |body| {
-        format!("{body}\n{R69_REPEATED_PHRASE}\n{R69_REPEATED_PHRASE}\n{R69_REPEATED_PHRASE}")
+        // Batch 73 rejects two identical paragraphs in a row, so the three
+        // uses of the phrase sit apart; the signing check still sees three.
+        format!("{body}\n{R69_REPEATED_PHRASE}\n他把拓片翻过来又看了一遍。\n{R69_REPEATED_PHRASE}\n他合上灯罩，屋里暗了。\n{R69_REPEATED_PHRASE}")
     });
     gateway.fail_audit_schema.store(false, Ordering::SeqCst);
     let previous_audits = inputs(&gateway.calls.lock().unwrap(), "AUDIT_EXTRACT").len();
@@ -886,12 +938,23 @@ fn round68_opening_expansion_cannot_replay_a_sentence_for_a_second_time() {
 }
 
 fn check_opening_expansion_does_not_add_a_copy(original_uses: usize) {
-    let repeat = "粉笔灰簌簌落在酱渍上，那点褐色竟微微发亮，仿佛被唤醒的微弱回响。";
-    let draft = format!(
-        "{}\n{}林满锁上铺门。",
-        counted(&long_body(1), 1490),
-        format!("{repeat}\n").repeat(original_uses)
-    );
+    // Batch 74: no simile marker in the phrase. Two uses plus the style
+    // card's one-per-thousand cap would fail the quality gate's style
+    // dimension before the repeat itself is judged.
+    let repeat = "粉笔灰簌簌落在酱渍上，那点褐色竟微微发亮，带着被唤醒的微弱回响。";
+    let draft = {
+        // Batch 74: the two uses sit in separate paragraphs; two identical
+        // paragraphs in a row are broken text under batch 73's integrity gate.
+        let mut draft = counted(&long_body(1), 1490);
+        for _ in 0..original_uses {
+            draft.push('\n');
+            draft.push_str(repeat);
+            draft.push('\n');
+            draft.push_str("他站在原地听完外面的动静。");
+        }
+        draft.push_str("\n林满锁上铺门。");
+        draft
+    };
     let clean = concat!(
         "林满把信封拆开，里面叠着一张收据。墨迹还没干，尾款一栏空着。门外自行车的铃响了两声，掌柜站直了，盯着窗上蒙的纸。",
         "送货人从门缝里递进一只布袋，说点数的人换了。从前他们当着买主清点，今天连磅秤也被抬进后院。林满提过布袋，底下渗着水。",
@@ -1204,9 +1267,10 @@ fn an_r2_chapter_is_written_whole_with_bible_and_style_card_then_sized_and_edite
         receipt["craftSkills"]
     );
     assert_eq!(receipt["craftSkills"]["proseReview"]["editsApplied"], 1);
-    // QC-1 (2026-10-30): the fixture writes 桐油 on every line, past the
-    // detail allowance, and the rewrite is asked to word it differently.
-    assert_eq!(receipt["craftSkills"]["proseReview"]["detailFindings"], 6);
+    // Batch 73 holds a chapter whose prose still carries repetition, so the
+    // fixture body no longer writes 桐油 on every line; the detail checks keep
+    // their unit coverage in chapter_craft::detail_repetition_findings.
+    assert_eq!(receipt["craftSkills"]["proseReview"]["detailFindings"], 0);
     // The fixture's body never shows the planned threat in its first third.
     assert_eq!(
         receipt["craftSkills"]["continuity"]["unresolved"][0]["reason"],
@@ -1357,7 +1421,10 @@ fn a_replayed_event_is_repaired_against_the_committed_previous_chapter() {
     ).unwrap();
     assert!(body.contains(CONTINUED_EVENT), "{review}");
     assert!(!body.contains(REPEATED_EVENT));
-    assert_eq!(checks.len(), 3);
+    // Batch 74: the fixture plan no longer repeats the previous chapter's
+    // events, so the replay is fixed in the continuity repair and confirmed
+    // once; the extra planning-reminder round no longer happens.
+    assert_eq!(checks.len(), 2);
 }
 
 #[test]
@@ -1582,8 +1649,10 @@ fn check_polish_replay(fail_changed_prose_check: bool) {
                    "modelRunId":run_id})
         );
     } else {
-        assert_eq!(result.unwrap()["finalStatus"], "committed");
-        assert!(center()["heldDraft"].is_null());
+        // 2026-12-27 S0-B: the replay survived the rewrite, so confirmation
+        // confirms it and holds the candidate for review instead of committing.
+        assert_eq!(result.unwrap_err(), "B08_NARRATIVE_REVIEW_REQUIRED");
+        assert!(!center()["heldDraft"].is_null());
     }
 }
 
@@ -1701,8 +1770,10 @@ fn check_replay_beyond_prior_prose_excerpt(paraphrase: bool, invalid_event_quote
         );
     }
     drop(calls);
-    // Batch 50: the replay is a reminder, not a hold.
-    assert_eq!(result.unwrap()["finalStatus"], "committed");
+    // 2026-12-27 S0-B: a confirmed replay holds the chapter for review with
+    // its formal source instead of committing with only a reminder.
+    assert_eq!(result.unwrap_err(), "B08_NARRATIVE_REVIEW_REQUIRED");
+    assert!(!center()["heldDraft"].is_null());
     assert!(inputs(
         &gateway.calls.lock().unwrap(),
         "CONFIRM_NARRATIVE_CONTINUITY"
@@ -1774,18 +1845,18 @@ fn a_review_that_only_repeats_the_suspicion_leaves_a_reminder_without_holding_th
 }
 
 #[test]
-fn confirmed_replay_is_recorded_as_a_reminder_without_a_hold() {
-    check_confirmed_replay_is_a_reminder(false, false);
+fn owner_20261227_confirmed_replay_holds_the_chapter_for_review() {
+    check_confirmed_replay_is_held(false, false);
 }
 
 #[test]
-fn round61_confirmation_repairs_a_spliced_quote_before_the_reminder() {
-    check_confirmed_replay_is_a_reminder(true, false);
+fn round61_confirmation_repairs_a_spliced_quote_before_the_hold() {
+    check_confirmed_replay_is_held(true, false);
 }
 
 #[test]
-fn round68_schema_resend_still_confirms_a_replay_reminder() {
-    check_confirmed_replay_is_a_reminder(false, true);
+fn round68_schema_resend_still_confirms_a_replay_hold() {
+    check_confirmed_replay_is_held(false, true);
 }
 
 #[test]
@@ -1928,7 +1999,7 @@ fn round61_confirmation_does_not_spend_the_reserved_submission_allowance() {
     );
 }
 
-fn check_confirmed_replay_is_a_reminder(
+fn check_confirmed_replay_is_held(
     first_confirmation_splices_quote: bool,
     first_confirmation_exceeds_quote_limit: bool,
 ) {
@@ -1968,12 +2039,15 @@ fn check_confirmed_replay_is_a_reminder(
             }),
         )
     };
-    // Batch 50 (owner decision 2026-12-09): a confirmed repeated event is a
-    // reminder, not a hard stop, so chapter 2 commits without an author gate.
-    let result = execute("review-reminder:production:2", None).unwrap();
-    assert_eq!(result["finalStatus"], "committed");
+    // 2026-12-27 S0-B: a confirmed repeated event is a confirmed continuity
+    // problem. The chapter is held for review with its evidence instead of
+    // committing with only a reminder (PRODUCTION_RULES §5).
+    assert_eq!(
+        execute("review-reminder:production:2", None).unwrap_err(),
+        "B08_NARRATIVE_REVIEW_REQUIRED"
+    );
     let done = center();
-    assert!(done["heldDraft"].is_null());
+    assert!(!done["heldDraft"].is_null());
     let confirmations = inputs(
         &gateway.calls.lock().unwrap(),
         "CONFIRM_NARRATIVE_CONTINUITY",
@@ -2025,26 +2099,46 @@ fn check_confirmed_replay_is_a_reminder(
                 && candidate["currentPassage"]
                     .as_str()
                     .is_some_and(|text| text.contains(REPEATED_EVENT)))));
-    // The confirmed repeat is still recorded as a reminder on the receipt.
+    // The confirmed repeat is held on the candidate for author review and no
+    // receipt enters the book.
     let conn = state.manager.open(&project_id, "", NOW).unwrap();
-    let reminders: String = conn
+    let held: String = conn
         .query_row(
-            "SELECT p.payload_json FROM canonical_heads h
-             JOIN chapters c ON c.chapter_id=json_extract(h.scope_key,'$.chapterId')
-             JOIN artifact_payloads p ON p.artifact_id=h.artifact_id AND p.version=h.version
-             WHERE h.project_id=?1 AND h.artifact_type='ProductionReceipt' AND c.chapter_no=2",
+            "SELECT p.payload_json FROM artifacts a
+             JOIN chapters c ON c.chapter_id=json_extract(a.scope_key,'$.chapterId')
+             JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version
+             WHERE a.project_id=?1 AND a.artifact_type='ChapterCandidate' AND c.chapter_no=2
+             ORDER BY a.version DESC LIMIT 1",
             [&project_id],
             |row| row.get(0),
         )
         .unwrap();
-    assert!(reminders.contains("QC1_REPEATED_EVENT"));
+    assert!(held.contains("continuityReview"), "{held}");
+    assert!(held.contains("repeated_event"), "{held}");
+    assert!(
+        done["heldDraft"]["body"]
+            .as_str()
+            .is_none_or(|body| body.contains(REPEATED_EVENT)),
+        "the held draft is preserved for review"
+    );
+    let receipts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artifacts a
+             JOIN chapters c ON c.chapter_id=json_extract(a.scope_key,'$.chapterId')
+             WHERE a.project_id=?1 AND a.artifact_type='ProductionReceipt' AND c.chapter_no=2",
+            [&project_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipts, 0);
 }
 
 /// Batch 17: after a hold, a retry whose stored plan no longer fits the
 /// route used to die with `CONTEXT_SCOPE_SELECTION_INVALID` while rebinding
 /// that plan. The retry must compile a new plan instead.
+/// 2026-12-27 S0-B: confirmed repeated_event holds again (Batch 50 removed),
+/// so the stored-plan rebind path has its blocking fixture back.
 #[test]
-#[ignore = "T50: repeated_event no longer holds; rebind path needs a new blocking fixture"]
 fn a_held_chapter_replans_when_its_stored_plan_leaves_the_route() {
     let (_temp, state, gateway, project_id) = project_ready_to_write_with(
         "review-replan",

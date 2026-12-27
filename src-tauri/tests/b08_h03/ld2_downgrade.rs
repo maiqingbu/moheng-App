@@ -52,18 +52,12 @@ fn ld2_a_fact_the_ledger_cannot_take_is_held_back_and_the_chapter_commits() {
     let facts = "SELECT COUNT(*) FROM canon_facts WHERE project_id=?1 AND fact_id=?2";
     assert_eq!(count(facts, new_audit_item_id("canon", &chapter_id, 1)), 1);
     assert_eq!(count(facts, new_audit_item_id("canon", &chapter_id, 2)), 0);
-    let (outcome, payload): (String, String) = connection
-        .query_row(
-            "SELECT outcome, payload_json FROM decisions WHERE project_id=?1 AND decision_type='AUDIT_REMINDER'",
-            [project_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(outcome, "OPEN");
-    let payload: Value = serde_json::from_str(&payload).unwrap();
-    assert_eq!(payload["category"], "审计提醒");
-    assert_eq!(payload["chapterId"], chapter_id);
-    assert_eq!(payload["heldBack"].as_array().unwrap().len(), 1);
+    assert_eq!(held_back_reasons(&connection, project_id).len(), 1);
+    let reminders: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM decisions WHERE project_id=?1 AND decision_type='AUDIT_REMINDER'",
+        [project_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(reminders, 0);
 }
 
 #[test]
@@ -84,13 +78,12 @@ fn ld2_an_audit_reminder_is_closed_once_by_acknowledging_it() {
     }))
     .unwrap();
     let connection = state.manager.open(project_id, "LD2", NOW).unwrap();
-    let decision_id: String = connection
-        .query_row(
-            "SELECT decision_id FROM decisions WHERE project_id=?1 AND decision_type='AUDIT_REMINDER'",
-            [project_id],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let decision_id = "decision:ld2:actionable";
+    connection.execute(
+        "INSERT INTO decisions(decision_id,project_id,decision_type,outcome,reason,source_ref,payload_json,created_at,updated_at)
+         VALUES (?1,?2,'AUDIT_REMINDER','OPEN','目标缺少结果',?3,?4,?5,?5)",
+        libsql_rusqlite::params![decision_id, project_id, chapter_id, json!({"category":"审计提醒","allowedActions":["ACKNOWLEDGE"],"heldBack":[{"field":"plan","item":"目标缺少结果"}]}).to_string(), NOW],
+    ).unwrap();
     drop(connection);
     let acknowledge = |key: &str| {
         execute_command_impl(

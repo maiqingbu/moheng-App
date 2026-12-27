@@ -132,6 +132,63 @@ describe('B01 Receipt source/result parity', () => {
     expect(tauriReceipt.resultProjectId).toBe(tauriReceipt.projectId)
   })
 
+  it('DEMO-UNKNOWN-COMMAND: unsupported command fails instead of reporting fake success', async () => {
+    const demo = new BrowserDemoPort()
+    const created = await demo.executeCommand({
+      type: 'project_create_from_idea',
+      commandId: 'demo-unknown-setup',
+      idempotencyKey: 'demo-unknown-setup',
+      requestedAt: '2026-12-22T00:00:00Z',
+      payload: { title: '未知命令测试' },
+    })
+    const receipt = await demo.executeCommand({
+      type: 'not_a_supported_command' as never,
+      commandId: 'demo-unknown-command',
+      idempotencyKey: 'demo-unknown-command-key',
+      projectId: created.resultProjectId as string,
+      requestedAt: '2026-12-22T00:00:01Z',
+      payload: {},
+    })
+    expect(receipt.finalStatus).toBe('failed')
+    expect(receipt.message).toContain('不支持')
+    expect(receipt.message).not.toContain('已处理')
+  })
+
+  it('RECEIPT-OWNER-ENVELOPE: a B07/B14 owner reply is flattened into one CommandReceipt', async () => {
+    const invoke = { invoke: vi.fn(async () => ({
+      finalStatus: 'committed',
+      owner: 'B07::PlanningOwner',
+      result: { planningMaturity: 'APPROVED' },
+      receipt: {
+        receiptId: 'receipt-owner-1',
+        commitId: 'commit-owner-1',
+        projectId: 'project-owner',
+        commandId: 'parity-owner-command',
+        idempotencyKey: 'parity-owner-key',
+        beforeRevision: 3,
+        afterRevision: 4,
+        committedAt: '2026-12-14T00:00:00Z',
+      },
+    })) }
+    const tauri = new TauriFrontendPort(invoke)
+    const receipt = await tauri.executeCommand({
+      type: 'planning_create_volume_plan',
+      commandId: 'parity-owner-command',
+      idempotencyKey: 'parity-owner-key',
+      projectId: 'project-owner',
+      expectedRevision: 3,
+      requestedAt: '2026-12-14T00:00:00Z',
+      payload: { volumeId: 'volume-1' },
+    })
+    expect(receipt.commandId).toBe('parity-owner-command')
+    expect(receipt.projectId).toBe('project-owner')
+    expect(receipt.finalStatus).toBe('committed')
+    expect(receipt.receiptId).toBe('receipt-owner-1')
+    expect(receipt.afterRevision).toBe(4)
+    expect(receipt.acceptedAt).toBe('2026-12-14T00:00:00Z')
+    expect((receipt as unknown as { result?: unknown }).result).toEqual({ planningMaturity: 'APPROVED' })
+  })
+
   it('DUPLICATE-RESULT-02: the Library page navigates only to receipt.resultProjectId', () => {
     const page = readFileSync(new URL('../../src/ui/pages/ProjectLibrary.vue', import.meta.url), 'utf8')
     expect(page).toContain('const createdProjectId = receipt.resultProjectId')

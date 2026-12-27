@@ -6,6 +6,29 @@ const holder = vi.hoisted(() => ({ port: null as any }))
 vi.mock('../../src/app/providers/runtimePort', () => ({ getFrontendPort: () => holder.port }))
 beforeEach(() => { setActivePinia(createPinia()); vi.resetModules() })
 
+it('does not save an assistant repair proposal after switching projects', async () => {
+  let resolvePlan!: (value: unknown) => void
+  holder.port = {
+    queryProjectOverview: vi.fn(async ({ projectId }) => ({ project: { id: projectId, revision: 1 }, recentChapters: [] })),
+    queryProjectLibrary: vi.fn(async () => ({ projects: [], totals: {} })),
+    queryAssistantRepairPlan: vi.fn(() => new Promise(resolve => { resolvePlan = resolve })),
+    executeCommand: vi.fn(async (request: CommandRequest) => ({
+      commandId: request.commandId, projectId: request.projectId, finalStatus: 'committed',
+      result: { repairPlan: { action: 'EXECUTABLE' } },
+    })),
+  }
+  const { useProjectStore } = await import('../../src/ui/stores/projectStore')
+  const store = useProjectStore()
+  await store.openProject('old')
+  const pending = store.prepareAssistantRepair('重建搜索')
+  await store.openProject('new')
+  resolvePlan({ action: 'EXECUTABLE', projectId: 'old', basedOnProjectRevision: 1,
+    proposedOperations: [{ operation: 'rebuild_fts' }], findingRefs: ['old-finding'] })
+  await expect(pending).rejects.toThrow('作品已切换')
+  expect(holder.port.executeCommand).not.toHaveBeenCalled()
+  expect(store.commandState('assistant-plan').status).toBe('idle')
+})
+
 describe('R2 正式回执后的查询失败', () => {
   it('Given 已提交回执 When 重新查询失败 Then 保留回执并标记结果待确认，不能重复发送命令', async () => {
     holder.port = {
@@ -146,7 +169,10 @@ describe('R2 正式回执后的查询失败', () => {
 
   it('does not render the production submit action while its outcome is pending', () => {
     const page = fs.readFileSync(new URL('../../src/ui/pages/ProductionCenter.vue', import.meta.url), 'utf8')
-    expect(page).toMatch(/<button v-if="canStartProduction && productionStartState\.confirmation !== 'pending'"/)
+    // A revision that stopped has its own resume action; both submit actions
+    // stay hidden while the previous outcome is still being confirmed.
+    expect(page).toMatch(/<button v-if="canResumeRevision && productionStartState\.confirmation !== 'pending'"/)
+    expect(page).toMatch(/<button v-else-if="canStartProduction && productionStartState\.confirmation !== 'pending'"/)
   })
 
   // The previous assertion accepted resubmitting a write when its idempotency key was reused; RV-23 requires read-only confirmation.
@@ -225,6 +251,7 @@ describe('B-R2-02 H03 前端未知结果恢复', () => {
   const plan = {
     action: 'EXECUTABLE' as const,
     repairPlanId: 'repair-plan:p',
+    projectId: 'p',
     basedOnProjectRevision: 2,
     operationDigest: 'digest:repair:p',
     diagnosis: { claim: '需要重新核对' },

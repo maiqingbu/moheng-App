@@ -297,6 +297,98 @@ pub struct RecallSelection {
     pub omitted: usize,
 }
 
+/// LATER-02: a small, deterministic local vector for hybrid recall. It is
+/// not a vector database and creates no table: each text is mapped to fixed
+/// semantic axes plus hashed character n-grams, normalized so cosine
+/// similarity can rank a memory against the chapter plan. The axes capture
+/// common story domains (food/allergy, appearance, habits, objects, places,
+/// relations, work, danger), so related wording without exact pairs can be
+/// recalled; the hashed n-grams keep the vector sensitive to the actual text.
+const VECTOR_DIM: usize = 64;
+const VECTOR_AXES: usize = 8;
+const VECTOR_SIMILARITY_THRESHOLD: f32 = 0.35;
+
+const SEMANTIC_AXES: [&[&str]; VECTOR_AXES] = [
+    &[
+        "吃", "喝", "过敏", "食物", "饭", "菜", "饼干", "花生", "辣", "甜", "咸", "酒", "药",
+    ],
+    &[
+        "脸", "眼", "手", "头发", "身体", "伤", "疤", "眉", "唇", "皮肤", "外套", "鞋", "瘦",
+        "高", "矮",
+    ],
+    &[
+        "习惯", "总是", "喜欢", "抽烟", "烟", "左手", "右手", "签字", "走路", "睡", "醒", "笑",
+    ],
+    &[
+        "钥匙", "工牌", "信", "照片", "单据", "账本", "包", "笔", "纸", "手机", "门", "锁",
+        "灯",
+    ],
+    &[
+        "港", "渡轮", "登记处", "走廊", "地下", "会议", "办公室", "房间", "街", "店", "仓库",
+        "销毁区",
+    ],
+    &[
+        "朋友", "同事", "主管", "信任", "害怕", "担心", "怒", "哭", "依赖", "怀疑", "保护",
+    ],
+    &[
+        "登记员", "见习", "主管", "保安", "队长", "警察", "身份", "工作", "值班", "证",
+    ],
+    &[
+        "秘密", "危险", "藏", "查", "证据", "威胁", "警告", "发现", "追", "逃", "封存", "真相",
+    ],
+];
+
+fn vector_hash(chars: &[char]) -> usize {
+    let mut hash = 1469598103934665603u64;
+    for ch in chars {
+        hash ^= *ch as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash as usize
+}
+
+fn normalize_vector(vector: &mut [f32; VECTOR_DIM]) {
+    let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for value in vector.iter_mut() {
+            *value /= norm;
+        }
+    }
+}
+
+fn text_vector(text: &str) -> [f32; VECTOR_DIM] {
+    let mut vector = [0.0f32; VECTOR_DIM];
+    for (axis, words) in SEMANTIC_AXES.iter().enumerate() {
+        let hits = words.iter().filter(|word| text.contains(**word)).count() as f32;
+        if hits > 0.0 {
+            vector[axis] = hits * 2.0;
+        }
+    }
+    let mut previous = None;
+    for ch in text.chars().filter(|ch| !ch.is_whitespace()) {
+        let index = VECTOR_AXES + vector_hash(&[ch]) % (VECTOR_DIM - VECTOR_AXES);
+        vector[index] += 0.25;
+        if let Some(previous) = previous {
+            let index = VECTOR_AXES + vector_hash(&[previous, ch]) % (VECTOR_DIM - VECTOR_AXES);
+            vector[index] += 1.0;
+        }
+        previous = Some(ch);
+    }
+    normalize_vector(&mut vector);
+    vector
+}
+
+fn cosine_similarity(left: &[f32; VECTOR_DIM], right: &[f32; VECTOR_DIM]) -> f32 {
+    left.iter().zip(right).map(|(a, b)| a * b).sum()
+}
+
+/// LATER-02: the local vector similarity between two author texts. Exposed
+/// for tests and for documenting the deterministic threshold; never stored
+/// as authority.
+pub fn local_vector_similarity(left: &str, right: &str) -> f32 {
+    cosine_similarity(&text_vector(left), &text_vector(right))
+}
+
 /// At most `limit` of `memories` for the chapter `query` describes, as
 /// `{chapter, subject, kind, memoryType, detail}`, each detail once at its
 /// newest: first what the people of the chapter (on stage or named in the
@@ -320,6 +412,14 @@ pub fn recall_within(
     max_chars: usize,
 ) -> RecallSelection {
     let plan_pairs = crate::chapter_craft::telling_pairs(query.text);
+    let query_vector = text_vector(query.text);
+    let query_has_vector = query_vector.iter().any(|value| *value > 0.0);
+    let query_axis_words = SEMANTIC_AXES
+        .iter()
+        .enumerate()
+        .filter(|(axis, _)| query_vector[*axis] > 0.0)
+        .flat_map(|(_, words)| words.iter().copied())
+        .collect::<Vec<_>>();
     let in_chapter = |subject: &str| {
         query
             .on_stage
@@ -377,17 +477,20 @@ pub fn recall_within(
                 0
             } else if a_person(&memory.subject) && PERSONAL_KINDS.contains(&memory.kind.as_str()) {
                 return None;
-            } else if crate::chapter_craft::telling_pairs(&format!(
-                "{}{}",
-                memory.subject, memory.detail
-            ))
-            .intersection(&plan_pairs)
-            .count()
-                >= RELEVANT_PAIRS
-            {
-                1
             } else {
-                2
+                let combined = format!("{}{}", memory.subject, memory.detail);
+                let lexical = crate::chapter_craft::telling_pairs(&combined)
+                    .intersection(&plan_pairs)
+                    .count();
+                let vector = query_has_vector
+                    && query_axis_words.iter().any(|word| combined.contains(*word))
+                    && cosine_similarity(&query_vector, &text_vector(&combined))
+                        >= VECTOR_SIMILARITY_THRESHOLD;
+                if lexical >= RELEVANT_PAIRS || vector {
+                    1
+                } else {
+                    2
+                }
             };
             Some((tier, memory))
         })

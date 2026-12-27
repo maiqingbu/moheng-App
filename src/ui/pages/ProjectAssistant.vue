@@ -1,4 +1,6 @@
 <script setup lang="ts">
+// 旧独立助手页：正式入口是作品页面里的 ProjectAssistantDock，/assistant 路由已重定向到作品页；
+// 保留本文件仅供既有 B11/B12 证据脚本做静态核对，不应在运行路由中重新挂载。
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
@@ -54,25 +56,30 @@ const setupDraft = ref<SetupChangeDraft | null>(null)
 // Batch 22: which authority the owner asks the assistant to draft a change for.
 const draftTarget = ref<SetupDraftTarget>('StoryBible')
 const setupDraftState = computed(() => store.commandState('assistant-change-proposal'))
-const displayValue = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value)
+const displayValue = (value: unknown) => Array.isArray(value) ? value.join('；') : typeof value === 'object' && value !== null ? Object.values(value as Record<string, unknown>).join('；') : String(value ?? '未提供')
 
 async function ask() {
+  const projectId = store.currentProjectId
   const session = await store.supportSession(question.value, 'DIAGNOSE')
-  if (session) {
+  if (session && store.currentProjectId === projectId) {
     presentation.value = presentAssistantSession(session)
     intentLabel.value = assistantIntentLabel(session.intent)
   }
 }
 
 async function prepareRepair() {
+  const projectId = store.currentProjectId
   repairVerificationIncomplete.value = false
   repairOutcomeUnknown.value = false
   repairKnownNotExecuted.value = false
   repairOutcomeResolved.value = false
   try {
-    plan.value = await store.prepareAssistantRepair(question.value)
+    const candidate = await store.prepareAssistantRepair(question.value)
+    if (store.currentProjectId !== projectId) return
+    plan.value = candidate
     intentLabel.value = assistantIntentLabel(plan.value.intent)
   } catch (error) {
+    if (store.currentProjectId !== projectId) return
     repairMessage.value = productErrorMessage(error, '暂时无法核对修复范围，请刷新当前作品后重试。')
     repairOpen.value = true
     return
@@ -92,16 +99,16 @@ async function authorizeRepair() {
     const execute = await store.authorizeAssistantRepair(plan.value)
     if (execute.receipt?.status === 'REPAIR_VERIFICATION_INCOMPLETE') {
       repairVerificationIncomplete.value = true
-      repairMessage.value = '修复已执行，但核对不完整。请前往写作页重新核对现有回执，不会再次执行修复。'
+      repairMessage.value = '修复已执行，但核对不完整。请前往写作页重新核对现有结果记录，不会再次执行修复。'
       return
     }
     repairVerificationIncomplete.value = false
     repairOutcomeResolved.value = true
     repairMessage.value = execute.receipt?.status === 'REPAIR_VERIFICATION_FAILED'
-      ? `${repairExecutionLabel(execute.receipt)}；请查看回执中的验证项。`
+      ? `${repairExecutionLabel(execute.receipt)}；请查看结果记录中的验证项。`
       : execute.finalStatus === 'committed' && execute.receipt?.status === 'REPAIR_VERIFIED'
         ? '修复已完成，并已重新核对结果。'
-        : execute.message || '修复执行未完成，请先查看写作页中的正式回执。'
+        : execute.message || '修复执行未完成，请先查看写作页中的正式结果记录。'
   } catch (error) {
     const authorization = store.commandState('assistant-authorize')
     if (authorization.confirmation === 'pending') {
@@ -126,21 +133,21 @@ async function authorizeRepair() {
 async function requeryRepairOutcome() {
   if (!plan.value || plan.value.action !== 'EXECUTABLE') return
   repairOutcomeUnknown.value = true
-  repairMessage.value = '正在重新读取现有正式回执；不会再次执行修复。'
+  repairMessage.value = '正在重新读取现有正式结果记录；不会再次执行修复。'
   try {
     const receipt = await store.requeryAssistantRepair(plan.value, 'assistant-execute')
     if (receipt?.receipt?.status === 'REPAIR_VERIFICATION_INCOMPLETE') {
       repairOutcomeUnknown.value = false
       repairVerificationIncomplete.value = true
-      repairMessage.value = '修复已执行，但核对不完整。请前往写作页重新核对现有回执，不会再次执行修复。'
+      repairMessage.value = '修复已执行，但核对不完整。请前往写作页重新核对现有结果记录，不会再次执行修复。'
       return
     }
     if (receipt) {
       repairOutcomeUnknown.value = false
       repairOutcomeResolved.value = true
       repairMessage.value = receipt.receipt?.status === 'REPAIR_VERIFICATION_FAILED'
-        ? `${repairExecutionLabel(receipt.receipt)}；请查看回执中的验证项。`
-        : '已从正式回执确认修复结果。'
+        ? `${repairExecutionLabel(receipt.receipt)}；请查看结果记录中的验证项。`
+        : '已从正式结果记录确认修复结果。'
       return
     }
   } catch {
@@ -150,7 +157,7 @@ async function requeryRepairOutcome() {
   repairOutcomeUnknown.value = state.repairOutcome !== 'not_executed'
   repairKnownNotExecuted.value = state.repairOutcome === 'not_executed'
   repairOutcomeResolved.value = false
-  repairMessage.value = state.message || '结果仍待确认；请重新读取现有正式回执，不会再次执行修复。'
+  repairMessage.value = state.message || '结果仍待确认；请重新读取现有正式结果记录，不会再次执行修复。'
 }
 
 async function proposeChange() {
@@ -347,7 +354,7 @@ onMounted(() => {
       <CommandFeedback :state="authState" />
       <CommandFeedback :state="executeState" />
       <p v-if="repairMessage" class="banner" :class="repairMessage.includes('完成') ? 'success' : 'warning'">{{ repairMessage }}</p>
-      <template #footer><button class="btn" @click="repairOpen=false">暂不处理</button><button v-if="repairVerificationIncomplete" class="btn primary" @click="router.push(`/projects/${store.currentProjectId}/production`)">前往写作页重新核对</button><button v-else-if="repairOutcomeUnknown" class="btn primary" @click="requeryRepairOutcome">重新读取现有回执</button><button v-else-if="repairKnownNotExecuted || repairOutcomeResolved" class="btn primary" @click="router.push(`/projects/${store.currentProjectId}/production`)">{{ repairKnownNotExecuted ? '前往写作页核对执行状态' : '查看写作页修复回执' }}</button><button v-else-if="authState.confirmation !== 'pending'" class="btn primary" :disabled="!plan || plan.action !== 'EXECUTABLE' || planState.status !== 'committed' || ['submitting','accepted','processing'].includes(authState.status)" @click="authorizeRepair">{{ authState.confirmation === 'confirmed' ? '继续执行已授权修复' : '我确认并执行修复' }}</button></template>
+      <template #footer><button class="btn" @click="repairOpen=false">暂不处理</button><button v-if="repairVerificationIncomplete" class="btn primary" @click="router.push(`/projects/${store.currentProjectId}/production`)">前往写作页重新核对</button><button v-else-if="repairOutcomeUnknown" class="btn primary" @click="requeryRepairOutcome">重新读取现有结果记录</button><button v-else-if="repairKnownNotExecuted || repairOutcomeResolved" class="btn primary" @click="router.push(`/projects/${store.currentProjectId}/production`)">{{ repairKnownNotExecuted ? '前往写作页核对执行状态' : '查看写作页修复结果记录' }}</button><button v-else-if="authState.confirmation !== 'pending'" class="btn primary" :disabled="!plan || plan.action !== 'EXECUTABLE' || planState.status !== 'committed' || ['submitting','accepted','processing'].includes(authState.status)" @click="authorizeRepair">{{ authState.confirmation === 'confirmed' ? '继续执行已授权修复' : '我确认并执行修复' }}</button></template>
     </BaseModal>
   </div>
 </template>

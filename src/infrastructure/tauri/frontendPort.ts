@@ -1,9 +1,14 @@
 import type {
+  AutopilotRunInput,
+  AutopilotRunReport,
+  AutopilotStatusProjection,
   BookHealthProjection,
   HealthSourcePage,
   CanonProjection,
   ChapterListItem,
   ChapterProjection,
+  ChapterVersionDetail,
+  ChapterVersionExport,
   ExportCapabilityProjection,
   ExportQueryProjection,
   ExportReceiptProjection,
@@ -46,6 +51,7 @@ import type {
   StorySetupProjection,
   CraftSetupProjection,
   OwnerCorrection,
+  WorkMemoryView,
   VersionProjection,
   VolumeDetailProjection,
   VolumeProgressProjection,
@@ -69,6 +75,31 @@ const invokeQuery = <T>(ipc: TauriInvoke, command: string, args?: unknown): Prom
     throw error
   })
 
+/**
+ * Owner commands (B07 planning, B14 endgame) answer with a wrapper
+ * `{finalStatus, receipt:{…}, result}`. The application layer speaks one flat
+ * `CommandReceipt`, so unwrap it here; otherwise a committed write looks like a
+ * binding change and the caller refuses its own receipt.
+ */
+export const normalizeCommandReceipt = (raw: unknown): CommandReceipt => {
+  if (!raw || typeof raw !== 'object') return raw as CommandReceipt
+  const envelope = raw as Record<string, unknown>
+  const nested = envelope.receipt
+  if (typeof envelope.commandId === 'string' || !nested || typeof nested !== 'object') {
+    return raw as CommandReceipt
+  }
+  const receipt = nested as Record<string, unknown>
+  const commandId = envelope.commandId ?? receipt.commandId
+  return {
+    ...receipt,
+    ...envelope,
+    ...(commandId === undefined ? {} : { commandId: String(commandId) }),
+    finalStatus: (envelope.finalStatus ?? receipt.finalStatus ?? 'committed') as CommandReceipt['finalStatus'],
+    message: String(envelope.message ?? receipt.message ?? '权威事务已完成，界面将重新查询。'),
+    acceptedAt: String(envelope.acceptedAt ?? receipt.acceptedAt ?? receipt.committedAt ?? ''),
+  } as CommandReceipt
+}
+
 export class TauriFrontendPort implements FrontendPort {
   constructor(private readonly ipc: TauriInvoke) {}
   queryProjectLibrary(): Promise<ProjectLibraryProjection> { return invokeQuery(this.ipc, 'query_project_library') }
@@ -76,21 +107,17 @@ export class TauriFrontendPort implements FrontendPort {
   queryCommandReceipt(request: { projectId: string; idempotencyKey: string }) { return invokeQuery<CommandReceipt | null>(this.ipc, 'query_command_receipt', { request }) }
   executeCommand(request: CommandRequest, onStatus?: (status: CommandStatus, message: string) => void): Promise<CommandReceipt> {
     onStatus?.('submitting', '正在提交正式事务')
-    return invokeQuery<CommandReceipt>(this.ipc, 'execute_command', { request }).then(receipt => {
+    return invokeQuery<CommandReceipt>(this.ipc, 'execute_command', { request }).then(raw => {
+      const receipt = normalizeCommandReceipt(raw)
       onStatus?.(receipt.finalStatus, receipt.message)
       return receipt
     })
   }
   queryGlobalSettings(): Promise<SettingsProjection> { return invokeQuery(this.ipc, 'query_global_settings') }
-  queryNarrativeState(request: NarrativeRuntimeQueryRequest): Promise<NarrativeStateProjection> { return invokeQuery(this.ipc, 'query_narrative_state', { request }) }
   queryContinuity(request: NarrativeRuntimeQueryRequest): Promise<ContinuityProjection> { return invokeQuery(this.ipc, 'query_continuity', { request }) }
   queryPendingWithdrawRequests(request: ProjectQueryRequest): Promise<PendingWithdrawRequestsProjection> { return invokeQuery(this.ipc, 'query_pending_withdraw_requests', { request }) }
-  queryVolumeProgress(request: NarrativeRuntimeQueryRequest & { volumeId: string; taskIds?: string[] }): Promise<VolumeProgressProjection> { return invokeQuery(this.ipc, 'query_volume_progress', { request }) }
-  queryContextManifest(request: NarrativeRuntimeQueryRequest & { executionMode?: 'OPENING_BOOTSTRAP' | 'LONG_FORM' }): Promise<NarrativeContextProjection> { return invokeQuery(this.ipc, 'query_context_manifest', { request }) }
-  queryPlanStale(request: NarrativeRuntimeQueryRequest & { compiledFromProjectRevision: number; compiledFromStateDigest: string; currentStateDigest?: string }): Promise<PlanStaleProjection> { return invokeQuery(this.ipc, 'query_plan_stale', { request }) }
   queryPlanRoute(request: Omit<NarrativeRuntimeQueryRequest, 'currentChapter'> & { volumeId: string }): Promise<PlanningRouteProjection> { return invokeQuery(this.ipc, 'query_plan_route', { request }) }
   queryVolumeLifecycle(request: ProjectQueryRequest & { volumeId: string }): Promise<VolumeLifecycleProjection> { return invokeQuery(this.ipc, 'query_volume_lifecycle', { request }) }
-  queryEndgameStatus(request: ProjectQueryRequest): Promise<CompletionStatusProjection> { return invokeQuery(this.ipc, 'query_endgame_status', { request }) }
   queryCompletionStatus(request: ProjectQueryRequest): Promise<CompletionStatusProjection> { return invokeQuery(this.ipc, 'query_completion_status', { request }) }
   queryEndgameMappingOptions(request: ProjectQueryRequest): Promise<EndgameMappingWorkflowProjection> { return invokeQuery(this.ipc, 'query_endgame_mapping_options', { request }) }
   queryEndgameAdvice(request: ProjectQueryRequest): Promise<SoftCreativeAdviceProjection> { return invokeQuery(this.ipc, 'query_endgame_advice', { request }) }
@@ -110,6 +137,7 @@ export class TauriFrontendPort implements FrontendPort {
   queryStorySetup(request: ProjectQueryRequest) { return invokeQuery<StorySetupProjection>(this.ipc, 'query_story_setup', { request }) }
   queryCraftSetup(request: ProjectQueryRequest) { return invokeQuery<CraftSetupProjection>(this.ipc, 'query_craft_setup', { request }) }
   queryOwnerCorrections(request: ProjectQueryRequest) { return invokeQuery<{ items: OwnerCorrection[] }>(this.ipc, 'query_owner_corrections', { request }) }
+  queryMemoryView(request: ProjectQueryRequest) { return invokeQuery<WorkMemoryView>(this.ipc, 'query_memory_view', { request }) }
   queryOpeningReady(request: ProjectQueryRequest) { return invokeQuery<OpeningReadyProjection>(this.ipc, 'query_opening_ready', { request }) }
   queryAssistantRepairPlan(request: ProjectQueryRequest & { question: string }) { return invokeQuery<AssistantRepairPlan>(this.ipc, 'query_assistant_repair_plan', { request }) }
   queryBackups(request: ProjectQueryRequest) { return invokeQuery<{ projectId: string; backups: BackupEntry[] }>(this.ipc, 'query_backups', { request }) }
@@ -123,8 +151,13 @@ export class TauriFrontendPort implements FrontendPort {
   queryChapterList(request: Parameters<FrontendPort['queryChapterList']>[0]) { return invokeQuery<PageResult<ChapterListItem>>(this.ipc, 'query_chapter_list', { request }) }
   queryChapterFinal(request: Parameters<FrontendPort['queryChapterFinal']>[0]) { return invokeQuery<ChapterProjection>(this.ipc, 'query_chapter_final', { request }) }
   queryChapterVersions(request: Parameters<FrontendPort['queryChapterVersions']>[0]) { return invokeQuery<PageResult<VersionProjection>>(this.ipc, 'query_chapter_versions', { request }) }
+  queryChapterVersion(request: Parameters<FrontendPort['queryChapterVersion']>[0]) { return invokeQuery<ChapterVersionDetail>(this.ipc, 'query_chapter_version', { request }) }
+  exportChapterVersion(request: Parameters<FrontendPort['exportChapterVersion']>[0]) { return invokeQuery<ChapterVersionExport>(this.ipc, 'export_chapter_version', { request }) }
+  queryExportDirectory() { return invokeQuery<{ defaultDirectory: string; source: 'SAVED' | 'SYSTEM_DEFAULT' }>(this.ipc, 'query_export_directory') }
+  setExportDirectory(request: { directory: string }) { return invokeQuery<{ defaultDirectory: string; source: 'SAVED' }>(this.ipc, 'set_export_directory', { request }) }
+  pickExportDirectory(request?: { startDirectory?: string }) { return invokeQuery<{ cancelled: boolean; directory: string | null }>(this.ipc, 'pick_export_directory', { request }) }
   queryExportCapability(request: ProjectQueryRequest) { return invokeQuery<ExportCapabilityProjection>(this.ipc, 'query_export_capability', { request }) }
-  createExport(request: { projectId: string; requestId: string; format: 'TXT' }) { return invokeQuery<ExportReceiptProjection>(this.ipc, 'create_export', { request }) }
+  createExport(request: { projectId: string; requestId: string; format: 'TXT'; volumeId?: string; outputDir?: string }) { return invokeQuery<ExportReceiptProjection>(this.ipc, 'create_export', { request }) }
   queryExportReceipt(request: { projectId: string; requestId: string }) { return invokeQuery<ExportQueryProjection>(this.ipc, 'query_export_receipt', { request }) }
   queryLatestExportReceipt(request: ProjectQueryRequest) { return invokeQuery<ExportQueryProjection>(this.ipc, 'query_latest_export_receipt', { request }) }
   queryCanon(request: ProjectQueryRequest) { return invokeQuery<CanonProjection>(this.ipc, 'query_canon', { request }) }
@@ -133,6 +166,31 @@ export class TauriFrontendPort implements FrontendPort {
   queryBookHealth(request: ProjectQueryRequest) { return invokeQuery<BookHealthProjection>(this.ipc, 'query_book_health', { request }) }
   queryBookHealthFactorSources(request: ProjectQueryRequest & { factorCode: string }) { return invokeQuery<HealthSourcePage>(this.ipc, 'query_book_health_factor_sources', { request }) }
   queryHistory(request: Parameters<FrontendPort['queryHistory']>[0]) { return invokeQuery<HistoryProjection>(this.ipc, 'query_history', { request }) }
+  queryAutopilotStatus(request: ProjectQueryRequest) { return invokeQuery<AutopilotStatusProjection>(this.ipc, 'query_autopilot_status', { request }) }
+  runAutopilot(request: AutopilotRunInput): Promise<AutopilotRunReport> {
+    const requestedAt = request.requestedAt ?? new Date().toISOString()
+    const random = typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const commandId = request.commandId ?? `autopilot-${request.projectId ?? 'new'}-${random}`
+    const payload: Record<string, unknown> = { maxSteps: request.maxSteps ?? 1, requestedAt }
+    if (request.projectId) payload.projectId = request.projectId
+    if (request.creation) payload.creation = request.creation
+    if (request.maxChapterAttempts != null) payload.maxChapterAttempts = request.maxChapterAttempts
+    if (request.targetChapters != null) payload.targetChapters = request.targetChapters
+    if (request.endingSummary) payload.endingSummary = request.endingSummary
+    if (request.autoHandoff != null) payload.autoHandoff = request.autoHandoff
+    const envelope: CommandRequest = {
+      type: 'autopilot_run',
+      commandId,
+      idempotencyKey: request.idempotencyKey ?? commandId,
+      projectId: request.projectId,
+      ...(request.expectedRevision != null ? { expectedRevision: request.expectedRevision } : {}),
+      requestedAt,
+      payload,
+    }
+    return invokeQuery<AutopilotRunReport>(this.ipc, 'execute_command', { request: envelope })
+  }
   queryChangeRequest(request: Parameters<FrontendPort['queryChangeRequest']>[0]) { return invokeQuery<Record<string, unknown>>(this.ipc, 'query_change_request', { request }) }
   queryProjectSettings(request: ProjectQueryRequest) { return invokeQuery<SettingsProjection>(this.ipc, 'query_project_settings', { request }) }
   searchFulltext(request: Parameters<FrontendPort['searchFulltext']>[0]) { return invokeQuery<PageResult<SearchHit>>(this.ipc, 'search_fulltext', { request }) }

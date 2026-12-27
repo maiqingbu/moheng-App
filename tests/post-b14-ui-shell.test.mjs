@@ -38,3 +38,13 @@ test('legacy assistant route redirects to the persistent dock instead of renderi
   assert.match(router, /path:\s*['"]\/projects\/:id\/assistant['"][\s\S]*redirect:\s*to\s*=>/)
   assert.doesNotMatch(router, /path:\s*['"]\/projects\/:id\/assistant['"][\s\S]*component:\s*ProjectAssistant/)
 })
+
+test('the persistent assistant dock can draft book and volume changes for history approval', () => {
+  const dock = read('src/ui/components/ProjectAssistantDock.vue')
+  assert.match(dock, /起草规划修改/)
+  assert.match(dock, /value="BookPlan"/)
+  assert.match(dock, /value="VolumePlan"/)
+  assert.match(dock, /store\.draftSetupChange\(/)
+  assert.match(dock, /setupChangeRequest\(/)
+  assert.match(dock, /changeRequestId[\s\S]*?\/history|\/history[\s\S]*?changeRequestId/)
+})

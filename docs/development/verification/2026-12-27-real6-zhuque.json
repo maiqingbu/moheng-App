@@ -1,0 +1,469 @@
+{
+ "date": "2026-12-27",
+ "task": "真模跨章人味 / 朱雀复测（3 章新写 + 续写 3 章，共 6 章）与全库只读审查",
+ "service": "https://matrix.tencent.com/ai-detect/",
+ "account": "负责人默认 Chrome 已登录账号（荷序十一·清砚），本轮 6 章检测配额 20→14",
+ "entry": "src-tauri/tests/real_provider_three_chapters.rs ignored 集成测试（MOHENG_REAL_APP_DATA_DIR 指向隔离副本；MOHENG_RUN_REAL_CLOSED_LOOP=1、MOHENG_REAL_CLOSED_LOOP_CHAPTERS=6；每章经 planning_prepare_next_chapter → planning_compile_chapter_plan → production_start 正式生产命令链，章节 COMMITTED v1）",
+ "environment": {
+  "isolatedAppDataDir": "/private/tmp/moheng-real-6ch-20261227（由本机 ~/Library/Application Support/com.moheng.ai-novel-production-system 整目录 ditto 复制；原始作品库未写入）",
+  "catalogPathRewrite": "隔离副本 catalog.db 的 projects.project_path 由原数据目录重写为副本路径；不改写时 resolve_registered_project_path 返回 PathOutsideRoot，原创性语料不完整，签约评估 C0-3 等 NOT_VERIFIED",
+  "endpoint": "https://ws-a4ht0p7fdc83x4x4.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+  "providerSettingsModelRouting": {
+   "main/modelId": "qwen3.8-flash",
+   "auditModelId": "qwen-plus",
+   "renderModelId": "deepseek-v4.1-flash"
+  },
+  "modelsActuallyCalled": {
+   "deepseek-v4.1-flash": {
+    "ADJUST_CHAPTER_LENGTH": 3,
+    "CUT_CHAPTER": 1,
+    "RENDER_CHAPTER_CRAFT": 7,
+    "REWRITE_PASSAGES": 7
+   },
+   "qwen-plus": {
+    "AUDIT_EXTRACT": 11,
+    "CHECK_BOOK_CONTINUATION": 5,
+    "CHECK_CONTINUITY": 13,
+    "CONFIRM_BOOK_CONTINUATION": 3,
+    "CONFIRM_NARRATIVE_CONTINUITY": 2,
+    "OPENING_SIGNING_EVALUATION": 3,
+    "PLAN_BOOK_DIRECTION": 7,
+    "PLAN_CHAPTER_CRAFT": 18,
+    "SELECT_MAIN_EVENT": 7,
+    "VERIFY_STAGE_STEP": 5
+   },
+   "qwen3.8-flash": {
+    "GENERATE_STORY_BIBLE": 1,
+    "GENERATE_STORY_DIRECTIONS": 1
+   }
+  },
+  "credential": "macOS 钥匙串（服务 com.moheng.ai-novel-production，账号 provider-api-key）；provider-settings.json 中 secretStatus=NOT_CONFIGURED、capabilityStatus=UNAVAILABLE 为派生展示字段，不影响实测调用"
+ },
+ "project": {
+  "projectId": "prj:503ba45f47bd5914301eb83d",
+  "title": "Harness 真实三章验收 1798378347778",
+  "chaptersCommitted": 6,
+  "finalChapters": 6,
+  "allFinalVersion": 1,
+  "status": "PASS"
+ },
+ "chapters": [
+  {
+   "chapterNo": 1,
+   "chapterId": "chap:2f49d0480bd6170d7d849c9b",
+   "title": "记忆修复的代价",
+   "wordCount": 1871,
+   "finalArtifactId": "art:13807e92a963ddb7c4f77da9",
+   "finalVersion": 1,
+   "bodyChars": 2025,
+   "bodySha256": "d6a6e29e8260d4c823be1949e6613ac615389e2135027132fe969eb5a0ac9b4d",
+   "zhuqueFileSha256": "d6a6e29e8260d4c823be1949e6613ac615389e2135027132fe969eb5a0ac9b4d",
+   "localStyle": {
+    "chars": 1871,
+    "sentences": 137,
+    "sent_mean": 13.7,
+    "sent_std": 9.5,
+    "short_ratio": 0.36,
+    "long_ratio": 0.04,
+    "max_sentence": 52,
+    "paragraphs": 78,
+    "single_sentence_paragraphs": 20,
+    "max_paragraph_sentences": 5,
+    "ellipsis": 4,
+    "dialogue_ratio": 0.29,
+    "stock_tropes": 0,
+    "cliche_per_kchar": 0.5,
+    "cliche_top": [],
+    "commas_per_sentence": 0.74
+   },
+   "humanity": {
+    "ruleVersion": "humanity.r1",
+    "advisory": true,
+    "score": 77,
+    "status": "attention",
+    "findings": [
+     {
+      "code": "humanity_precise_numbers",
+      "severity": "MEDIUM"
+     },
+     {
+      "code": "humanity_template_phrases",
+      "severity": "HIGH"
+     }
+    ]
+   },
+   "zhuque": {
+    "humanFeaturePercent": 13.14,
+    "suspectedAiPercent": 86.86,
+    "aiFeaturePercent": 0.0,
+    "verdict": "人工创作特征较弱",
+    "remainAfter": 19,
+    "screenshot": "docs/development/verification/2026-12-27-real6-zhuque-ch1.jpg"
+   }
+  },
+  {
+   "chapterNo": 2,
+   "chapterId": "chap:ae12cd4264a85bce36332863",
+   "title": "伪造权限卡",
+   "wordCount": 2414,
+   "finalArtifactId": "art:ab1fef5dc8625901a652cc10",
+   "finalVersion": 1,
+   "bodyChars": 2678,
+   "bodySha256": "ed801623c984e5c4fdd0fef218f1ff89b66b1f9bb27203dfca715961840debc7",
+   "zhuqueFileSha256": "ed801623c984e5c4fdd0fef218f1ff89b66b1f9bb27203dfca715961840debc7",
+   "localStyle": {
+    "chars": 2414,
+    "sentences": 173,
+    "sent_mean": 14.0,
+    "sent_std": 8.3,
+    "short_ratio": 0.38,
+    "long_ratio": 0.01,
+    "max_sentence": 39,
+    "paragraphs": 133,
+    "single_sentence_paragraphs": 70,
+    "max_paragraph_sentences": 5,
+    "ellipsis": 2,
+    "dialogue_ratio": 0.39,
+    "stock_tropes": 0,
+    "cliche_per_kchar": 0.0,
+    "cliche_top": [],
+    "commas_per_sentence": 0.71
+   },
+   "humanity": {
+    "ruleVersion": "humanity.r1",
+    "advisory": true,
+    "score": 82,
+    "status": "ok",
+    "findings": [
+     {
+      "code": "humanity_simile_density",
+      "severity": "MEDIUM"
+     },
+     {
+      "code": "humanity_precise_numbers",
+      "severity": "MEDIUM"
+     }
+    ]
+   },
+   "zhuque": {
+    "humanFeaturePercent": 0.0,
+    "suspectedAiPercent": 100.0,
+    "aiFeaturePercent": 0.0,
+    "verdict": "未发现明显的人工创作特征",
+    "remainAfter": 18,
+    "screenshot": "docs/development/verification/2026-12-27-real6-zhuque-ch2.jpg"
+   }
+  },
+  {
+   "chapterNo": 3,
+   "chapterId": "chap:c94cbe23c342a0b98ad6f500",
+   "title": "B2-7号柜",
+   "wordCount": 1944,
+   "finalArtifactId": "art:0cd8f0b8575b7d37552d102c",
+   "finalVersion": 1,
+   "bodyChars": 2126,
+   "bodySha256": "6aa787e0def37b6408027302d437c69317aac340da0fa67b3e035d2aa4debed8",
+   "zhuqueFileSha256": "6aa787e0def37b6408027302d437c69317aac340da0fa67b3e035d2aa4debed8",
+   "localStyle": {
+    "chars": 1944,
+    "sentences": 118,
+    "sent_mean": 16.5,
+    "sent_std": 9.3,
+    "short_ratio": 0.22,
+    "long_ratio": 0.05,
+    "max_sentence": 43,
+    "paragraphs": 92,
+    "single_sentence_paragraphs": 66,
+    "max_paragraph_sentences": 4,
+    "ellipsis": 0,
+    "dialogue_ratio": 0.17,
+    "stock_tropes": 0,
+    "cliche_per_kchar": 0.0,
+    "cliche_top": [],
+    "commas_per_sentence": 0.97
+   },
+   "humanity": {
+    "ruleVersion": "humanity.r1",
+    "advisory": true,
+    "score": 82,
+    "status": "ok",
+    "findings": [
+     {
+      "code": "humanity_simile_density",
+      "severity": "MEDIUM"
+     },
+     {
+      "code": "humanity_precise_numbers",
+      "severity": "MEDIUM"
+     }
+    ]
+   },
+   "zhuque": {
+    "humanFeaturePercent": 0.0,
+    "suspectedAiPercent": 87.02,
+    "aiFeaturePercent": 12.98,
+    "verdict": "未发现明显的人工创作特征",
+    "remainAfter": 17,
+    "screenshot": "docs/development/verification/2026-12-27-real6-zhuque-ch3.jpg"
+   }
+  },
+  {
+   "chapterNo": 4,
+   "chapterId": "chap:5eb0e7ece489341c84a54b5a",
+   "title": "三道划痕的证人",
+   "wordCount": 1844,
+   "finalArtifactId": "art:9ab59061d83e996a3a1c42c6",
+   "finalVersion": 1,
+   "bodyChars": 2006,
+   "bodySha256": "88ad9a981c9a5c18a2099f77924925996242514b768f31d8f2819aa5a73a5989",
+   "zhuqueFileSha256": "88ad9a981c9a5c18a2099f77924925996242514b768f31d8f2819aa5a73a5989",
+   "localStyle": {
+    "chars": 1844,
+    "sentences": 137,
+    "sent_mean": 13.5,
+    "sent_std": 8.4,
+    "short_ratio": 0.36,
+    "long_ratio": 0.01,
+    "max_sentence": 42,
+    "paragraphs": 82,
+    "single_sentence_paragraphs": 27,
+    "max_paragraph_sentences": 5,
+    "ellipsis": 0,
+    "dialogue_ratio": 0.34,
+    "stock_tropes": 0,
+    "cliche_per_kchar": 0.0,
+    "cliche_top": [],
+    "commas_per_sentence": 0.77
+   },
+   "humanity": {
+    "ruleVersion": "humanity.r1",
+    "advisory": true,
+    "score": 92,
+    "status": "ok",
+    "findings": [
+     {
+      "code": "humanity_precise_numbers",
+      "severity": "MEDIUM"
+     }
+    ]
+   },
+   "zhuque": {
+    "humanFeaturePercent": 0.0,
+    "suspectedAiPercent": 100.0,
+    "aiFeaturePercent": 0.0,
+    "verdict": "未发现明显的人工创作特征",
+    "remainAfter": 16,
+    "screenshot": "docs/development/verification/2026-12-27-real6-zhuque-ch4.jpg"
+   }
+  },
+  {
+   "chapterNo": 5,
+   "chapterId": "chap:5105c2f40e354d7b19729997",
+   "title": "沙沙声里的铅字",
+   "wordCount": 1925,
+   "finalArtifactId": "art:666c4f9aef39ec93e68a4c1f",
+   "finalVersion": 1,
+   "bodyChars": 2035,
+   "bodySha256": "fb69cb4536fc9e531cb7c8c20d1be32f6f5a1fecec7b69d6bb651385754f20ef",
+   "zhuqueFileSha256": "fb69cb4536fc9e531cb7c8c20d1be32f6f5a1fecec7b69d6bb651385754f20ef",
+   "localStyle": {
+    "chars": 1925,
+    "sentences": 119,
+    "sent_mean": 16.2,
+    "sent_std": 10.5,
+    "short_ratio": 0.27,
+    "long_ratio": 0.07,
+    "max_sentence": 50,
+    "paragraphs": 56,
+    "single_sentence_paragraphs": 15,
+    "max_paragraph_sentences": 5,
+    "ellipsis": 10,
+    "dialogue_ratio": 0.07,
+    "stock_tropes": 0,
+    "cliche_per_kchar": 0.0,
+    "cliche_top": [],
+    "commas_per_sentence": 0.93
+   },
+   "humanity": {
+    "ruleVersion": "humanity.r1",
+    "advisory": true,
+    "score": 92,
+    "status": "ok",
+    "findings": [
+     {
+      "code": "humanity_precise_numbers",
+      "severity": "MEDIUM"
+     }
+    ]
+   },
+   "zhuque": {
+    "humanFeaturePercent": 0.0,
+    "suspectedAiPercent": 100.0,
+    "aiFeaturePercent": 0.0,
+    "verdict": "未发现明显的人工创作特征",
+    "remainAfter": 15,
+    "screenshot": "docs/development/verification/2026-12-27-real6-zhuque-ch5.jpg"
+   }
+  },
+  {
+   "chapterNo": 6,
+   "chapterId": "chap:d17333d94b91657ca4769f56",
+   "title": "三道划痕的坐标",
+   "wordCount": 2071,
+   "finalArtifactId": "art:49f5b6a791a05f4dbdd69179",
+   "finalVersion": 1,
+   "bodyChars": 2233,
+   "bodySha256": "4a24a753730f40f57d3aaf43465eb8c99750b888c5664a8860f9345f4e2f6859",
+   "zhuqueFileSha256": "4a24a753730f40f57d3aaf43465eb8c99750b888c5664a8860f9345f4e2f6859",
+   "localStyle": {
+    "chars": 2071,
+    "sentences": 142,
+    "sent_mean": 14.6,
+    "sent_std": 9.1,
+    "short_ratio": 0.39,
+    "long_ratio": 0.01,
+    "max_sentence": 39,
+    "paragraphs": 82,
+    "single_sentence_paragraphs": 13,
+    "max_paragraph_sentences": 5,
+    "ellipsis": 0,
+    "dialogue_ratio": 0.44,
+    "stock_tropes": 0,
+    "cliche_per_kchar": 0.5,
+    "cliche_top": [],
+    "commas_per_sentence": 0.77
+   },
+   "humanity": {
+    "ruleVersion": "humanity.r1",
+    "advisory": true,
+    "score": 92,
+    "status": "ok",
+    "findings": [
+     {
+      "code": "humanity_precise_numbers",
+      "severity": "MEDIUM"
+     }
+    ]
+   },
+   "zhuque": {
+    "humanFeaturePercent": 0.0,
+    "suspectedAiPercent": 100.0,
+    "aiFeaturePercent": 0.0,
+    "verdict": "未发现明显的人工创作特征",
+    "remainAfter": 14,
+    "screenshot": "docs/development/verification/2026-12-27-real6-zhuque-ch6.jpg"
+   }
+  }
+ ],
+ "localStyleSummary": {
+  "adjacent_fourgram_jaccard": [
+   0.013,
+   0.015,
+   0.016,
+   0.015,
+   0.008
+  ],
+  "note": "本地规则风格指标（短句/句长标准差/口语对话占比/套话计数/相邻章 n-gram 相似度）；只作对照，不替代朱雀"
+ },
+ "modelRuns": {
+  "total": 94,
+  "byStatus": {
+   "COMPLETED": 90,
+   "FAILED": 4
+  },
+  "byCapability": {
+   "ADJUST_CHAPTER_LENGTH": {
+    "COMPLETED": 3
+   },
+   "AUDIT_EXTRACT": {
+    "COMPLETED": 10,
+    "FAILED": 1
+   },
+   "CHECK_BOOK_CONTINUATION": {
+    "COMPLETED": 5
+   },
+   "CHECK_CONTINUITY": {
+    "COMPLETED": 13
+   },
+   "CONFIRM_BOOK_CONTINUATION": {
+    "COMPLETED": 3
+   },
+   "CONFIRM_NARRATIVE_CONTINUITY": {
+    "COMPLETED": 2
+   },
+   "CUT_CHAPTER": {
+    "COMPLETED": 1
+   },
+   "GENERATE_STORY_BIBLE": {
+    "COMPLETED": 1
+   },
+   "GENERATE_STORY_DIRECTIONS": {
+    "COMPLETED": 1
+   },
+   "OPENING_SIGNING_EVALUATION": {
+    "COMPLETED": 2,
+    "FAILED": 1
+   },
+   "PLAN_BOOK_DIRECTION": {
+    "COMPLETED": 5,
+    "FAILED": 2
+   },
+   "PLAN_CHAPTER_CRAFT": {
+    "COMPLETED": 18
+   },
+   "RENDER_CHAPTER_CRAFT": {
+    "COMPLETED": 7
+   },
+   "REWRITE_PASSAGES": {
+    "COMPLETED": 7
+   },
+   "SELECT_MAIN_EVENT": {
+    "COMPLETED": 7
+   },
+   "VERIFY_STAGE_STEP": {
+    "COMPLETED": 5
+   }
+  },
+  "actualSettledCents": 139,
+  "actualTokens": 1130771,
+  "reservedCents": 166,
+  "note": "94 次真实模型调用，ACTUAL 记账 139 分（¥1.39），预留合计 166 分（¥1.66），token 合计 1,130,771；每章 PLAN_CHAPTER_CRAFT 固定 3 次（attempt_no 1/2/3，18/94 次）；RENDER_CHAPTER_CRAFT 7 次全部 COMPLETED；失败 4 次（AUDIT_EXTRACT 1、OPENING_SIGNING_EVALUATION 1、PLAN_BOOK_DIRECTION 2）为真实重试"
+ },
+ "incidents": [
+  "首次真模（run1）：第 1–3 章正文已 COMMITTED，但续写前签约评估返回 NOT_VERIFIED（C0-3 等项 detail: corpus complete:false）；根因是隔离副本 catalog 内绝对路径指向原数据目录，读取其他作品时 PathOutsideRoot；重写路径后重评 PASS。",
+  "run2：book_plan_revise 返回 B07_BOOK_DIRECTION_REQUIRED，测试夹具按不可重试处理而 panic；夹具改为重试条件后继续，未改产品代码。",
+  "run3：第 5 章 production_start 报 project writer already open（夹具同一线程仍持有 ProjectHandle）；夹具显式 drop 连接后继续。",
+  "run4：第 4 章已 COMMITTED 后夹具重复 production_start 报 B08_CHAPTER_ALREADY_COMMITTED；夹具增加已提交章节跳过（resume 逻辑）。",
+  "第 4 章朱雀上传后出现滑块安全验证，由负责人在默认 Chrome 手动完成后继续。",
+  "真模运行中 AUDIT_EXTRACT 出现 182s 超时/输出截断类失败后重试成功；1 次签约评估失败重试成功。"
+ ],
+ "baselineComparisons": {
+  "golden3_2026_12_24": {
+   "ch1": [
+    0,
+    100,
+    0
+   ],
+   "ch2": [
+    0,
+    100,
+    0
+   ],
+   "ch3": [
+    31.07,
+    68.93,
+    0
+   ],
+   "note": "2026-12-24 golden3 验收记录三章均未达“人工创作特征显著”，按 WRITE-05 不通过（见 2026-12-24-golden3-acceptance.json）"
+  },
+  "p106_2026_12_24": {
+   "chapter26": [
+    100,
+    0,
+    0
+   ],
+   "note": "P1-06 v5 提示词在既有 25 章作品第 26 章单章测得人工 100%（2026-12-24-p106-zhuque.json），使用 qwen3.8-flash；本轮应用当前保存的渲染模型路由为 deepseek-v4.1-flash（renderModelId），6 章均未复现该结果"
+  }
+ },
+ "conclusion": "6 章（3 章新写 + 续写 3 章）在应用当前保存的模型路由下全部 COMMITTED v1（总字数 12,069；实际 139 分/94 次调用），但朱雀检测 6 章均未达“人工创作特征显著”：第 1 章人工 13.14%/疑似AI 86.86%（“人工创作特征较弱”），其余 5 章人工 0%/疑似AI 87.02–100%（“未发现明显的人工创作特征”，第 3 章另有 AI 特征 12.98%）。内部 humanity 规则分 77/82/82/92/92/92 标注 ok，与朱雀判定明显脱节。结论：跨章人味复测未通过（WRITE-05 阈值未达），P1-06 “已完成”仅基于第 26 章单章 qwen3.8-flash 结果，不能代表应用当前渲染模型与整本书；同步将 docs 中 P1-06/WRITE-05/R9-08 状态由已完成回退为部分完成（待继续改提示词/模型路由后复测），并登记本次全库只读审查问题清单。"
+}

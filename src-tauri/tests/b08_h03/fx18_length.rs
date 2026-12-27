@@ -33,6 +33,10 @@ impl LengthGateway {
 }
 
 impl ProductionModelGateway for LengthGateway {
+    fn allows_derived_story_bible(&self) -> bool {
+        false
+    }
+
     fn enforces_chapter_length(&self) -> bool {
         true
     }
@@ -189,11 +193,7 @@ fn fx18_plan_sized_below_the_range_is_written_and_reported() {
         .manager
         .open("p-fx18-thin-plan", "FX18 length", NOW)
         .unwrap();
-    assert_held_back(
-        &connection,
-        "p-fx18-thin-plan",
-        "B08_PLAN_LENGTH_OUT_OF_RANGE",
-    );
+    assert_length_plan_reminder(&connection, "p-fx18-thin-plan");
 }
 
 fn crate_head_missing(connection: &Connection, project_id: &str, chapter_id: &str) -> bool {
@@ -311,11 +311,7 @@ fn fx18_long_form_plan_compile_is_sized_for_the_chapter_range() {
         .manager
         .open("p-fx18-long-thin", "FX18 long", NOW)
         .unwrap();
-    assert_held_back(
-        &connection,
-        "p-fx18-long-thin",
-        "B08_PLAN_LENGTH_OUT_OF_RANGE",
-    );
+    assert_length_plan_reminder(&connection, "p-fx18-long-thin");
 }
 
 #[test]
@@ -396,4 +392,16 @@ fn fx18_opening_retry_keeps_the_range_chosen_for_the_chapter() {
         final_word_count(&state, project_id, &chapter_id),
         Some(3500)
     );
+}
+
+fn assert_length_plan_reminder(connection: &Connection, project_id: &str) {
+    let reminders: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM decisions d, json_each(d.payload_json, '$.heldBack') item
+         WHERE d.project_id=?1 AND d.decision_type='AUDIT_REMINDER'
+           AND json_extract(item.value, '$.field')='plan'
+           AND json_extract(item.value, '$.reason')='B08_PLAN_LENGTH_OUT_OF_RANGE'",
+        [project_id],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(reminders, 1);
 }

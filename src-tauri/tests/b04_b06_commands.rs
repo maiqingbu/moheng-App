@@ -831,6 +831,40 @@ fn b04_b06_overview_rebuilds_chapter_counts_from_authoritative_rows() {
     assert_eq!(overview["recentChapters"].as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn overview_current_volume_reads_authoritative_progress_and_prefers_unclosed_volume() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = KernelState::new(AppPaths::new(temp.path()));
+    let project_id = "p-overview-current-volume";
+    let request = json!({"projectId": project_id});
+    let connection = state.manager.create(project_id, "Volume overview", NOW).unwrap();
+
+    let overview = query_project_overview_impl(&state, request.clone()).unwrap();
+    assert!(overview["currentVolume"].is_null());
+
+    let (volume_id, _) = seed_authority(&connection, project_id);
+    let overview = query_project_overview_impl(&state, request.clone()).unwrap();
+    assert_eq!(
+        overview["currentVolume"],
+        json!({"id": volume_id, "number": 1, "title": "Volume", "progress": 1.0 / 3.0}),
+    );
+
+    connection
+        .execute("UPDATE volumes SET status='CLOSED' WHERE volume_id=?1", [&volume_id])
+        .unwrap();
+    connection.execute(
+        "INSERT INTO volumes(volume_id,project_id,book_id,volume_no,title,status,chapter_start,chapter_end,target_words,created_at,updated_at)
+         SELECT 'vol:overview-next',project_id,book_id,2,'Next','READY',4,6,1000,?2,?2
+         FROM volumes WHERE volume_id=?1",
+        libsql_rusqlite::params![volume_id, NOW],
+    ).unwrap();
+    let overview = query_project_overview_impl(&state, request).unwrap();
+    assert_eq!(
+        overview["currentVolume"],
+        json!({"id": "vol:overview-next", "number": 2, "title": "Next", "progress": 0.0}),
+    );
+}
+
 fn assert_context_manifest_blocks_hard_overflow(
     source: &str,
     insert_overflow: impl FnOnce(&Connection, &str, &str),

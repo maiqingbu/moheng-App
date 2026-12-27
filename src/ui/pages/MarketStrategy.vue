@@ -4,6 +4,7 @@ import PageHeader from '../components/PageHeader.vue'
 import CommandFeedback from '../components/CommandFeedback.vue'
 import { useProjectStore } from '../stores/projectStore'
 import type { MarketSourceStatus } from '../../application/contracts'
+import { sanitizeProductText } from '../presentation/productLanguage'
 
 const store = useProjectStore()
 const strategy = computed(() => store.marketStrategy)
@@ -14,6 +15,8 @@ const selectState = computed(() => store.commandState(selectKey))
 const busy = computed(() => store.isWorkspaceLoading('market') || ['submitting', 'accepted', 'processing'].includes(refreshState.value.status) || ['submitting', 'accepted', 'processing'].includes(selectState.value.status))
 
 onMounted(() => void store.loadMarket())
+
+const marketKindLabel = (value: unknown) => sanitizeProductText(value, '市场方向')
 
 function statusLabel(status: MarketSourceStatus | 'INDEXED') {
   const labels: Record<MarketSourceStatus | 'INDEXED', string> = {
@@ -129,7 +132,7 @@ async function selectOpportunity(marketOpportunityId: string) {
 
       <div class="metric-grid section">
         <article class="metric-card"><span class="muted">目标平台</span><strong>{{ strategy.targetPlatform || '未指定' }}</strong><small>以平台官方规则为准</small></article>
-        <article class="metric-card"><span class="muted">策略摘要</span><strong>{{ strategy.strategyTitle }}</strong><small>{{ strategy.readerPromise }}</small></article>
+        <article class="metric-card"><span class="muted">策略要点</span><strong>{{ strategy.strategyTitle }}</strong><small>{{ strategy.readerPromise }}</small></article>
         <article class="metric-card"><span class="muted">最近观察</span><strong>{{ observedTime(strategy.snapshotCollectedAtEpochMs) }}</strong><small v-if="strategy.nextReview">下次复核：{{ humanDate(strategy.nextReview) }}</small></article>
       </div>
 
@@ -137,7 +140,7 @@ async function selectOpportunity(marketOpportunityId: string) {
         <div class="section-head"><div><h2>官方出版展示样本</h2><p class="muted" style="font-size:12px">展示样本不代表销量、阅读量、收入、市场份额或题材趋势。</p></div></div>
         <div v-if="strategy.opportunities.length" class="market-grid">
           <article v-for="item in strategy.opportunities" :key="item.id" class="market-card">
-            <span class="badge">{{ item.kind }}</span>
+            <span class="badge">{{ marketKindLabel(item.kind) }}</span>
             <h3>{{ item.title }}</h3>
             <div class="market-meta">{{ item.platform }} · {{ item.direction }}</div>
             <div class="score-grid">

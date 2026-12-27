@@ -5,6 +5,7 @@ import PageHeader from '../components/PageHeader.vue'
 import CommandFeedback from '../components/CommandFeedback.vue'
 import { useProjectStore } from '../stores/projectStore'
 import type { CommandType } from '../../application/contracts'
+import { productErrorMessage } from '../presentation/productLanguage'
 import {
   bibleProblems,
   bibleSummary,
@@ -13,6 +14,7 @@ import {
   listToLines,
   sampleReadiness,
   storyBibleGenerateRequest,
+  styleCardProblems,
   styleCardGenerateRequest,
   styleSummary,
   TARGET_LABELS,
@@ -28,7 +30,7 @@ const projectPath = (suffix: string) => `/projects/${store.currentProjectId ?? '
 const busy = (key: string) => ['submitting', 'accepted', 'processing'].includes(store.commandState(key).status)
 
 onMounted(async () => {
-  try { await store.loadCraftSetup(true) } catch { loadError.value = '故事底稿与风格卡暂时无法读取，请重新打开本页。' }
+  try { await store.loadCraftSetup(true) } catch (cause) { loadError.value = productErrorMessage(cause, '故事底稿与风格卡暂时无法读取，请重新打开本页。') }
 })
 
 /** Runs a command; the store reloads this projection once it commits. */
@@ -73,6 +75,7 @@ const readiness = computed(() => sampleReadiness(sampleText.value, setup.value?.
 const LINE_FIELDS = ['openingStructure', 'rules', 'forbidden'] as const
 const cardEdit = ref<{ candidateId: string; draft: Json } | null>(null)
 const cardDraft = computed(() => cardEdit.value?.draft ?? null)
+const cardProblems = computed(() => (cardDraft.value ? styleCardProblems(cardDraft.value) : []))
 
 watch(() => setup.value?.sample?.text, text => { if (text && !sampleText.value) sampleText.value = text }, { immediate: true })
 
@@ -100,6 +103,7 @@ async function confirmCard() {
   if (!edit || busy('style-card-confirm')) return
   const card = { ...edit.draft }
   for (const field of LINE_FIELDS) card[field] = linesToList(edit.draft[field])
+  if (styleCardProblems(card).length) return
   if (await run('style-card-confirm', craftConfirmRequest('card', edit.candidateId, card))) cardEdit.value = null
 }
 </script>
@@ -244,10 +248,11 @@ async function confirmCard() {
           <label class="field"><span class="field-label">开篇结构（每行一步）</span><textarea v-model="cardDraft.openingStructure" class="textarea" /></label>
           <label class="field"><span class="field-label">写法规则（每行一条，4–10 条）</span><textarea v-model="cardDraft.rules" class="textarea" /></label>
           <label class="field"><span class="field-label">禁用写法（每行一条）</span><textarea v-model="cardDraft.forbidden" class="textarea" /></label>
+          <div v-if="cardProblems.length" class="banner warning"><div><div class="banner-title">确认前还需要修改</div><div class="banner-copy">{{ cardProblems.join('；') }}</div></div></div>
           <CommandFeedback :state="store.commandState('style-card-confirm')" @confirm="store.confirmCommandResult('style-card-confirm')" />
           <div class="actions" style="justify-content:flex-end">
             <button class="btn" @click="cardEdit = null">取消</button>
-            <button class="btn primary" :disabled="busy('style-card-confirm')" @click="confirmCard">确认这版风格卡</button>
+            <button class="btn primary" :disabled="busy('style-card-confirm') || cardProblems.length > 0" @click="confirmCard">确认这版风格卡</button>
           </div>
         </div>
       </section>

@@ -1,0 +1,34 @@
+{
+  "schema": "moheng-v2.1-r2-document-revision-r1",
+  "status": "DOCUMENT_REVISED",
+  "sourceBaseline": "bc1878bce9613a7ffb184227531372177d72bdeb",
+  "alignmentStatus": "NOT_REVALIDATED_DOCUMENT_ONLY",
+  "architecture": {
+    "file": "墨衡_V2.1_完整技术架构_R2_FROZEN_2026-08-31.md",
+    "sha256": "4b092ad955053d2d1cdfec1bce300e13cd6ece91d54b623d058650fd6029dc67"
+  },
+  "prd": {
+    "file": "墨衡_V2.1_完整需求文档_PRD_R2_FROZEN_2026-08-31.md",
+    "sha256": "a98ae88abbc5c72669de68deeda7b709a3ee9453919259e0ae306a503493ccc1"
+  },
+  "historicalR1Preserved": true,
+  "h00CodexModified": false,
+  "creativeSkillsModified": false,
+  "originalFreeze": {
+    "schema": "moheng-v2.1-r2-freeze-r1",
+    "status": "FROZEN",
+    "sourceBaseline": "bc1878bce9613a7ffb184227531372177d72bdeb",
+    "alignmentStatus": "FINAL_PASS",
+    "architecture": {
+      "file": "墨衡_V2.1_完整技术架构_R2_FROZEN_2026-08-31.md",
+      "sha256": "63e5fe27ab343152f5a42cdf18c16eaf19edf463cd44242f0b077bf435b5adf7"
+    },
+    "prd": {
+      "file": "墨衡_V2.1_完整需求文档_PRD_R2_FROZEN_2026-08-31.md",
+      "sha256": "2bec0a910c809c7c62b228c5bf8b88348ec8a1857a5a987e2908dc40069a2c06"
+    }
+  },
+  "revisionDate": "2026-09-19",
+  "scope": "PRD consistency corrections and architecture alignment; no code review or implementation verification",
+  "sourceBaselineMeaning": "Historical freeze baseline only; not the current source or acceptance result"
+}

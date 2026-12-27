@@ -401,6 +401,27 @@
       "action"
      ],
      "additionalProperties": false
+    },
+    "landmarks": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "scene": {
+        "type": "integer",
+        "minimum": 1
+       },
+       "action": {
+        "type": "string",
+        "minLength": 1
+       }
+      },
+      "required": [
+       "scene",
+       "action"
+      ],
+      "additionalProperties": false
+     }
     }
    },
    "required": [

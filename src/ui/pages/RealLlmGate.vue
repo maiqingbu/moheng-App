@@ -101,9 +101,20 @@ async function run() {
     const chapters = await frontendPort!.queryChapterList({ projectId: projectId.value, volumeId, scope: 'chapters', pageSize: 10 } as never) as unknown as Record<string, unknown>
     const openingChapters = ((chapters.items as Array<Record<string, unknown>> | undefined) ?? []).filter(chapter => Number(chapter.number) <= 3).sort((a, b) => Number(a.number) - Number(b.number))
     for (const chapter of openingChapters) {
-      await productionWithRetry({ chapterId: chapter.id, volumeId, executionMode: 'OPENING_BOOTSTRAP', skillsEnabled: false, chapterLengthRange: { min: 2000, max: 3000 }, chapterGoalHint: REAL_LLM_GATE_STORY.openingGoal(Number(chapter.number)) })
+      await productionWithRetry({ chapterId: chapter.id, volumeId, executionMode: 'OPENING_BOOTSTRAP', chapterLengthRange: { min: 2000, max: 3000 }, chapterGoalHint: REAL_LLM_GATE_STORY.openingGoal(Number(chapter.number)) })
     }
     await command('opening_evaluate')
+    const signingRequest = { projectId: projectId.value, scope: 'production', pageSize: 1 }
+    const { signing } = await frontendPort!.queryProductionCenter(signingRequest)
+    const target = signing.platformMatrix?.find(item => item.platformId === 'FANQIE' && item.status === 'PASS')
+    if (signing.status !== 'PASS' || !target) {
+      throw new Error(`番茄小说签约评估未通过（${signing.status}）`)
+    }
+    await command('signing_confirm', { platformId: target.platformId })
+    const { signing: confirmed } = await frontendPort!.queryProductionCenter(signingRequest)
+    if (!confirmed.confirmation?.confirmed || confirmed.confirmation.platformId !== target.platformId) {
+      throw new Error('未能回读已确认的签约平台')
+    }
     await command('book_plan_revise')
     await command('planning_create_volume_intent', { volumeId })
     await command('planning_create_volume_plan', { volumeId })
@@ -112,12 +123,15 @@ async function run() {
     const chapter4 = ((afterPrepare.items as Array<Record<string, unknown>> | undefined) ?? []).find(chapter => Number(chapter.number) === 4)
     if (!chapter4?.id) throw new Error('UI_GATE_CHAPTER4_NOT_FOUND')
     await command('planning_compile_chapter_plan', { chapterId: chapter4.id, chapterGoalHint: REAL_LLM_GATE_STORY.chapter4PlanGoal })
-    const production4 = await productionWithRetry({ chapterId: chapter4.id, volumeId, executionMode: 'LONG_FORM', skillsEnabled: false, chapterLengthRange: { min: 2000, max: 3000 }, chapterGoalHint: REAL_LLM_GATE_STORY.chapter4Goal })
+    const production4 = await productionWithRetry({ chapterId: chapter4.id, volumeId, executionMode: 'LONG_FORM', chapterLengthRange: { min: 2000, max: 3000 }, chapterGoalHint: REAL_LLM_GATE_STORY.chapter4Goal })
+    await command('planning_prepare_next_chapter', { volumeId })
     const after = await frontendPort!.queryChapterList({ projectId: projectId.value, volumeId, scope: 'chapters', pageSize: 20 } as never) as unknown as Record<string, unknown>
     const chapter5 = ((after.items as Array<Record<string, unknown>> | undefined) ?? []).find(chapter => Number(chapter.number) === 5)
+    if (!chapter5?.id) throw new Error('UI_GATE_CHAPTER5_NOT_FOUND')
+    await command('planning_compile_chapter_plan', { chapterId: chapter5.id })
     trace.value = { rootTraceId, projectId: projectId.value, finalSourceCommit: import.meta.env.VITE_SOURCE_COMMIT ?? 'runtime', uiPath: 'TauriFrontendPort', directExecuteCommandImpl: 0, provider: 'formal app composition root', openingChapters: openingChapters.map(chapter => chapter.id), chapter4: chapter4.id, chapter5: chapter5?.id ?? null, production4, events: events.value, status: 'PASS' }
     ;(globalThis as Record<string, unknown>).__MOHENG_REAL_LLM_TRACE__ = trace.value
-    record('真实 UI 闭环完成，下一章已由 Runtime 准备')
+    record('真实 UI 闭环完成，下一章计划已生成')
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
     trace.value = { rootTraceId, projectId: projectId.value, finalSourceCommit: import.meta.env.VITE_SOURCE_COMMIT ?? 'runtime', events: events.value, status: 'FAIL', error: error.value }

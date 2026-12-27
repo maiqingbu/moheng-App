@@ -72,7 +72,8 @@ const errorLabels: Record<string, string> = {
   STORY_BIBLE_READY_SENTENCE: '故事底稿的风格描述里写了带引号的台词，这类句子会被原样抄进正文。请改成对说话方式的描述后重试。',
   STORY_BIBLE_CONTRACT: '故事底稿内容不完整：开篇走向需要正好 3 章，规则 2 到 5 条，配角 2 到 8 人。',
   STORY_BIBLE_COUNT_INVALID: '这次没有得到完整的 3 版故事底稿，请重新生成。',
-  STYLE_CARD_CONTRACT: '风格卡内容不完整：写法规则需要 4 到 10 条，禁用写法至少 1 条。',
+  STYLE_CARD_CONTRACT: '风格卡内容不完整：名称和口吻不能为空，开篇结构 3 到 8 步，写法规则 4 到 10 条，禁用写法 1 到 8 条。',
+  STYLE_CARD_TARGET_RANGE_INVALID: '风格卡的量化目标里，最小值不能大于最大值。',
   STYLE_SAMPLE_TOO_SHORT: '范文太短，至少需要 800 字才能测量写法。',
   STYLE_SAMPLE_MISSING: '还没有保存范文，请先粘贴并保存范文。',
   STYLE_SAMPLE_TOO_LARGE: '范文过长，请控制在 2 万字以内。',
@@ -80,7 +81,7 @@ const errorLabels: Record<string, string> = {
   CRAFT_CANDIDATE_NOT_SELECTABLE: '这一版候选已不可选，请刷新后重新选择。',
   B11_STORY_SETUP_REQUIRED: '请先保存故事核心，再生成故事底稿。',
   B11_PLATFORM_REQUIRED: '请先选择目标平台：每章字数按平台确定。',
-  COMMAND_RESULT_UNCONFIRMED: '正式回执已返回，结果待确认。请重新读取结果，不要重复提交。',
+  COMMAND_RESULT_UNCONFIRMED: '操作结果已返回，结果待确认。请重新读取结果，不要重复提交。',
   REVISION_CONFLICT: '作品记录在提交前发生变化，请重新读取并检查本次操作。',
   PROJECT_BUSY: '项目正在处理后台任务，请稍后再试。',
   PROJECT_WRITE_LOCKED: '本作品正在生成，暂时只读；生成完成或暂停后即可修改。',
@@ -90,8 +91,12 @@ const errorLabels: Record<string, string> = {
   B08_PLAN_LENGTH_OUT_OF_RANGE: '本章规划的篇幅与字数区间不符，未写入；请重新生成本章（会重新规划），或调整字数区间。',
   B08_PLAN_GOAL_REPEATED: '本章目标与已完成的章节重复。请重新规划，从前文的结果推进新的行动或后果。',
   B08_NARRATIVE_REVIEW_REQUIRED: '已保存草稿并暂停续写。请查看前后文证据，复核后可以重新生成本章。',
+  B08_PRODUCTION_BUDGET_INSUFFICIENT: '本章的模型调用额度已经用完，这次修订还没开始。给本章追加一次额度后即可重写。',
+  B08_REVISION_STALE: '这一章已经有更新的正式版本，请刷新后重新发起修订。',
+  B08_REVISION_DECISION_STALE: '这是旧稿对应的决定，对应正文已被更新的修订取代，不能再确认或放弃，也没有写入任何事实。请回当前稿核对或处理最新待决定。',
+  B08_REVISION_NOT_COMMITTED: '只有已经完成并提交的章节才能修订。',
   B07_BOOK_DIRECTION_REQUIRED: '第一卷的阶段与小步尚未通过校验。请重新生成并确认全书方向，再开始卷一。',
-  BOOK_PLAN_SIGNING_REAPPROVAL_REQUIRED: '签约回执已更新。请先在生产中心更新正式总纲，再继续长篇创作。',
+  BOOK_PLAN_SIGNING_REAPPROVAL_REQUIRED: '签约结果已更新。请先在生产中心更新正式总纲，再继续长篇创作。',
   B07_VOLUME_DIRECTION_ROUTE_REQUIRED: '卷一规划还未包含已通过校验的小步。请按当前总纲重新生成卷一规划。',
   B08_RENDER_LENGTH_OUT_OF_RANGE: '正文仍不在字数区间，本章尚未提交。重试会优先沿用与当前章纲匹配的底稿，也可调整字数区间。',
   B08_RENDER_DUPLICATE_SPAN: '正文有重复句或连续重复片段。本章尚未提交，可重新生成后核对。',
@@ -103,8 +108,8 @@ const errorLabels: Record<string, string> = {
   PROJECT_TRASH_TARGET_EXISTS: '回收站里已有同名作品，请先处理回收站中的同名作品后再删除。',
   CONTEXT_HARD_BUDGET_EXCEEDED: '本章必需资料超出预算，请调整当前任务范围后重新准备；不能省略硬性约束。',
   CONTEXT_INCOMPLETE: '本章必需资料不完整，暂时不能继续生产。',
-  AUDIT_INCOMPLETE: '正文审计未完成，不能作为无变更结果提交。',
-  AUDIT_STALE: '正文已变化，需重新审计最终版本。',
+  AUDIT_INCOMPLETE: '正文核对未完成，不能作为无变更结果提交。',
+  AUDIT_STALE: '正文已变化，需要重新核对最终版本。',
   CANON_CONFLICT: '正文与正式事实存在冲突，请核对依据并通过正式变更流程处理。',
   B08_RESPONSIBILITY_CHANGE_REQUEST_REQUIRED: '这项责任来自正式来源，不能直接撤销或降级；请通过变更请求提交调整。',
   RESPONSIBILITY_WITHDRAW_NOT_PENDING: '这项撤销请求已经处理过，请刷新后查看当前状态。',
@@ -144,8 +149,8 @@ const errorLabels: Record<string, string> = {
   P01_PROVIDER_MALFORMED_ENVELOPE: '模型服务返回格式异常，请检查服务兼容性。',
   P01_PROVIDER_CONTENT_MISSING: '模型服务没有返回可用内容，请重试。',
   P01_PROVIDER_EMPTY_CONTENT: '模型服务返回内容为空，请重试。',
-  P01_MALFORMED_RESPONSE: '模型服务连接成功，但响应内容不是预期的 {"ok":true} JSON。',
-  P01_MODEL_JSON_INVALID: '模型服务返回的内容不是有效的结构化结果，请重试。',
+  P01_MALFORMED_RESPONSE: '模型服务连接成功，但返回内容格式不符合预期。',
+  P01_MODEL_JSON_INVALID: '模型服务返回的内容格式不符合预期，请重试。',
   P01_MODEL_OUTPUT_SPEC: '模型返回的内容缺少必填项或格式不对，已自动重试一次仍不合格，请重试。',
   P01_MODEL_PAYLOAD_INVALID: '模型服务返回的内容无法识别，请重试。',
   B11_STORY_DIRECTION_OUTPUT_INVALID: '模型返回的故事方向格式不完整，请重试。',
@@ -155,6 +160,54 @@ const errorLabels: Record<string, string> = {
   B11_STORY_DIRECTION_FIELD_MISSING: '模型返回的故事方向缺少必要内容，请重试。',
   B11_STORY_DIRECTION_OUTPUT_MISSING: '模型没有返回故事方向，请重试。',
   B08_PROVIDER_NOT_CONFIGURED: '尚未完成模型服务配置，请先保存服务地址和访问密钥。',
+  B09_VOLUME_SCOPE_REQUIRED: '请先指定要操作的分卷，再继续。',
+  VOLUME_NOT_FOUND: '没有找到这一卷，请返回作品页刷新后重试。',
+  VOLUME_INTENT_NOT_FOUND: '没有找到本卷的阶段规划，请重新生成当前卷规划。',
+  BOOK_PLAN_APPROVED_REQUIRED: '请先确认全书规划，再继续本卷操作。',
+  REPLAN_REASON_REQUIRED: '请先填写调整本卷路线的原因。',
+  REPLAN_EVIDENCE_REQUIRED: '请先选择支持本次调整的已有依据。',
+  REPLAN_EVIDENCE_NOT_FOUND: '所选依据已不可用，请刷新后重新选择。',
+  VOLUME_CLOSE_REASON_REQUIRED: '请先填写关闭本卷的原因。',
+  NEXT_VOLUME_TITLE_REQUIRED: '请先填写下一卷的卷名。',
+  NEXT_VOLUME_CHAPTER_RANGE_INVALID: '下一卷的章节范围无效，请检查起止章节。',
+  VOLUME_CHAPTER_RANGE_EXHAUSTED: '本卷原定章节已经全部写完，但还有任务没有完成。请在“重新规划本卷路线”里增加本卷章数，再继续准备下一章。',
+  VOLUME_EXTEND_RANGE_INVALID: '增加章数需要填写 1 到 100 之间的整数。',
+  VOLUME_EXTEND_RANGE_CONFLICT: '增加后的章节会和下一卷的章节范围重叠，不能这样增加。',
+  IDEMPOTENCY_CONFLICT: '这次请求与之前的记录不匹配，请刷新后重新发起。',
+  B11_MARKET_SOURCE_REQUIRED: '请先选择一份市场样本，或填写手动市场资料后再继续。',
+  B11_MARKET_OPPORTUNITIES_REQUIRED: '还没有可用的市场样本，请先刷新市场内容。',
+  B11_MARKET_OPPORTUNITY_NOT_FOUND: '这份市场样本已不可用，请刷新市场列表后重新选择。',
+  B11_OPENING_NOT_READY: '开篇准备尚未完成，请先完成开篇设定后再继续。',
+  B11_OPENING_APPROVAL_REQUIRED: '请先确认开篇准备结果，再继续正式写作。',
+  B11_PITCH_NOT_SELECTABLE: '这份故事方向已不能选择，请刷新后重新选择。',
+  B11_SELECTION_COUNT_INVALID: '故事方向选择数量不正确，请重新选择。',
+  B11_SELECTION_DUPLICATE: '故事方向不能重复选择。',
+  B11_STORY_SEED_REQUIRED: '请先填写故事种子，再生成故事方向。',
+  B11_PITCH_GENERATION_MISMATCH: '故事方向生成记录与当前作品不一致，请重新生成。',
+  B11_INPUT_TOO_LARGE: '输入内容过长，请精简后重试。',
+  B11_INVALID: '故事方向或开篇资料不完整，请重新生成后再试。',
+  B11_BUNDLE_INVALID: '故事方向或开篇资料不完整，请重新生成后再试。',
+  B11_ENTRY_BUNDLE_INVALID: '故事方向或开篇资料不完整，请重新生成后再试。',
+  B11_ARTIFACT_INVALID: '故事方向或开篇资料不完整，请重新生成后再试。',
+  MARKET_SOURCE_UNAVAILABLE: '所选市场样本已不可用，请刷新后重新选择。',
+  MARKET_OPPORTUNITY_STALE: '市场样本已更新，请重新选择后再继续。',
+  EXPORT_PROJECT_NOT_FOUND: '没有找到这部作品，请返回作品库重新打开。',
+  EXPORT_VERSION_EMPTY: '当前还没有可导出的正式章节。',
+  EXPORT_VOLUME_ID_INVALID: '所选分卷已无效，请刷新后重新选择。',
+  EXPORT_WORKER_FAILED: '导出暂时没有完成，请稍后重试。',
+  SIGNING_EVALUATION_STALE: '签约评估依据已变化，请先重新评估开篇。',
+  BOOK_PLAN_SIGNING_RECEIPT_REQUIRED: '请先完成签约评估并确认结果，再更新全书规划。',
+  BOOK_PLAN_SIGNING_EVIDENCE_UNREACHABLE: '签约依据记录暂时无法读取，请稍后重试。',
+  B14_ALREADY_COMPLETED: '当前版本已经完成完结确认。',
+  B14_COMPLETION_NOT_READY: '当前还有必须解决的问题，暂时不能提交完结。',
+  B14_REQUESTED_ENDING_CONFIRMATION_REQUIRED: '请先明确并确认本次结局目标。',
+  B14_COMPLETION_QUALITY_WORKER_FAILED: '回报质量检查暂时没有完成，请稍后重试。',
+  B14_ENDGAME_ADVICE_WORKER_FAILED: '结局建议暂时没有生成成功，请稍后重试。',
+  P01_GLOBAL_SETTINGS_QUERY_WORKER_FAILED: '暂时无法读取全局设置，请稍后重试。',
+  P01_PROJECT_SETTINGS_QUERY_WORKER_FAILED: '暂时无法读取作品设置，请稍后重试。',
+  P01_PROVIDER_NOT_CONFIGURED: '尚未完成模型服务配置，请先填写服务地址和访问密钥。',
+  P01_SECRET_STORE: '访问密钥暂时无法读取，请重新保存服务配置。',
+  P01_TEST_PROVIDER_WORKER_FAILED: '模型连接测试暂时没有完成，请稍后重试。',
 }
 
 const contextHardSourceLabels: Record<string, string> = {
@@ -246,14 +299,26 @@ export function parseContextHardBudgetFailure(value: unknown): ContextHardBudget
   }
 }
 
-function contextBlockerMessage(raw: string): string | undefined {
+function contextAuthorScope(scope: string): string {
+  const normalized = scope.replace(/^[A-Z]+:/, '')
+  const chapter = normalized.match(/^chapter:(\d+)$/i)
+  if (chapter) return `第 ${chapter[1]} 章`
+  const volume = normalized.match(/^volume:(\d+)$/i)
+  if (volume) return `第 ${volume[1]} 卷`
+  return '当前范围'
+}
+
+function contextBlockerMessage(raw: string, advanced = false): string | undefined {
   const budget = parseContextHardBudgetFailure(raw)
   if (budget) {
     const scope = budget.scope.replace(/^[A-Z]+:/, '')
-    return '当前范围 ' + scope + ' 的必需资料估算为 '
-      + budget.usedTokens + ' / ' + budget.limitTokens + ' token，序列化数据为 '
-      + budget.serializedBytes + ' / ' + budget.limitBytes
-      + ' 字节，超过硬性预算；请在本章 Plan 中缩小任务、责任或实体范围后手动重新编译。系统不会自动删减或降级硬性来源。'
+    if (advanced) {
+      return '当前范围 ' + scope + ' 的必需资料估算为 '
+        + budget.usedTokens + ' / ' + budget.limitTokens + ' token，序列化数据为 '
+        + budget.serializedBytes + ' / ' + budget.limitBytes
+        + ' 字节，超过硬性上限；请在本章规划中缩小任务、责任或人物范围后重新生成章纲。系统不会自动删减或降低硬性要求。'
+    }
+    return `当前章节（${contextAuthorScope(budget.scope)}）的必需资料超过硬性上限；请在本章规划中缩小任务、责任或人物范围后重新生成章纲。系统不会自动删减或降低硬性要求。`
   }
 
   const incomplete = raw.match(/CONTEXT_HARD_INCOMPLETE\|sources=([A-Z_,]+)\|scope=([A-Z]+:[^"')\s}]+)/)
@@ -262,14 +327,14 @@ function contextBlockerMessage(raw: string): string | undefined {
       .split(',')
       .map(source => contextHardSourceLabels[source] ?? '必需资料')
       .join('、')
-    const scope = incomplete[2].replace(/^[A-Z]+:/, '')
+    const scope = advanced ? incomplete[2].replace(/^[A-Z]+:/, '') : contextAuthorScope(incomplete[2])
     return `必需资料未完整读取（${sources}，范围 ${scope}），不能继续；请缩小当前范围或补齐资料后重新准备。`
   }
 
   const unavailable = raw.match(/CONTEXT_SOURCE_UNAVAILABLE\|source=([A-Z_]+)\|scope=([A-Z]+:[^"')\s}]+)/)
   if (unavailable) {
     const source = contextHardSourceLabels[unavailable[1]] ?? '必需资料'
-    const scope = unavailable[2].replace(/^[A-Z]+:/, '')
+    const scope = advanced ? unavailable[2].replace(/^[A-Z]+:/, '') : contextAuthorScope(unavailable[2])
     return `暂时无法读取${source}（范围 ${scope}），请恢复该资料后重新准备；不能忽略后继续。`
   }
 }
@@ -283,11 +348,12 @@ export function isProductUxEvidenceDemoEnabled(): boolean {
   return import.meta.env.VITE_BROWSER_DEMO === 'true'
 }
 
-const internalProductTokenPattern = /(?:\b(?:Rust|TypeScript|JavaScript|Vue|Pinia|Tauri|IPC|SQLite|SQL|WebView|Keychain|Runtime|Owner|Repository|Artifact|Harness|CommitBundle|CommitService|Narrative Authority|PlanningOwner|ProjectionOwner|VolumeLifecycleOwner|RuntimeCheckRequest|RepairPlan|CandidatePatch|RepairSuggestion)\b|\b(?:projectId|artifactId|payloadHash|changeRequestId|authorizationId|repairPlanId|operationDigest|expectedRevision|sourceCommit|ownerReceiptRef|stateDigest|sourceRefs|artifactRef|capabilityId|skillId)\b|\bSkill\s+ID\b|\bskill[:_-][A-Za-z0-9_-]+\b|(?:PLAN_STALE|EVIDENCE_GAP|AUTHORIZATION_STALE|IPC_UNSUPPORTED|B12_[A-Z0-9_]+)\b|PROTOCOL\s*\/|\bP[0-3]\b|(?:B\d{2}|RC\d+)::[A-Za-z0-9_:.-]+|(?:^|[\s(])(?:\/|[A-Za-z]:[\\/]|(?:src|tests|scripts|src-tauri)[\\/])\S+|[{}\[\]]|\b(?:SELECT|INSERT|UPDATE|DELETE|FROM|WHERE|JOIN|PRAGMA)\b)/i
+const camelCaseFieldPattern = /\b[a-z][a-zA-Z0-9]*(?:Id|Ids|Json|Hash|Revision|Digest|Refs|Ref|Payload|Version|Score|Mode|Status|State|Kind|Type|Path|At|Count)\b/
+const internalProductTokenPattern = /(?:\b(?:Rust|TypeScript|JavaScript|Vue|Pinia|Tauri|IPC|SQLite|SQL|WebView|Keychain|Runtime|Owner|Repository|Artifact|Harness|CommitBundle|CommitService|Narrative Authority|PlanningOwner|ProjectionOwner|VolumeLifecycleOwner|RuntimeCheckRequest|RepairPlan|CandidatePatch|RepairSuggestion)\b|\b(?:projectId|artifactId|payloadHash|changeRequestId|authorizationId|repairPlanId|operationDigest|expectedRevision|sourceCommit|ownerReceiptRef|stateDigest|sourceRefs|artifactRef|capabilityId|skillId)\b|\bSkill\s+ID\b|\bskill[:_-][A-Za-z0-9_-]+\b|(?:PLAN_STALE|EVIDENCE_GAP|AUTHORIZATION_STALE|IPC_UNSUPPORTED|B12_[A-Z0-9_]+)\b|PROTOCOL\s*\/|\bP[0-3]\b|(?:[BP]\d{2}_[A-Z0-9_]+|(?:B\d{2}|RC\d+)::[A-Za-z0-9_:.-]+)|(?:^|[\s(])(?:\/|[A-Za-z]:[\\/]|(?:src|tests|scripts|src-tauri)[\\/])\S+|[{}\[\]]|\b(?:SELECT|INSERT|UPDATE|DELETE|FROM|WHERE|JOIN|PRAGMA)\b)/i
 const capabilityPairPattern = /\bcapability\s+(?:query|diagnose)_[a-z0-9_]+\b/i
 
 export function containsInternalProductToken(value: string): boolean {
-  return internalProductTokenPattern.test(value) || capabilityPairPattern.test(value)
+  return internalProductTokenPattern.test(value) || camelCaseFieldPattern.test(value) || capabilityPairPattern.test(value)
 }
 
 function looksInternal(value: string): boolean {
@@ -330,18 +396,26 @@ export function changeStatusLabel(value: unknown): string {
   return statusLabel(value, '待确认')
 }
 
-export function riskLabel(value: unknown): string {
-  return ({ HIGH: '高风险', MEDIUM: '需要关注', LOW: '较低风险' } as Record<string, string>)[textOf(value).toUpperCase()] ?? '需要关注'
+/** A chapter title worth showing. The planner's placeholder ("第2章 · 开篇")
+ *  only repeats the number the reader already shows. */
+export function displayChapterTitle(value: unknown): string {
+  const raw = textOf(value).trim()
+  if (!raw) return ''
+  if (/^第\s*\d+\s*章(?:\s*[·:：—-]\s*开篇)?$/.test(raw)) return ''
+  return raw
+}
+
+export function riskLabel(value: unknown): string {  return ({ HIGH: '高风险', MEDIUM: '需要关注', LOW: '较低风险' } as Record<string, string>)[textOf(value).toUpperCase()] ?? '需要关注'
 }
 
 export function severityLabel(value: unknown): string {
   return ({ risk: '高影响', attention: '需要关注', info: '提示' } as Record<string, string>)[textOf(value).toLowerCase()] ?? '需要关注'
 }
 
-export function productErrorMessage(value: unknown, fallback = '操作未完成，请刷新当前作品后重试。'): string {
+export function productErrorMessage(value: unknown, fallback = '操作未完成，请刷新当前作品后重试。', options: { advanced?: boolean } = {}): string {
   const raw = textOf(value).trim()
   if (!raw) return fallback
-  const contextMessage = contextBlockerMessage(raw)
+  const contextMessage = contextBlockerMessage(raw, options.advanced)
   if (contextMessage) return contextMessage
   for (const [code, message] of Object.entries(errorLabels)) {
     if (raw === code || raw.includes(code)) return message
@@ -413,9 +487,9 @@ export function isInFlight(status: unknown): boolean {
   return status === 'submitting' || status === 'accepted' || status === 'processing'
 }
 
-export function commandMessage(state: { status?: unknown; message?: unknown } | unknown): string {
+export function commandMessage(state: { status?: unknown; message?: unknown } | unknown, options: { advanced?: boolean } = {}): string {
   const record = state && typeof state === 'object' ? state as Record<string, unknown> : {}
-  const message = productErrorMessage(record.message, '')
+  const message = productErrorMessage(record.message, '', options)
   return message || statusLabel(record.status, '')
 }
 
@@ -459,7 +533,7 @@ export function receiptSummary(receipt: unknown): ProductReceiptSummary {
       status: 'success',
       title: record.actionStatus === 'WITHDRAW_APPROVED' ? '已撤销这项责任' : '已保留这项责任',
       detail: record.actionStatus === 'WITHDRAW_APPROVED'
-        ? '责任已正式撤销，原审计记录与证据仍然保留。'
+        ? '责任已正式撤销，原有核对记录与依据仍然保留。'
         : '撤销请求已拒绝，这项责任继续有效。',
     }
   }

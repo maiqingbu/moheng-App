@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -47,6 +48,8 @@ pub struct LibraryRuntimeProjection {
     pub run_state: String,
     pub block_reason: Option<String>,
     pub signing_status: String,
+    /// Persisted creation mode: AUTHOR DIRECTOR (default) or AUTO.
+    pub mode: String,
     pub committed_chapters: i64,
     pub candidate_chapters: i64,
     pub total_words: i64,
@@ -62,6 +65,7 @@ impl Default for LibraryRuntimeProjection {
             run_state: "IDLE".to_string(),
             block_reason: None,
             signing_status: "NOT_STARTED".to_string(),
+            mode: "DIRECTOR".to_string(),
             committed_chapters: 0,
             candidate_chapters: 0,
             total_words: 0,
@@ -69,6 +73,17 @@ impl Default for LibraryRuntimeProjection {
             progress: 0.0,
             generated_revision: 0,
         }
+    }
+}
+
+/// Normalizes a persisted project mode. Unknown or legacy values fall back to DIRECTOR.
+pub fn normalized_project_mode(raw: Option<&str>) -> String {
+    let value = raw.unwrap_or("").trim();
+    let parsed = serde_json::from_str::<String>(value).unwrap_or_else(|_| value.to_string());
+    if parsed.trim().eq_ignore_ascii_case("AUTO") {
+        "AUTO".to_string()
+    } else {
+        "DIRECTOR".to_string()
     }
 }
 
@@ -85,6 +100,9 @@ pub struct ProjectHandle {
     connection: Connection,
     project_id: String,
     writers: Arc<WriterRegistry>,
+    /// ADR-033 pause marker owned by this handle (A-01): only the handle that
+    /// paused its writer may clear that marker.
+    pause_token: Mutex<Option<u64>>,
 }
 
 impl Deref for ProjectHandle {
@@ -97,7 +115,57 @@ impl Deref for ProjectHandle {
 
 impl Drop for ProjectHandle {
     fn drop(&mut self) {
-        self.writers.release(&self.project_id);
+        let token = self
+            .pause_token
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        self.writers.release_owned(&self.project_id, token);
+    }
+}
+
+impl ProjectHandle {
+    /// ADR-033：模型发送期间释放项目写入权，让用户的保存可以立即完成。
+    /// 连接本身保持打开；`paused` 标记让 FX-15 的暂停/取消仍能识别出
+    /// “本章生产仍在运行”。
+    pub fn pause_writer(&self) {
+        let token = self.writers.pause(&self.project_id);
+        if let Ok(mut slot) = self.pause_token.lock() {
+            if let Some(previous) = slot.replace(token) {
+                self.writers.unpause(&self.project_id, previous);
+            }
+        } else {
+            // The handle's own slot is poisoned; do not leak this pause marker.
+            self.writers.unpause(&self.project_id, token);
+        }
+    }
+
+    /// 发送结束后按 ADR-032 有界等待重新取得写入权。调用方必须在本方法返回
+    /// `Ok` 之后才能继续使用连接写库。
+    pub fn resume_writer(&self) -> Result<(), ManagerError> {
+        let result = self.writers.acquire(&self.project_id, true);
+        if result.is_ok() {
+            self.clear_pause_marker();
+        }
+        result
+    }
+
+    /// 一次非阻塞的写入权尝试：暂存回复后的退避重试使用它，避免每次重试都
+    /// 再等满 [`WRITER_WAIT_TIMEOUT`]。
+    pub fn try_resume_writer(&self) -> Result<(), ManagerError> {
+        let result = self.writers.acquire(&self.project_id, false);
+        if result.is_ok() {
+            self.clear_pause_marker();
+        }
+        result
+    }
+
+    fn clear_pause_marker(&self) {
+        if let Ok(mut slot) = self.pause_token.lock() {
+            if let Some(token) = slot.take() {
+                self.writers.unpause(&self.project_id, token);
+            }
+        }
     }
 }
 
@@ -106,6 +174,13 @@ impl Drop for ProjectHandle {
 #[derive(Default)]
 struct WriterRegistry {
     holders: Mutex<HashMap<String, ThreadId>>,
+    /// Projects with handles that released the writer for a model call (ADR-033).
+    /// Each pause marker is keyed by a per-handle token (A-01): `acquire` ignores
+    /// the map so another writer may enter, `is_held` reports it so FX-15 control
+    /// still sees a running chapter production, and only the pause owner (or a
+    /// dropped owner handle) can clear its own marker.
+    paused: Mutex<HashMap<String, HashSet<u64>>>,
+    next_pause_token: AtomicU64,
     released: Condvar,
 }
 
@@ -143,17 +218,77 @@ impl WriterRegistry {
 
     fn release(&self, project_id: &str) {
         if let Ok(mut holders) = self.holders.lock() {
-            holders.remove(project_id);
+            if holders.get(project_id) == Some(&std::thread::current().id()) {
+                holders.remove(project_id);
+            }
+        }
+        // `release` is only used by paths that acquired the writer themselves
+        // and never paused; a failed open on another thread must not clear a
+        // production handle's pause marker (A-01).
+        self.released.notify_all();
+    }
+
+    /// Release only if this thread actually holds the project. A handle that
+    /// paused its writer before sending must not release a writer another
+    /// thread acquired in the meantime (ADR-033), nor clear a pause marker it
+    /// does not own (A-01).
+    fn release_owned(&self, project_id: &str, pause_token: Option<u64>) {
+        if let Ok(mut holders) = self.holders.lock() {
+            if holders.get(project_id) == Some(&std::thread::current().id()) {
+                holders.remove(project_id);
+            }
+        }
+        if let Some(token) = pause_token {
+            self.unpause(project_id, token);
         }
         self.released.notify_all();
     }
 
+    /// ADR-033: drop the writer for a model call but keep the project marked as
+    /// in use for the FX-15 control channel. Returns this pause marker's token.
+    fn pause(&self, project_id: &str) -> u64 {
+        let token = self.next_pause_token.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut paused) = self.paused.lock() {
+            paused
+                .entry(project_id.to_string())
+                .or_default()
+                .insert(token);
+        }
+        if let Ok(mut holders) = self.holders.lock() {
+            if holders.get(project_id) == Some(&std::thread::current().id()) {
+                holders.remove(project_id);
+            }
+        }
+        self.released.notify_all();
+        token
+    }
+
+    fn unpause(&self, project_id: &str, token: u64) {
+        if let Ok(mut paused) = self.paused.lock() {
+            if let Some(tokens) = paused.get_mut(project_id) {
+                tokens.remove(&token);
+                if tokens.is_empty() {
+                    paused.remove(project_id);
+                }
+            }
+        }
+    }
+
     fn is_held(&self, project_id: &str) -> Result<bool, ManagerError> {
-        Ok(self
+        let held = self
             .holders
             .lock()
             .map_err(|_| ManagerError::WriterLockPoisoned)?
-            .contains_key(project_id))
+            .contains_key(project_id);
+        if held {
+            return Ok(true);
+        }
+        Ok(self
+            .paused
+            .lock()
+            .map_err(|_| ManagerError::WriterLockPoisoned)?
+            .get(project_id)
+            .is_some_and(|tokens| !tokens.is_empty()))
     }
 }
 
@@ -405,6 +540,17 @@ impl ProjectManager {
         self.writers.is_held(project_id)
     }
 
+    /// ADR-033: a chapter production releases the project writer while a model
+    /// reply is in flight, so "running" is read from the writer registry, which
+    /// keeps the `paused` marker for exactly that window.
+    pub fn production_is_running(
+        &self,
+        project_id: &str,
+        _now: &str,
+    ) -> Result<bool, ManagerError> {
+        self.writers.is_held(project_id)
+    }
+
     pub fn lock_production_control(
         &self,
         project_id: &str,
@@ -464,6 +610,9 @@ impl ProjectManager {
             return Ok(ProductionControlRequestOutcome::Pending);
         }
 
+        // FX-15 keys the control channel to the live production holder; ADR-033
+        // keeps a `paused` marker while the writer is released for a model
+        // call, so this stays true during the whole chapter run.
         let latest_job = if self.writers.is_held(project_id)? {
             self.with_read_connection(project_id, requested_at, |connection| {
                 crate::repositories::runtime::DurableJobService::latest_job(connection, project_id)
@@ -715,12 +864,57 @@ impl ProjectManager {
                 connection,
                 project_id: project_id.to_string(),
                 writers: Arc::clone(&self.writers),
+                pause_token: Mutex::new(None),
             })
         })();
         if result.is_err() {
             self.release_writer(project_id);
         }
         result
+    }
+
+    /// Writes only local author instructions. SQLite serializes the short
+    /// transaction, while the maintenance gate keeps file moves out of it.
+    pub(crate) fn with_owner_correction_write<T>(
+        &self,
+        project_id: &str,
+        apply: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let result = (|| -> Result<T, ManagerError> {
+            let _maintenance = self.begin_maintenance(project_id)?;
+            let catalog = open_connection(&self.paths.catalog_db(), true)?;
+            if !matches!(CatalogRepository::lifecycle(&catalog, project_id)?.as_deref(), Some("ACTIVE" | "ARCHIVED")) {
+                return Err(ManagerError::ProjectNotFound);
+            }
+            let path = self.resolve_registered_project_path(project_id)?.join("project.db");
+            let connection = open_connection(&path, false)?;
+            connection.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| {
+                let ready: bool = connection.query_row(
+                    "SELECT maintenance_state='READY' FROM project_meta WHERE project_id=?1",
+                    [project_id],
+                    |row| row.get(0),
+                )?;
+                if !ready {
+                    return Err(ManagerError::ProjectBusy);
+                }
+                apply(&connection).map_err(ManagerError::ProjectCommand)
+            })();
+            match result {
+                Ok(value) => {
+                    connection.execute_batch("COMMIT")?;
+                    Ok(value)
+                }
+                Err(error) => {
+                    let _ = connection.execute_batch("ROLLBACK");
+                    Err(error)
+                }
+            }
+        })();
+        result.map_err(|error| match error {
+            ManagerError::ProjectCommand(message) => message,
+            other => other.to_string(),
+        })
     }
 
     pub fn open(
@@ -817,12 +1011,23 @@ impl ProjectManager {
                 connection,
                 project_id: project_id.to_string(),
                 writers: Arc::clone(&self.writers),
+                pause_token: Mutex::new(None),
             })
         })();
         if result.is_err() {
             self.release_writer(project_id);
         }
         result
+    }
+
+    /// The authoritative project directory registered in the catalog.
+    /// ADR-033 uses it to place the local `pending-model-responses` staging
+    /// directory beside `project.db`.
+    pub fn project_directory(
+        &self,
+        project_id: &str,
+    ) -> Result<std::path::PathBuf, ManagerError> {
+        self.resolve_registered_project_path(project_id)
     }
 
     fn resolve_registered_project_path(
@@ -846,13 +1051,35 @@ impl ProjectManager {
             .ok_or(ManagerError::ProjectNotFound)?;
         let allowed_roots = [self.paths.projects_dir(), self.paths.trash_dir()];
         let path = Path::new(&registered);
-        if !allowed_roots
+        if allowed_roots
             .iter()
             .any(|root| path.starts_with(root) && path.join("project.db").is_file())
         {
-            return Err(ManagerError::PathOutsideRoot);
+            return Ok(path.to_path_buf());
         }
-        Ok(path.to_path_buf())
+        // 2026-12-27 S0-B (A-04): copying or migrating a data directory leaves
+        // catalog paths pointing under the old root. Rebase only the app's own
+        // layout (`<root>/projects/<id>` or `<root>/trash/<id>`) onto the
+        // canonical directory of this data root; any other outside path stays
+        // rejected.
+        let app_layout = path.file_name().and_then(|name| name.to_str()) == Some(project_id)
+            && matches!(
+                path.parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|name| name.to_str()),
+                Some("projects") | Some("trash")
+            );
+        if app_layout {
+            let canonical = self.paths.project_dir(project_id)?;
+            for candidate in [canonical, self.paths.trash_dir().join(project_id)] {
+                if allowed_roots.iter().any(|root| candidate.starts_with(root))
+                    && candidate.join("project.db").is_file()
+                {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err(ManagerError::PathOutsideRoot)
     }
 
     /// Lends a pooled read-only connection behind a RAII guard. The guard returns
@@ -1112,6 +1339,56 @@ impl ProjectManager {
         Ok(recovered)
     }
 
+    /// Called before opening the desktop workspace, under the desktop data-root lock.
+    pub fn recover_interrupted_production(&self) -> Result<(), ManagerError> {
+        use crate::repositories::runtime::DurableJobService;
+        if !self.paths.catalog_db().is_file() {
+            return Ok(());
+        }
+        let catalog = CatalogRepository::open(&self.paths, DEFAULT_NOW)?;
+        let now = crate::repositories::support::backend_utc_now(&catalog)
+            .map_err(|error| ManagerError::ProjectCommand(error.to_string()))?;
+        for row in CatalogRepository::list_projects(&catalog)? {
+            if row.lifecycle != "ACTIVE" {
+                continue;
+            }
+            let project_id = &row.project_id;
+            let result = (|| {
+                let needs_recovery = self.with_read_connection(project_id, &now, |connection| {
+                    DurableJobService::needs_restart_recovery(connection, project_id)
+                        .map_err(|error| ManagerError::ProjectCommand(error.to_string()))
+                })?;
+                // ADR-033: a reply staged because phase C could not take the
+                // writer is imported before the restart makes the run UNKNOWN.
+                let pending_dir = crate::repositories::runtime::DurableModelRunner::pending_response_dir(
+                    Path::new(&row.project_path),
+                );
+                let has_pending = pending_dir.is_dir();
+                if needs_recovery || has_pending {
+                    let connection = self.open(project_id, "", &now)?;
+                    if has_pending {
+                        crate::repositories::runtime::DurableModelRunner::import_pending_responses(
+                            &connection,
+                            Path::new(&row.project_path),
+                            project_id,
+                            &now,
+                        )
+                        .map_err(|error| ManagerError::ProjectCommand(error.to_string()))?;
+                    }
+                    if needs_recovery {
+                        DurableJobService::recover_after_restart(&connection, project_id, &now)
+                            .map_err(|error| ManagerError::ProjectCommand(error.to_string()))?;
+                    }
+                }
+                Ok::<_, ManagerError>(())
+            })();
+            if let Err(error) = result {
+                eprintln!("PRODUCTION_RESTART_RECOVERY:{project_id}:{error}");
+            }
+        }
+        Ok(())
+    }
+
     fn restore_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -1351,6 +1628,7 @@ impl ProjectManager {
                     [project_id],
                     |row| {
                         Ok(LibraryRuntimeProjection {
+                            mode: String::new(),
                             current_phase: row.get(0)?,
                             run_state: row.get(1)?,
                             block_reason: row.get(2)?,
@@ -1366,6 +1644,15 @@ impl ProjectManager {
                 )
                 .optional()
                 .map_err(ManagerError::Sqlite)?;
+            let mode_raw: Option<String> = connection
+                .query_row(
+                    "SELECT setting_value FROM project_settings WHERE project_id=?1 AND setting_key='mode'",
+                    [project_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(ManagerError::Sqlite)?;
+            let mode = normalized_project_mode(mode_raw.as_deref());
             let actual: (i64, i64, i64) = connection
                 .query_row(
                     "SELECT COALESCE(SUM(CASE WHEN status='COMMITTED' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='COMMITTED' THEN word_count ELSE 0 END),0), COALESCE((SELECT SUM(target_words) FROM volumes WHERE project_id=?1),0) FROM chapters WHERE project_id=?1",
@@ -1374,6 +1661,7 @@ impl ProjectManager {
                 )
                 .map_err(ManagerError::Sqlite)?;
             let mut runtime = runtime.unwrap_or_default();
+            runtime.mode = mode;
             runtime.committed_chapters = actual.0;
             runtime.total_words = actual.1;
             runtime.progress = if actual.2 > 0 {
@@ -1530,6 +1818,7 @@ impl ProjectManager {
     /// - relocates the directory under a controlled trash root;
     /// - deleting A never mutates B.
     pub fn delete_to_trash(&self, project_id: &str, now: &str) -> Result<(), ManagerError> {
+        let _maintenance = self.begin_maintenance(project_id)?;
         let catalog = CatalogRepository::open(&self.paths, now)?;
         let lifecycle = CatalogRepository::lifecycle(&catalog, project_id)?;
         match lifecycle.as_deref() {
@@ -1577,6 +1866,7 @@ impl ProjectManager {
         project_id: &str,
         now: &str,
     ) -> Result<(), ManagerError> {
+        let _maintenance = self.begin_maintenance(project_id)?;
         let catalog = CatalogRepository::open(&self.paths, now)?;
         let lifecycle = CatalogRepository::lifecycle(&catalog, project_id)?;
         if !matches!(
@@ -1615,10 +1905,17 @@ impl ProjectManager {
         let mut repaired = self.recover_interrupted_restores()?;
         let catalog = CatalogRepository::open(&self.paths, now)?;
         let rows = CatalogRepository::list_projects(&catalog)?;
+        let allowed_roots = [self.paths.projects_dir(), self.paths.trash_dir()];
         for row in &rows {
             let canonical = self.paths.project_dir(&row.project_id)?;
             let trash = self.paths.trash_dir().join(&row.project_id);
-            let recorded_exists = Path::new(&row.project_path).join("project.db").is_file();
+            let recorded = Path::new(&row.project_path);
+            // 2026-12-27 S0-B (A-04): a copied data directory can still see the
+            // old root's project.db, which is not a valid path inside this data
+            // directory. Treat an out-of-root record as gone and repoint it to
+            // the authoritative copy in this root.
+            let recorded_exists = allowed_roots.iter().any(|root| recorded.starts_with(root))
+                && recorded.join("project.db").is_file();
             let canonical_exists = canonical.join("project.db").is_file();
             let trash_exists = trash.join("project.db").is_file();
             if recorded_exists {

@@ -3,8 +3,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
 import CanonGraph from '../../src/ui/pages/CanonGraph.vue'
 
-const harness = vi.hoisted(() => ({ store: null as any }))
+const harness = vi.hoisted(() => ({ store: null as any, push: vi.fn() }))
 
+vi.mock('vue-router', () => ({
+  useRouter: () => ({ push: harness.push }),
+}))
 vi.mock('../../src/ui/stores/projectStore', () => ({ useProjectStore: () => harness.store }))
 
 const characters = [
@@ -31,6 +34,7 @@ function mountGraph(people = characters) {
     loadCanon: vi.fn(async () => undefined),
     commandState: vi.fn(() => ({ status: 'idle', message: '' })),
     runCommand: vi.fn(async () => undefined),
+    currentProjectId: 'project:fx3',
     project: { id: 'project:fx3' },
   }
   const container = document.createElement('div')
@@ -40,7 +44,7 @@ function mountGraph(people = characters) {
   return { app, container }
 }
 
-afterEach(() => { document.body.innerHTML = '' })
+afterEach(() => { document.body.innerHTML = ''; harness.push.mockClear() })
 
 describe('FX-3 CanonGraph data-driven rendering', () => {
   it('fx3-canon-graph-data-driven renders arbitrary characters and only valid relation lines', async () => {
@@ -72,6 +76,69 @@ describe('FX-3 CanonGraph data-driven rendering', () => {
     expect(rendered.container.textContent).toContain('暂无正式人物')
     expect(rendered.container.querySelectorAll('.graph-node')).toHaveLength(0)
     expect(rendered.container.querySelectorAll('.graph-stage svg line')).toHaveLength(0)
+    rendered.app.unmount()
+  })
+
+  it('fx3-canon-graph-revision creates a real ChangeRequest before opening impact analysis', async () => {
+    const rendered = mountGraph()
+    await nextTick()
+    const calls: Array<{ key: string; request: Record<string, any> }> = []
+    harness.store.runCommand.mockImplementation(async (key: string, request: Record<string, any>) => {
+      calls.push({ key, request })
+      if (request.type === 'change_request_create') return { finalStatus: 'committed' }
+      if (request.type === 'impact_preflight') return { finalStatus: 'committed', result: { status: 'PREFLIGHTED' } }
+      return { finalStatus: 'committed' }
+    })
+    const openButton = [...rendered.container.querySelectorAll('button')].find(button => button.textContent?.trim() === '发起设定修订')
+    openButton!.click()
+    await nextTick()
+    const textarea = document.querySelector<HTMLTextAreaElement>('.drawer textarea')!
+    textarea.value = '玄机子并不知道沈无悔的真实姓名'
+    textarea.dispatchEvent(new Event('input'))
+    await nextTick()
+    const submitButton = [...document.querySelectorAll<HTMLButtonElement>('.drawer button')].find(button => button.textContent?.trim() === '分析影响范围')!
+    expect(submitButton.disabled).toBe(false)
+    submitButton.click()
+    await vi.waitFor(() => expect(harness.push).toHaveBeenCalledTimes(1))
+
+    expect(calls.map(call => call.request.type)).toEqual(['change_request_create', 'impact_preflight'])
+    const created = calls[0].request.payload
+    expect(created).toMatchObject({
+      changeType: 'CHANGE',
+      scope: 'PROJECT',
+      summary: '玄机子并不知道沈无悔的真实姓名',
+      reason: '玄机子并不知道沈无悔的真实姓名',
+      requestedChange: {
+        description: '玄机子并不知道沈无悔的真实姓名',
+        source: 'CANON_GRAPH_REVISION',
+      },
+    })
+    expect(created.changeRequestId).toMatch(/^change:project:fx3:\d+$/)
+    expect(calls[1].key).toBe('canon-revision')
+    expect(calls[1].request.payload).toEqual({ changeRequestId: created.changeRequestId })
+    expect(harness.push).toHaveBeenCalledWith({
+      path: '/projects/project:fx3/history',
+      query: { changeRequestId: created.changeRequestId },
+    })
+    rendered.app.unmount()
+  })
+
+  it('fx3-canon-graph-revision keeps the drawer open when the backend rejects the request', async () => {
+    const rendered = mountGraph()
+    await nextTick()
+    harness.store.runCommand.mockResolvedValue({ finalStatus: 'failed', message: '请填写明确的修订内容' })
+    const openButton = [...rendered.container.querySelectorAll('button')].find(button => button.textContent?.trim() === '发起设定修订')
+    openButton!.click()
+    await nextTick()
+    const textarea = document.querySelector<HTMLTextAreaElement>('.drawer textarea')!
+    textarea.value = '无效修订'
+    textarea.dispatchEvent(new Event('input'))
+    await nextTick()
+    const submitButton = [...document.querySelectorAll<HTMLButtonElement>('.drawer button')].find(button => button.textContent?.trim() === '分析影响范围')!
+    submitButton.click()
+    await vi.waitFor(() => expect(harness.store.runCommand).toHaveBeenCalledTimes(1))
+    expect(harness.push).not.toHaveBeenCalled()
+    expect(document.querySelector('.drawer')).not.toBeNull()
     rendered.app.unmount()
   })
 

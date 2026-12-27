@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import { getFrontendPort } from '../../app/providers/runtimePort'
 import type { CompletionStatusProjection, EndgameMappingWorkflowProjection, SoftCreativeAdviceProjection } from '../../application/contracts'
-import { productErrorMessage } from '../presentation/productLanguage'
+import { productErrorMessage, sanitizeProductText } from '../presentation/productLanguage'
 import { scopedMappingCandidates } from '../../application/endgameMapping'
 
 const route = useRoute()
@@ -40,6 +40,10 @@ const statusText = computed(() => {
 
 const statusClass = computed(() => status.value?.status === 'READY' ? 'success' : status.value?.status === 'NEEDS_DECISION' || status.value?.status === 'NEEDS_RECHECK' ? 'warning' : 'danger')
 const canComplete = computed(() => status.value?.status === 'READY' && !status.value.completed && !resultPending.value && !loading.value && !error.value)
+const endgameSummaryText = computed(() => sanitizeProductText(endgameAdvice.value?.proposal?.summary, '当前暂无可用建议。'))
+const endgameSuggestionTexts = computed(() => (endgameAdvice.value?.proposal?.suggestions ?? []).map(item => sanitizeProductText(item)).filter(Boolean))
+const qualitySummaryText = computed(() => sanitizeProductText(qualityReview.value?.review?.summary, '当前暂无可用建议。'))
+const qualitySuggestionTexts = computed(() => (qualityReview.value?.review?.suggestions ?? []).map(item => sanitizeProductText(item)).filter(Boolean))
 
 function checkName(kind: string) {
   return ({ OBLIGATION: '正式剧情责任', MYSTERY: '重要谜团', PAYOFF: '关键回报', REQUESTED_ENDING: '用户确认的结局', CHANGE_STALE: '变更与规划', EXPORT_INTEGRITY: '成品完整性' } as Record<string, string>)[kind] ?? '完结条件'
@@ -241,8 +245,8 @@ onMounted(() => { void load() })
 
       <section class="card pad section">
         <div class="card-head"><div><h2 class="card-title">创作建议</h2><p class="card-subtitle">只提供辅助意见，不会改变正式完结结论。</p></div><div class="actions"><button class="btn small" :disabled="submitting" @click="requestEndgameAdvice">生成结局建议</button><button class="btn small" :disabled="submitting" @click="requestQualityReview">检查回报质量</button></div></div>
-        <div v-if="endgameAdvice" class="banner info" style="margin-top:14px"><div><div class="banner-title">结局建议</div><div class="banner-copy">{{ endgameAdvice.proposal?.summary }}<br /><span v-for="item in endgameAdvice.proposal?.suggestions ?? []" :key="item">{{ item }}<br /></span></div></div></div>
-        <div v-if="qualityReview" class="banner info" style="margin-top:10px"><div><div class="banner-title">回报质量建议</div><div class="banner-copy">{{ qualityReview.review?.summary }}<br /><span v-for="item in qualityReview.review?.suggestions ?? []" :key="item">{{ item }}<br /></span></div></div></div>
+        <div v-if="endgameAdvice" class="banner info" style="margin-top:14px"><div><div class="banner-title">结局建议</div><div class="banner-copy">{{ endgameSummaryText }}<br /><span v-for="item in endgameSuggestionTexts" :key="item">{{ item }}<br /></span></div></div></div>
+        <div v-if="qualityReview" class="banner info" style="margin-top:10px"><div><div class="banner-title">回报质量建议</div><div class="banner-copy">{{ qualitySummaryText }}<br /><span v-for="item in qualitySuggestionTexts" :key="item">{{ item }}<br /></span></div></div></div>
       </section>
 
       <section class="section">
@@ -250,7 +254,7 @@ onMounted(() => { void load() })
         <div class="workspace-cards">
           <article v-for="check in status.checks" :key="check.kind" class="card pad">
             <div class="card-head"><h3 style="margin:0">{{ checkName(check.kind) }}</h3><span class="badge" :class="checkClass(check.status)">{{ checkStatus(check.status) }}</span></div>
-            <p class="card-subtitle" style="margin-top:10px">{{ check.summary }}</p>
+            <p class="card-subtitle" style="margin-top:10px">{{ sanitizeProductText(check.summary, '当前检查结果暂不可展示，请重新检查。') }}</p>
             <div class="muted" style="font-size:12px">阻断 {{ check.blockerCount }} · 建议 {{ check.advisoryCount }}</div>
             <div class="muted" style="font-size:11px;margin-top:8px">来源：当前作品正式记录</div>
           </article>

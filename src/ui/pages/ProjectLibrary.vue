@@ -6,7 +6,7 @@ import MetricCard from '../components/MetricCard.vue'
 import BaseModal from '../components/BaseModal.vue'
 import CommandFeedback from '../components/CommandFeedback.vue'
 import { useProjectLibraryStore } from '../stores/projectLibraryStore'
-import { blockReasonLabels, phaseLabel, runStateLabel, signingLabels } from '../presentation/projectLabels'
+import { blockReasonLabels, phaseLabel, projectModeLabel, runStateLabel, signingLabels } from '../presentation/projectLabels'
 import { productErrorMessage, productTimeLabel } from '../presentation/productLanguage'
 import { formatProgressPercent } from '../presentation/progress'
 import type { ProjectLibraryItem } from '../../application/contracts'
@@ -18,8 +18,10 @@ const statusFilter = ref<'all'|'working'|'waiting'|'completed'|'paused'>('all')
 const sortMode = ref<'recent'|'updated'|'title'|'cost'>('recent')
 const showArchived = ref(false)
 const actionTarget = ref<ProjectLibraryItem | null>(null)
-const actionMode = ref<'archive'|'delete'|'duplicate'|null>(null)
+const actionMode = ref<'archive'|'delete'|'duplicate'|'rename'|null>(null)
 const deleteConfirm = ref('')
+const renameTitle = ref('')
+const renameState = computed(() => store.commandState(`rename-${actionTarget.value?.id ?? ''}`))
 
 onMounted(() => store.bootstrap())
 
@@ -60,17 +62,33 @@ function openProject(item: ProjectLibraryItem) {
   router.push(`/projects/${item.id}`)
 }
 
-function askAction(item: ProjectLibraryItem, mode: 'archive'|'delete'|'duplicate') {
-  if (!item.operational && mode === 'duplicate') return
+function askAction(item: ProjectLibraryItem, mode: 'archive'|'delete'|'duplicate'|'rename') {
+  if (!item.operational && (mode === 'duplicate' || mode === 'rename')) return
   actionTarget.value = item
   actionMode.value = mode
   deleteConfirm.value = ''
+  renameTitle.value = mode === 'rename' ? displayTitle(item) : ''
 }
 
 function closeAction() {
   actionTarget.value = null
   actionMode.value = null
   deleteConfirm.value = ''
+}
+
+async function renameProject() {
+  const target = actionTarget.value
+  const title = renameTitle.value.trim()
+  if (!target?.operational || !title || title === displayTitle(target)) return
+  if (['submitting', 'accepted', 'processing'].includes(renameState.value.status)) return
+  try {
+    const receipt = await store.runCommand(`rename-${target.id}`, {
+      type: 'project_rename', projectId: target.id, expectedRevision: target.revision, payload: { title },
+    })
+    if (receipt.finalStatus === 'committed' && actionTarget.value === target && actionMode.value === 'rename') closeAction()
+  } catch {
+    // The command feedback displays the authoritative error inside the dialog.
+  }
 }
 
 async function duplicateProject() {
@@ -155,7 +173,7 @@ async function deleteProject() {
               <div class="project-card-copy">
                 <div class="project-card-title-row"><h3>{{ displayTitle(item) }}</h3><span class="badge" :class="statusClass(item)">{{ item.pendingDecisions ? `待决定 ${item.pendingDecisions}` : runStateLabel(item.runState) }}</span></div>
                 <p>{{ item.subtitle }}</p>
-                <div class="project-tags"><span>{{ item.platform }}</span><span>{{ item.genre }}</span><span>{{ item.mode==='AUTO'?'全自动':'导演模式' }}</span></div>
+                <div class="project-tags"><span>{{ item.platform }}</span><span>{{ item.genre }}</span><span>{{ projectModeLabel(item.mode) }}</span></div>
                 <div class="project-progress-row"><div class="progress"><span :style="{width:formatProgressPercent(item.progress)}" /></div><b>{{ formatProgressPercent(item.progress) }}</b></div>
                 <div class="project-stats"><span><b>{{ item.committedChapters }}</b> 正式章节</span><span><b>{{ item.totalWords.toLocaleString() }}</b> 字</span><span><b>¥{{ item.totalCost.toFixed(2) }}</b></span><span>{{ phaseLabel(item.phase) }}</span></div>
                 <div v-if="!item.operational" class="project-next warning-text">暂时无法打开：{{ readErrorLabel(item.readError) }}</div><div v-else-if="item.blockReason" class="project-next warning-text">当前原因：{{ blockLabel(item.blockReason) }}</div>
@@ -164,6 +182,7 @@ async function deleteProject() {
             </button>
             <div class="project-card-actions">
               <button class="btn small primary" @click="openProject(item)">{{ item.pendingDecisions ? '处理并继续' : item.phase==='COMPLETED' ? '打开作品' : '继续创作' }}</button>
+              <button class="btn small soft" :disabled="!item.operational" @click="askAction(item,'rename')">重命名</button>
               <button class="btn small soft" :disabled="!item.operational" @click="askAction(item,'duplicate')">复制</button>
               <button class="btn small soft" @click="askAction(item,'archive')">归档</button>
               <button class="btn small ghost danger-text" @click="askAction(item,'delete')">删除</button>
@@ -186,6 +205,15 @@ async function deleteProject() {
       </section>
     </template>
 
+    <BaseModal :open="!!actionTarget && actionMode==='rename'" title="重命名作品" @close="closeAction">
+      <label class="field"><span class="field-label">新的作品名</span><input v-model="renameTitle" class="input" @keyup.enter="renameProject" /></label>
+      <CommandFeedback :state="renameState" />
+      <template #footer>
+        <button class="btn" @click="closeAction">取消</button>
+        <button class="btn primary" :disabled="!renameTitle.trim() || renameTitle.trim()===displayTitle(actionTarget) || ['submitting','accepted','processing'].includes(renameState.status)" @click="renameProject">保存作品名</button>
+      </template>
+    </BaseModal>
+
     <BaseModal :open="!!actionTarget && actionMode==='duplicate'" title="复制作品" :subtitle="actionTarget ? `将创建《${displayTitle(actionTarget)}》的独立副本。` : ''" @close="closeAction">
       <div class="banner info"><div><div class="banner-title">副本会作为独立作品创建</div><div class="banner-copy">正文、图谱和版本会复制，但运行状态会重置为“未运行”，不会继续原作品正在执行的任务。</div></div></div>
       <CommandFeedback v-if="actionTarget" :state="store.commandState(`duplicate-${actionTarget.id}`)" />
@@ -193,16 +221,16 @@ async function deleteProject() {
     </BaseModal>
 
     <BaseModal :open="!!actionTarget && actionMode==='archive'" title="归档作品" :subtitle="actionTarget ? `归档《${displayTitle(actionTarget)}》后，它会从默认作品列表隐藏。` : ''" @close="closeAction">
-      <div class="banner warning"><div><div class="banner-title">归档不是删除</div><div class="banner-copy">正式章节、作品图谱、候选稿、模型回执和版本历史都会保留；正在运行的作品必须先暂停。</div></div></div>
+      <div class="banner warning"><div><div class="banner-title">归档不是删除</div><div class="banner-copy">正式章节、作品图谱、候选稿、模型生成记录和版本历史都会保留；正在运行的作品必须先暂停。</div></div></div>
       <CommandFeedback v-if="actionTarget" :state="store.commandState(`archive-${actionTarget.id}`)" />
       <template #footer><button class="btn" @click="closeAction">取消</button><button class="btn warning" @click="archiveProject">确认归档</button></template>
     </BaseModal>
 
-    <BaseModal :open="!!actionTarget && actionMode==='delete'" title="永久删除作品" :subtitle="actionTarget ? `删除《${displayTitle(actionTarget)}》是不可逆操作。` : ''" @close="closeAction">
-      <div class="banner danger"><div><div class="banner-title">删除前请确认</div><div class="banner-copy">删除作品时会同时清理与它关联的临时内容和缓存，并保留必要的安全操作记录。</div></div></div>
-      <label v-if="actionTarget" class="field" style="margin-top:16px"><span class="field-label">输入作品名“{{ displayTitle(actionTarget) }}”确认删除</span><input v-model="deleteConfirm" class="input" /></label>
+    <BaseModal :open="!!actionTarget && actionMode==='delete'" title="将作品移入回收目录" :subtitle="actionTarget ? `《${displayTitle(actionTarget)}》将从作品库移除。` : ''" @close="closeAction">
+      <div class="banner danger"><div><div class="banner-title">删除前请确认</div><div class="banner-copy">作品文件将转移到本机回收目录，正文和版本保留。</div></div></div>
+      <label v-if="actionTarget" class="field" style="margin-top:16px"><span class="field-label">输入作品名“{{ displayTitle(actionTarget) }}”确认移除</span><input v-model="deleteConfirm" class="input" /></label>
       <CommandFeedback v-if="actionTarget" :state="store.commandState(`delete-${actionTarget.id}`)" />
-      <template #footer><button class="btn" @click="closeAction">取消</button><button class="btn danger" :disabled="!actionTarget || deleteConfirm!==displayTitle(actionTarget)" @click="deleteProject">永久删除</button></template>
+      <template #footer><button class="btn" @click="closeAction">取消</button><button class="btn danger" :disabled="!actionTarget || deleteConfirm!==displayTitle(actionTarget)" @click="deleteProject">移入回收目录</button></template>
     </BaseModal>
   </div>
 </template>

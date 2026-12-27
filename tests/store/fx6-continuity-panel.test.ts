@@ -86,8 +86,12 @@ describe('FX-6 continuity panel', () => {
   it('fx6-continuity-panel-advanced-mode displays exact references for advanced users', () => {
     const mounted = mountPanel(true)
     const html = mounted.container.innerHTML
-    expect(html).toContain('event:event:fact:opening-door')
-    expect(html).toContain('artifact:chapter:1')
+    expect(html).not.toContain('event:event:fact:opening-door')
+    expect(html).not.toContain('artifact:chapter:1')
+    expect(html).toContain('来源事件记录')
+    expect(html).toContain('已记录')
+    expect(html).toContain('来源依据条数')
+    expect(html).toContain('第 1 版')
     expect(html).toContain('字符 0–6')
     expect(html).toMatchSnapshot('continuity-panel-advanced-mode')
     mounted.app.unmount()

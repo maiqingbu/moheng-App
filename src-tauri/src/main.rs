@@ -12,7 +12,7 @@ fn main() {
     #[cfg(not(test))]
     let context = tauri::generate_context!("tauri.conf.json");
 
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
 
     #[cfg(feature = "e2e-webdriver")]
     let builder = {
@@ -54,6 +54,18 @@ fn main() {
             let app_data = std::env::var_os("MOHENG_REAL_APP_DATA_DIR")
                 .map(PathBuf::from)
                 .unwrap_or(app.path().app_data_dir()?);
+            // A second desktop instance must not recover a first instance's live model calls.
+            std::fs::create_dir_all(&app_data)?;
+            let data_root_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(app_data.join("desktop-instance.lock"))?;
+            data_root_lock.try_lock().map_err(|error| {
+                std::io::Error::other(format!("当前数据目录无法取得桌面运行锁：{error}"))
+            })?;
+            app.manage(data_root_lock);
             let state =
                 KernelState::with_skill_bundle_loader(AppPaths::new(app_data), skill_bundle_loader)
                     .with_market_source_adapter(std::sync::Arc::new(
@@ -61,6 +73,9 @@ fn main() {
                     ));
             if let Err(error) = state.manager.recover_interrupted_restores() {
                 eprintln!("PROJECT_RESTORE_RECOVERY:{error}");
+            }
+            if let Err(error) = state.manager.recover_interrupted_production() {
+                eprintln!("PRODUCTION_RESTART_RECOVERY:{error}");
             }
             app.manage(state);
             Ok(())

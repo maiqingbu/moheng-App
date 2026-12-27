@@ -37,10 +37,11 @@ impl ProductionModelGateway for OffSpecRenderGateway {
             "RENDER_CHAPTER_CRAFT" => {
                 let mut inputs = self.render_inputs.lock().unwrap();
                 inputs.push(input.clone());
+                let body = ranged_body(input);
                 if inputs.len() == 1 {
-                    json!({"text":"林满推开面馆的门，把账本放在了灶台边。"})
+                    json!({"text":body})
                 } else {
-                    json!({"body":"林满推开面馆的门，把账本放在了灶台边。"})
+                    json!({"body":body})
                 }
             }
             "AUDIT_EXTRACT" => audit_no_change(),

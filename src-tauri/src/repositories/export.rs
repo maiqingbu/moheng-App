@@ -43,7 +43,7 @@ JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version
 JOIN canonical_heads h ON h.project_id=a.project_id AND h.artifact_type='FinalChapter'
   AND h.artifact_id=a.artifact_id AND h.version=a.version AND h.payload_hash=a.payload_hash
   AND h.scope_level=a.scope_level AND h.scope_key=a.scope_key
-WHERE c.project_id=?1 AND c.status='COMMITTED'
+WHERE c.project_id=?1 AND c.status='COMMITTED' AND (?2 IS NULL OR c.volume_id=?2)
 ORDER BY c.chapter_no,c.chapter_id
 "#;
 
@@ -71,6 +71,7 @@ fn current_project_revision(connection: &Connection, project_id: &str) -> Result
 pub fn with_current_final_chapters<T>(
     connection: &Connection,
     project_id: &str,
+    volume_id: Option<&str>,
     use_snapshot: impl FnOnce(u64, Vec<CurrentFinalChapter>) -> Result<T, String>,
 ) -> Result<T, String> {
     connection
@@ -78,7 +79,7 @@ pub fn with_current_final_chapters<T>(
         .map_err(|_| "EXPORT_SOURCE_SNAPSHOT_FAILED".to_string())?;
     let result = (|| {
         let revision = current_project_revision(connection, project_id)?;
-        let chapters = current_final_chapters(connection, project_id)?;
+        let chapters = current_final_chapters(connection, project_id, volume_id)?;
         use_snapshot(revision, chapters)
     })();
     match result {
@@ -100,12 +101,13 @@ pub fn with_current_final_chapters<T>(
 fn current_final_chapters(
     connection: &Connection,
     project_id: &str,
+    volume_id: Option<&str>,
 ) -> Result<Vec<CurrentFinalChapter>, String> {
     let mut statement = connection
         .prepare(FINAL_CHAPTERS_SQL)
         .map_err(|_| "EXPORT_SOURCE_QUERY_FAILED".to_string())?;
     let rows = statement
-        .query_map([project_id], |row| {
+        .query_map(params![project_id, volume_id], |row| {
             Ok(CurrentFinalChapter {
                 payload_rowid: row.get(0)?,
                 chapter_id: row.get(1)?,

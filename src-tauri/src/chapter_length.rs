@@ -474,6 +474,58 @@ pub fn validate_plan_length(plan: &Value, range: ChapterLengthRange) -> Result<(
     }
 }
 
+/// The planner sizes its scenes for the range; when its arithmetic lands
+/// outside it, the proportions it chose are kept and scaled to the middle of
+/// the range, so the writer still receives a usable per-scene budget instead
+/// of the chapter failing on an estimate that says nothing about the story.
+pub fn fit_plan_length(plan: &mut Value, range: ChapterLengthRange) {
+    let Some(total) = plan_estimate(plan) else {
+        return;
+    };
+    if range.min <= total && total <= range.max {
+        return;
+    }
+    let target = (range.min + range.max) / 2;
+    let has_scene_execution = plan
+        .get("sceneExecution")
+        .and_then(Value::as_array)
+        .is_some_and(|scenes| !scenes.is_empty());
+    let scenes = if has_scene_execution {
+        plan.get_mut("sceneExecution").and_then(Value::as_array_mut)
+    } else {
+        plan.get_mut("craft")
+            .and_then(|craft| craft.get_mut("scenes"))
+            .and_then(Value::as_array_mut)
+    };
+    let Some(scenes) = scenes else {
+        return;
+    };
+    let indexes = scenes
+        .iter()
+        .enumerate()
+        .filter(|(_, scene)| {
+            scene
+                .get("estimatedCharacters")
+                .and_then(Value::as_i64)
+                .is_some_and(|estimate| estimate > 0)
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let mut assigned = 0_i64;
+    for (position, index) in indexes.iter().enumerate() {
+        let estimate = scenes[*index]["estimatedCharacters"]
+            .as_i64()
+            .unwrap_or_default();
+        let scaled = if position + 1 == indexes.len() {
+            (target - assigned).max(1)
+        } else {
+            (estimate * target / total).max(1)
+        };
+        scenes[*index]["estimatedCharacters"] = json!(scaled);
+        assigned += scaled;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +536,48 @@ mod tests {
             .map(|n| format!("第{n:02}句话写在这里。"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn batch70_a_short_plan_is_scaled_to_the_range() {
+        let range = ChapterLengthRange {
+            min: 1_800,
+            max: 2_200,
+        };
+        let mut plan = json!({"craft":{"scenes":[
+            {"estimatedCharacters":380},
+            {"estimatedCharacters":490},
+            {"estimatedCharacters":530}
+        ]}});
+        assert!(validate_plan_length(&plan, range).is_err());
+        fit_plan_length(&mut plan, range);
+        assert_eq!(plan_estimate(&plan), Some(2_000));
+        assert!(validate_plan_length(&plan, range).is_ok());
+        let scenes = plan["craft"]["scenes"].as_array().unwrap();
+        assert!(scenes[0]["estimatedCharacters"].as_i64().unwrap() < scenes[1]["estimatedCharacters"].as_i64().unwrap());
+    }
+
+    #[test]
+    fn batch70_a_plan_already_in_range_keeps_its_estimates() {
+        let range = ChapterLengthRange {
+            min: 1_800,
+            max: 2_200,
+        };
+        let mut plan = json!({"craft":{"scenes":[{"estimatedCharacters":900},{"estimatedCharacters":950}]}});
+        fit_plan_length(&mut plan, range);
+        assert_eq!(plan_estimate(&plan), Some(1_850));
+    }
+
+    #[test]
+    fn batch70_a_plan_without_estimates_is_left_alone() {
+        let range = ChapterLengthRange {
+            min: 1_800,
+            max: 2_200,
+        };
+        let mut plan = json!({"craft":{"scenes":[{"place":"解剖室"}]}});
+        fit_plan_length(&mut plan, range);
+        assert_eq!(plan_estimate(&plan), None);
+        assert_eq!(plan["craft"]["scenes"][0], json!({"place":"解剖室"}));
     }
 
     #[test]

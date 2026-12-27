@@ -3,7 +3,7 @@
 
 mod craft_v3_support;
 
-use ai_novel_production_system_core::commands::{query_memory_view_impl, KernelState};
+use ai_novel_production_system_core::commands::{query_memory_view_impl, support_session_impl, KernelState};
 use ai_novel_production_system_core::production::{
     ProductionModelGateway, ProductionModelResponse, ResolvedProviderProfile,
 };
@@ -73,6 +73,65 @@ fn wm_g6_the_memory_view_lists_corrections_and_counts() {
 }
 
 #[test]
+fn p4_memory_question_uses_read_only_work_memory_query_and_does_not_fabricate() {
+    let (_temp, state, project_id) = project();
+    let session = support_session_impl(
+        &state,
+        json!({
+            "projectId": project_id,
+            "question": "作品里记得哪些外貌和习惯细节？",
+            "requestedAt": "2026-12-23T00:00:00Z",
+            "mode": "DIAGNOSE"
+        }),
+    )
+    .unwrap();
+    let steps = session["plan"]["steps"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|step| step["capabilityId"] == "query_work_memory"),
+        "记忆问题必须计划查询作品长期记忆"
+    );
+    let calls = session["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["result"]["total"], 0);
+    assert!(calls[0]["result"]["memories"].as_array().unwrap().is_empty());
+    let invoked = session["receipt"]["capabilitiesInvoked"]
+        .as_array()
+        .unwrap();
+    assert!(invoked.iter().any(|value| value == "query_work_memory"));
+    // 没有任何细节入库时不得编造记忆内容。
+    assert_eq!(session["finding"]["supportStatus"], "INSUFFICIENT");
+    assert_eq!(session["finding"]["claim"], "已核对作品记录，暂时无法确认这个问题。");
+}
+
+#[test]
+fn p4_non_memory_question_does_not_use_work_memory_query() {
+    let (_temp, state, project_id) = project();
+    let session = support_session_impl(
+        &state,
+        json!({
+            "projectId": project_id,
+            "question": "介绍一下这部作品的整体情况",
+            "requestedAt": "2026-12-23T00:00:00Z",
+            "mode": "DIAGNOSE"
+        }),
+    )
+    .unwrap();
+    let steps = session["plan"]["steps"].as_array().unwrap();
+    assert!(
+        !steps
+            .iter()
+            .any(|step| step["capabilityId"] == "query_work_memory"),
+        "非记忆问题不应误派作品记忆查询"
+    );
+    let invoked = session["receipt"]["capabilitiesInvoked"]
+        .as_array()
+        .unwrap();
+    assert!(!invoked.iter().any(|value| value == "query_work_memory"));
+}
+
+#[test]
 fn wm_g4_the_sync_state_is_created_and_survives_an_empty_memory() {
     let (_temp, state, project_id) = project();
     // The view touches the same tables the sync uses; the migration must be
@@ -108,4 +167,55 @@ fn wm_g4_the_sync_state_is_created_and_survives_an_empty_memory() {
         .unwrap();
     assert!(synced.0, "migration 20 table is missing");
     assert!(synced.1, "migration 20 index is missing");
+}
+
+#[test]
+fn later03_without_model_memory_question_answers_from_real_records_and_cites_them() {
+    let (_temp, state, project_id) = project();
+    {
+        let connection = state.manager.open(&project_id, "", "2026-12-23T00:00:00Z").unwrap();
+        for (chapter_no, detail) in [(1, "进门先看表"), (2, "进门先看表")] {
+            connection
+                .execute(
+                    "INSERT INTO work_memory(project_id,chapter_id,ordinal,chapter_no,subject,kind,content) VALUES (?1,?2,0,?3,'林屿','HABIT',?4)",
+                    libsql_rusqlite::params![project_id, format!("chapter:{chapter_no}"), chapter_no, detail],
+                )
+                .unwrap();
+        }
+    }
+    let session = support_session_impl(
+        &state,
+        json!({
+            "projectId": project_id,
+            "question": "作品里记得林屿的哪些习惯？",
+            "requestedAt": "2026-12-23T00:00:00Z",
+            "mode": "DIAGNOSE"
+        }),
+    )
+    .unwrap();
+    assert_eq!(session["answer"]["planner"], "DETERMINISTIC");
+    let sentences = session["answer"]["sentences"].as_array().unwrap();
+    assert_eq!(sentences.len(), 1);
+    assert!(sentences[0]["text"].as_str().unwrap().contains("林屿（第2章）：进门先看表"));
+    assert_eq!(sentences[0]["sources"], json!(["call:step:1"]));
+    assert_eq!(session["finding"]["supportStatus"], "SUPPORTED");
+    assert!(session["finding"]["claim"].as_str().unwrap().contains("进门先看表"));
+    assert_eq!(session["finding"]["sourceRefs"], json!(["call:step:1"]));
+}
+
+#[test]
+fn later03_non_memory_question_without_model_does_not_invent_a_memory_answer() {
+    let (_temp, state, project_id) = project();
+    let session = support_session_impl(
+        &state,
+        json!({
+            "projectId": project_id,
+            "question": "介绍一下这部作品的整体情况",
+            "requestedAt": "2026-12-23T00:00:00Z",
+            "mode": "DIAGNOSE"
+        }),
+    )
+    .unwrap();
+    assert!(session["answer"].is_null());
+    assert_ne!(session["finding"]["supportStatus"], "SUPPORTED");
 }

@@ -20,7 +20,7 @@ const makeEntry = (id: string, kind: HistoryEntry['kind']): HistoryEntry => ({
   status: 'applied',
   createdAt: '2026-09-23T10:00:00Z',
   summary: id,
-  impact: '以提交回执为准。',
+  impact: '以提交结果记录为准。',
   scope: '当前作品',
 })
 

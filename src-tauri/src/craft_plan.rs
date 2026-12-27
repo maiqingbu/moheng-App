@@ -62,6 +62,12 @@ const DIRECTION_CHARS: usize = 50;
 /// goal is stated in (real run round 12: goals of 80-120 characters
 /// scripted the place, the tool and what each step proves).
 const GOAL_CHARS: usize = 40;
+/// Batch 74: how long a scene's landmark action is: long enough to be a real
+/// action, short enough that the prose can reuse it word for word. Owner
+/// decision 2026-12-14: no longer enforced—the model judges landing on the
+/// prose—but kept for the rule to restore if that judgment proves too loose.
+#[allow(dead_code)]
+const LANDMARK_CHARS: std::ops::RangeInclusive<usize> = 6..=24;
 /// Round 13 remaining defect: how many telling pairs the shorter device use
 /// must have before a near match counts, and how many in ten of them the
 /// other must share. A changed prop (麻绳→木箱) still shares most pairs.
@@ -289,6 +295,32 @@ fn names_a_time(deadline: &str) -> bool {
     }) || DEADLINE_WORDS.iter().any(|word| deadline.contains(word))
 }
 
+/// Whether an `openingThreat` carries all three parts the chapter-1 check
+/// needs: an event about the protagonist, a story-time deadline and how the
+/// opening shows it. Shared by folding and by carrying a good threat across
+/// replan rounds, so a complete one the planner already wrote is not lost.
+pub(crate) fn opening_threat_complete(threat: &Value) -> bool {
+    let event = match text(&threat["event"]) {
+        "" => text(&threat["danger"]),
+        event => event,
+    };
+    event.chars().count() >= MIN_DECISION_CHARS
+        && text(&threat["onPage"]).chars().count() >= MIN_DECISION_CHARS
+        && names_a_time(text(&threat["deadline"]))
+}
+
+/// The plan's raw `openingThreat`, whether the planner put it at the plan root
+/// or (batch 17) nested under `craft`.
+pub(crate) fn plan_opening_threat(plan: &Value) -> Option<&Value> {
+    plan.get("openingThreat")
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            plan.get("craft")
+                .and_then(|craft| craft.get("openingThreat"))
+                .filter(|value| !value.is_null())
+        })
+}
+
 /// QC-1.2 (owner decision 2026-10-26; fifth acceptance run: a threat that
 /// was a state, "失去现实存在感", never reached the page): the planner's
 /// `openingThreat` for chapter 1 is what happens to the protagonist
@@ -315,13 +347,10 @@ pub fn fold_opening_threat(plan: &mut Value) {
         "" => text(&threat["danger"]),
         event => event,
     };
-    let (deadline, on_page) = (text(&threat["deadline"]), text(&threat["onPage"]));
-    if event.chars().count() < MIN_DECISION_CHARS
-        || on_page.chars().count() < MIN_DECISION_CHARS
-        || !names_a_time(deadline)
-    {
+    if !opening_threat_complete(&threat) {
         return;
     }
+    let (deadline, on_page) = (text(&threat["deadline"]), text(&threat["onPage"]));
     if let Some(conflict) = plan.pointer_mut("/craft/scenes/0/conflict") {
         let line = format!(
             "{OPENING_THREAT_MARK}{event}（{THREAT_DEADLINE}{deadline}；{THREAT_ON_PAGE}{on_page}）"
@@ -537,6 +566,7 @@ pub fn last_appearances(prior: &[(i64, Value)], bible: &Value) -> Value {
     Value::Array(
         antagonist
             .chain(cast)
+            .filter(|(name, _)| !text(name).is_empty())
             .map(|(name, role)| json!({"name":name,"role":role,"lastChapter":last_seen.get(text(name))}))
             .collect(),
     )
@@ -582,10 +612,12 @@ pub fn shape_reminder(plan: &Value, ledger: &Value) -> Option<String> {
             earlier["beats"] == json!(beats) && earlier["scenes"] == json!(scene_count)
         }))
     .then(|| {
-        format!(
-            "本章和前两章是同一个形状（{scene_count} 场，同样的 {} 个要素）",
-            beats.len()
-        )
+        let shape = if beats.is_empty() {
+            "没有新的写法变化".to_owned()
+        } else {
+            format!("同样的 {} 个要素", beats.len())
+        };
+        format!("本章和前两章是同一个形状（{scene_count} 场，{shape}）")
     })
 }
 
@@ -956,6 +988,171 @@ fn spine_problems(plan: &Value, chapter: i64, ledger: &Value) -> Vec<String> {
     problems
 }
 
+/// Batch 74: the plan lands on the page by one landmark per scene, an action
+/// the reader can watch happen. Owner decision 2026-12-14: whether the prose
+/// shows that action is a matter of meaning, judged by the model on the
+/// finished body (CHECK_PLAN_LANDING); matching code cannot judge paraphrase,
+/// expansion or reordering. So only the plan's shape is checked here: every
+/// scene has a non-empty action. Length and quotation are not errors—a real
+/// run's usable actions were 28 to 49 characters and carried quoted words.
+pub(crate) fn landmark_problems(plan: &Value) -> Vec<String> {
+    let scene_count = scenes(&plan["craft"]).len();
+    if scene_count == 0 {
+        return Vec::new();
+    }
+    let landmarks = plan["craft"]["landmarks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if landmarks.is_empty() {
+        return vec![structural(
+            "缺少 landmarks：每一场写一条读者能在正文里看到的具体动作（动作或结果），按场景给出 scene 和 action".to_string(),
+        )];
+    }
+    let mut problems = Vec::new();
+    let mut covered = BTreeSet::new();
+    for item in landmarks {
+        let scene = item["scene"].as_i64().unwrap_or_default();
+        let action = text(&item["action"]);
+        if scene < 1 || scene as usize > scene_count {
+            problems.push(structural(format!(
+                "landmarks 里的 scene 是 {scene}，本章只有 {scene_count} 场"
+            )));
+            continue;
+        }
+        if !covered.insert(scene) {
+            problems.push(structural(format!("landmarks 里第 {scene} 场写了不止一条")));
+        }
+        if action.is_empty() {
+            problems.push(structural(format!(
+                "第 {scene} 场的 landmark 是空的：写一条具体动作"
+            )));
+        }
+        // Owner decision 2026-12-14: length and quotation are no longer plan
+        // errors; the model judges on the finished prose whether the action
+        // landed. Kept commented as the rule to revisit if the model's
+        // judgment proves too loose.
+        // let length = action.chars().count();
+        // if !LANDMARK_CHARS.contains(&length) { ... }
+        // if action.contains(QUOTE_MARKS) { ... }
+    }
+    for scene in 1..=scene_count as i64 {
+        if !covered.contains(&scene) {
+            problems.push(structural(format!("landmarks 缺少第 {scene} 场")));
+        }
+    }
+    problems
+}
+
+const IRREVERSIBLE_LOSS_MARKERS: &[&str] = &[
+    "永久删除",
+    "彻底删除",
+    "已经删除",
+    "已删除",
+    "永久销毁",
+    "彻底销毁",
+    "已销毁",
+    "永久抹除",
+    "彻底抹除",
+    "永久清除",
+    "彻底清除",
+    "烧毁",
+    "撕毁",
+];
+
+/// A deterministic contradiction inside one plan: its loss or after-state says
+/// an object was permanently deleted or destroyed, while its end hook still
+/// shows that same object not yet gone. Real chapter 5 (2026-12-27) carried
+/// the only photo as permanently deleted and its endHook still hovered over
+/// the delete key for that photo, which made the renderer restate both. Only
+/// this mutual negation is reported; wording that can coexist is left alone.
+fn plan_self_consistency_problems(plan: &Value) -> Vec<String> {
+    let craft = &plan["craft"];
+    let hook = text(&craft["endHook"]);
+    if hook.is_empty() {
+        return Vec::new();
+    }
+    let pending_deletion = (hook.contains("删除") || hook.contains("删掉"))
+        && [
+            "悬", "停在", "正要", "准备", "还没", "尚未", "即将", "将要", "伸手", "按下",
+            "指尖",
+        ]
+        .iter()
+        .any(|marker| hook.contains(marker));
+    let still_present = [
+        "还留着",
+        "仍留着",
+        "还在",
+        "仍在",
+        "留着",
+        "保存着",
+        "攥着",
+        "握在手里",
+        "摊在",
+        "放在",
+    ]
+    .iter()
+    .any(|marker| hook.contains(marker));
+    if !pending_deletion && !still_present {
+        return Vec::new();
+    }
+    let mut objects = Vec::new();
+    for source in [
+        text(&craft["spine"]["cost"]),
+        text(&craft["situationChange"]["after"]),
+    ]
+    .into_iter()
+    .chain(
+        craft["newLosses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(text),
+    ) {
+        for clause in source.split(['，', ',', '；', ';', '。', '\n']) {
+            let Some((marker, at)) = IRREVERSIBLE_LOSS_MARKERS
+                .iter()
+                .filter_map(|marker| clause.find(marker).map(|at| (*marker, at)))
+                .min_by_key(|(_, at)| *at)
+            else {
+                continue;
+            };
+            let object = clause[at + marker.len()..]
+                .trim_start_matches(['了', '掉', '：', ':', ' '])
+                .trim_end_matches(['的', ' ']);
+            if object.chars().count() >= 4 {
+                objects.push(object.to_string());
+            }
+        }
+    }
+    let hook_pairs = crate::chapter_craft::telling_pairs(hook);
+    let mut problems = Vec::new();
+    let mut reported: Vec<BTreeSet<(char, char)>> = Vec::new();
+    for object in objects {
+        let pairs = crate::chapter_craft::telling_pairs(&object);
+        if pairs.intersection(&hook_pairs).count() < 2
+            || !crate::chapter_craft::pairs_overlap(&pairs, &hook_pairs, 4)
+        {
+            continue;
+        }
+        // The same lost object is usually repeated in newLosses, spine.cost
+        // and situationChange.after with slightly different modifiers; report
+        // it once.
+        if reported
+            .iter()
+            .any(|earlier| crate::chapter_craft::pairs_overlap(&pairs, earlier, 7))
+        {
+            continue;
+        }
+        reported.push(pairs);
+        let excerpt = hook.chars().take(60).collect::<String>();
+        problems.push(format!(
+            "结尾钩子和本章损失对不上：「{object}」已经写了永久删除或销毁，章末钩子却仍把它当成还在或等着删（{excerpt}）：失去的东西不能还在手里，钩子改成删除后的局面，或不要把这件事写成已经失去"
+        ));
+    }
+    problems
+}
+
 /// The deterministic checks of an r2 plan (CRAFT_V3_DESIGN §4.2). Returns
 /// every problem found, in Chinese, so the planner can fix them in one pass.
 pub fn plan_problems(plan: &Value, chapter: i64, bible: &Value, ledger: &Value) -> Vec<String> {
@@ -979,16 +1176,21 @@ pub fn plan_problems(plan: &Value, chapter: i64, bible: &Value, ledger: &Value) 
         let opening_change = beat == Some("protagonistWin") && chapter <= 3;
         if beat.is_some_and(|beat| craft.get(beat).is_none()) {
             if opening_change {
-                problems.push(format!(
+                // Owner decision 2026-12-12: the opening three chapters must
+                // each say what changed for the protagonist. The lenient last
+                // pass may not wave this through: the law is the reason the
+                // opening is planned as one arc, not a suggestion.
+                problems.push(structural(format!(
                     "{label}没写：前三章要写这一章的具体变化（不一定是胜利）"
-                ));
+                )));
             }
             continue;
         }
         if craft.pointer(path).map(text).unwrap_or("").chars().count() < MIN_DECISION_CHARS {
-            problems.push(format!(
+            let problem = format!(
                 "{label}写得太空，需要具体到人和事（至少 {MIN_DECISION_CHARS} 个字）"
-            ));
+            );
+            problems.push(if opening_change { structural(problem) } else { problem });
         }
     }
     // The plan shape, checked here rather than only by the contract so the
@@ -1005,10 +1207,10 @@ pub fn plan_problems(plan: &Value, chapter: i64, bible: &Value, ledger: &Value) 
             conflict.contains(OPENING_THREAT_MARK) || conflict.contains(LEGACY_OPENING_THREAT_MARK)
         })
     {
-        problems.push(
+        problems.push(structural(
             "第一章需要开篇压力：openingThreat 写明 event（外面发生、落到主角身上的具体事，谁要对他做什么，不是身体或心里的状态）、deadline（具体到故事里的时间，如今晚十二点前、三天后）、onPage（开头怎么写出来：一则通知、一通电话或某人当面说出）"
                 .into(),
-        );
+        ));
     }
     if !SCENE_COUNT.contains(&scene_list.len()) {
         problems.push(format!(
@@ -1039,6 +1241,9 @@ pub fn plan_problems(plan: &Value, chapter: i64, bible: &Value, ledger: &Value) 
             }
         }
     }
+    // Batch 74: one landmark per scene is what the prose check holds the
+    // chapter to word for word; without them the old fuzzy check runs.
+    problems.extend(landmark_problems(plan));
     let goal_length = text(&plan["chapterGoal"]).chars().count();
     if goal_length > GOAL_CHARS {
         problems.push(format!(
@@ -1130,6 +1335,9 @@ pub fn plan_problems(plan: &Value, chapter: i64, bible: &Value, ledger: &Value) 
     problems.extend(experiment_repeat_problems(plan, ledger));
     // Batch 41: the goal, the open hooks and the conflict itself must move.
     problems.extend(spine_problems(plan, chapter, ledger));
+    // 2026-12-27 S0-B (A-07): a plan cannot permanently lose an object while
+    // its end hook still holds it or waits to delete it.
+    problems.extend(plan_self_consistency_problems(plan));
     let hook_text = text(&craft["endHook"]);
     // A place the story keeps returning to is not an ending's picture; the
     // plan check must not treat it as a repeated hook (round 9 leftover).
@@ -1235,19 +1443,55 @@ pub fn direction_length_problem(plan: &Value) -> Option<String> {
 /// drops the rest, still refusing a goal that cannot fit at a clause.
 pub fn fit_chapter_goal(plan: &mut Value) {
     let goal = text(&plan["chapterGoal"]).to_string();
-    if goal.chars().count() <= GOAL_CHARS {
-        return;
+    if let Some(kept) = fit_clause_text(&goal, GOAL_CHARS) {
+        plan["chapterGoal"] = json!(kept);
+    }
+}
+
+/// Batch 76: keeps whole clauses up to `max` characters, so an overlong
+/// direction field is shortened instead of being committed as a reminder on
+/// every chapter. Returns None when even the first clause is too long.
+fn fit_clause_text(value: &str, max: usize) -> Option<String> {
+    if value.chars().count() <= max {
+        return None;
     }
     let mut kept = String::new();
-    for clause in goal.split_inclusive(['，', '；', '。']) {
-        if kept.chars().count() + clause.chars().count() > GOAL_CHARS {
+    for clause in value.split_inclusive(['，', '；', '。', '！', '？']) {
+        if kept.chars().count() + clause.chars().count() > max {
             break;
         }
         kept.push_str(clause);
     }
-    let kept = kept.trim_end_matches(['，', '；', '、', '。']).trim();
-    if !kept.is_empty() {
-        plan["chapterGoal"] = json!(format!("{kept}。"));
+    let kept = kept.trim_end_matches(['，', '；', '、', '。', '！', '？']).trim();
+    (!kept.is_empty()).then(|| format!("{kept}。"))
+}
+
+/// Batch 76: the lenient last pass shortens a scene event and the ending hook
+/// the same way it shortens a chapter goal, so direction length complaints no
+/// longer repeat as author reminders on chapters that are otherwise accepted.
+pub fn fit_direction_fields(plan: &mut Value) {
+    if let Some(hook) = plan
+        .pointer("/craft/endHook")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+    {
+        if let Some(fitted) = fit_clause_text(&hook, DIRECTION_CHARS) {
+            plan["craft"]["endHook"] = json!(fitted);
+        }
+    }
+    if let Some(scenes) = plan
+        .pointer_mut("/craft/scenes")
+        .and_then(Value::as_array_mut)
+    {
+        for scene in scenes {
+            if let Some(events) = scene.get_mut("events").and_then(Value::as_array_mut) {
+                if let Some(first) = events.first_mut() {
+                    if let Some(fitted) = first.as_str().and_then(|text| fit_clause_text(text, DIRECTION_CHARS)) {
+                        *first = json!(fitted);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1679,8 +1923,9 @@ impl WritingContext {
         if let Some(card) = &self.style_card {
             input["styleCard"] = card.clone();
         }
-        // A correction about someone or something only when the chapter
-        // has them; the work's writing rules always.
+        // Match named characters through the scene cast. Other subjects,
+        // such as objects and events, are named in the plan text.
+        let (present, people) = self.chapter_people(&input["chapterPlan"]);
         let planned = input["chapterPlan"]["craft"].to_string();
         let corrections = self
             .corrections
@@ -1688,7 +1933,11 @@ impl WritingContext {
             .filter(|correction| {
                 correction["subject"]
                     .as_str()
-                    .is_none_or(|subject| planned.contains(subject))
+                    .is_none_or(|subject| {
+                        present.iter().any(|name| name == subject)
+                            || (!people.iter().any(|name| name == subject)
+                                && planned.contains(subject))
+                    })
             })
             .collect::<Vec<_>>();
         if !corrections.is_empty() {
@@ -1698,7 +1947,6 @@ impl WritingContext {
         input["recentChapters"] = json!(recent_chapters);
         // Who the story names as a person: their own traits come in only
         // when they are in the chapter.
-        let (_, people) = self.chapter_people(&input["chapterPlan"]);
         let (facts, omitted) = recall_for(&self.memories, &input["chapterPlan"]["craft"], &people);
         input["establishedFacts"] = json!(facts);
         if omitted > 0 {
@@ -1999,6 +2247,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opening_threat_needs_event_a_story_time_and_how_the_opening_shows_it() {
+        let complete = json!({
+            "event":"债主今晚带人上门收走面馆",
+            "deadline":"今晚十二点前",
+            "onPage":"伙计把催债单拍在柜台上"
+        });
+        assert!(opening_threat_complete(&complete));
+        // A vague deadline is not a point in story time.
+        let vague = json!({
+            "event":"债主今晚带人上门收走面馆",
+            "deadline":"很快",
+            "onPage":"伙计把催债单拍在柜台上"
+        });
+        assert!(!opening_threat_complete(&vague));
+        // How the opening shows it is missing.
+        let no_show = json!({
+            "event":"债主今晚带人上门收走面馆",
+            "deadline":"今晚十二点前",
+            "onPage":""
+        });
+        assert!(!opening_threat_complete(&no_show));
+    }
+
+    #[test]
+    fn plan_opening_threat_reads_the_root_and_the_nested_place() {
+        let at_root = json!({"openingThreat":{"event":"债主上门"}});
+        let nested = json!({"craft":{"openingThreat":{"event":"债主上门"}}});
+        assert!(plan_opening_threat(&at_root).is_some());
+        assert!(plan_opening_threat(&nested).is_some());
+        assert!(plan_opening_threat(&json!({"openingThreat":null})).is_none());
+        assert!(plan_opening_threat(&json!({"craft":{}})).is_none());
+    }
+
+    #[test]
     fn wm_g8_a_planned_event_already_recorded_is_a_reminder() {
         let timeline = json!([{
             "chapterNo":4,
@@ -2147,6 +2429,36 @@ mod tests {
     }
 
     #[test]
+    fn opening_chapters_cannot_skip_the_change_or_the_first_pressure() {
+        let plan = json!({
+            "chapterGoal":"林满去码头对账",
+            "chapterRole":"重要",
+            "craft":{
+                "situationChange":{"before":"只管码头记账的小账房","after":"被彭三的人盯上的账房"},
+                "endHook":"门外响起第二遍敲门声",
+                "scenes":[{"place":"江边码头","people":[{"name":"林满"}],"events":["林满把账本摊在彭三面前"]}]
+            }
+        });
+        let problems = plan_problems(&plan, 2, &json!({}), &json!({}));
+        assert!(problems
+            .iter()
+            .any(|problem| problem.starts_with(STRUCTURAL_MARK) && problem.contains("主角的具体变化")));
+        // Later chapters do not take the opening change.
+        let problems = plan_problems(&plan, 4, &json!({}), &json!({}));
+        assert!(!problems
+            .iter()
+            .any(|problem| problem.contains("主角的具体变化")));
+        // The first chapter must write its opening pressure on the page.
+        let problems = plan_problems(&plan, 1, &json!({}), &json!({}));
+        assert!(problems
+            .iter()
+            .any(|problem| problem.starts_with(STRUCTURAL_MARK) && problem.contains("开篇压力")));
+        // Reported as structural, so the lenient last pass cannot write it.
+        let error = check_craft_plan(&plan, 2, &json!({}), &json!({})).unwrap_err();
+        assert!(error.starts_with(PLAN_STRUCTURE_ERROR), "{error}");
+    }
+
+    #[test]
     fn batch43_an_unpaid_due_hook_is_not_accepted_leniently() {
         let bible = json!({"protagonist":{"name":"林满"},"cast":[]});
         let first = json!({
@@ -2288,6 +2600,61 @@ mod tests {
     }
 
     #[test]
+    fn batch74_every_scene_needs_one_landmark_the_prose_can_reuse() {
+        let mut plan = json!({
+            "chapterGoal":"林满拿到调包货单",
+            "craft":{
+                "situationChange":{"before":"只管码头记账的小账房","after":"被彭三的人盯上的账房"},
+                "spine":{"goal":"林满要查清彭三调包的两箱货","change":"调包货单被当众揭开","cost":"姑妈的面馆被贴上借据"},
+                "endHook":"面馆门板上贴了一张借据",
+                "scenes":[
+                    {"place":"江边码头","people":[{"name":"林满"}],"events":["林满和老董为少了两箱货争起来"]},
+                    {"place":"姑妈的面馆","people":[{"name":"林满"}],"events":["林满在门板上发现一张借据"]}
+                ],
+                "landmarks":[
+                    {"scene":1,"action":"把货单拍在老董面前的秤台上"},
+                    {"scene":2,"action":"揭下门板上的借据折进袖口"}
+                ]
+            }
+        });
+        let problems = plan_problems(&plan, 4, &json!({}), &json!({}));
+        assert!(
+            !problems.iter().any(|problem| problem.contains("landmark")),
+            "{problems:?}"
+        );
+        // A missing scene landmark is reported by scene number.
+        plan["craft"]["landmarks"] = json!([{"scene":1,"action":"把货单拍在老董面前的秤台上"}]);
+        let problems = plan_problems(&plan, 4, &json!({}), &json!({}));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("landmarks 缺少第 2 场")),
+            "{problems:?}"
+        );
+        // Owner decision 2026-12-14: a vague or script-like action is judged
+        // by the model on the finished prose, not rejected by character
+        // count here, so it stays a plan problem only in shape.
+        plan["craft"]["landmarks"] = json!([
+            {"scene":1,"action":"他感到不对"},
+            {"scene":2,"action":"林满先把货单折好塞进内袋，再绕到后巷看清身后有没有人跟着，最后回到面馆才把借据揭下来"}
+        ]);
+        let problems = plan_problems(&plan, 4, &json!({}), &json!({}));
+        assert!(
+            !problems.iter().any(|problem| problem.contains("landmark")),
+            "{problems:?}"
+        );
+        // No landmarks at all: the plan cannot be checked against.
+        plan["craft"].as_object_mut().unwrap().remove("landmarks");
+        let problems = plan_problems(&plan, 4, &json!({}), &json!({}));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("缺少 landmarks")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
     fn owner_20261210_a_derived_bible_uses_the_blueprint_and_leaves_unknowns_empty() {
         let blueprint = json!({
             "coreConflict":"五国混战，礼崩乐坏",
@@ -2309,5 +2676,48 @@ mod tests {
         assert_eq!(bible["normalWorld"], "");
         assert_eq!(bible["mechanism"], "旧机制");
         assert_eq!(bible["protagonist"]["desire"], "稳住日子");
+    }
+
+    #[test]
+    fn owner_20261227_a_plan_cannot_delete_what_its_end_hook_still_holds() {
+        // Real chapter 5 sample: the loss and after-state say the only photo
+        // was permanently deleted while endHook still hovers over its delete
+        // key. The old check missed it and the renderer restated both.
+        let plan = json!({
+            "chapterGoal":"沈砚确认笔记末页撕痕可以触发可验证的音频片段。",
+            "craft":{
+                "endHook":"‘铅含量超标四十七倍’八个字落地，他指尖悬在手机相册删除键上方——那张姐姐抱着幼年自己的合影。",
+                "newLosses":["手机中唯一一张姐姐怀抱幼年自己的合影"],
+                "spine":{
+                    "goal":"验证笔记来源",
+                    "change":"沈砚第一次相信姐姐留下的记录指向活人",
+                    "cost":"他永久删除了手机里唯一一张姐姐抱着幼年自己的合影，且无法再通过任何数字途径重建该图像"
+                },
+                "situationChange":{
+                    "before":"沈砚手中有姐姐留下的旧物",
+                    "after":"沈砚获得首段可验证音频片段；他永久删除手机中唯一一张姐姐怀抱幼年自己的合影；视野噪点增至五处"
+                }
+            }
+        });
+        let problems = plan_self_consistency_problems(&plan);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("结尾钩子和本章损失对不上"));
+
+        // A hook after the deletion, or a loss that is not irreversible, is fine.
+        let mut fixed = plan.clone();
+        fixed["craft"]["endHook"] =
+            json!("相册里那张姐姐抱着幼年自己的合影变成一块空白占位，他把手机扣在方向盘上。");
+        assert!(plan_self_consistency_problems(&fixed).is_empty());
+
+        let mut withheld = plan.clone();
+        withheld["craft"]["spine"]["cost"] = json!("他犹豫要不要删掉那张合影");
+        withheld["craft"]["situationChange"]["after"] = json!("他还没删掉那张合影，心里很乱");
+        assert!(plan_self_consistency_problems(&withheld).is_empty());
+
+        // An unrelated lasting object in the hook is not dragged into it.
+        let mut unrelated = plan.clone();
+        unrelated["craft"]["endHook"] =
+            json!("父亲留下的怀表还在他口袋里，秒针停在离开码头的那一刻。");
+        assert!(plan_self_consistency_problems(&unrelated).is_empty());
     }
 }

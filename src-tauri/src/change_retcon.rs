@@ -729,7 +729,7 @@ fn final_response(
         "projectId":receipt.project_id,
         "resultProjectId":receipt.project_id,
         "finalStatus":"committed",
-        "message":if verified {message} else {"正式提交已有回执，复核结果待确认；请先重新读取状态，不要重复提交。"},
+        "message":if verified {message} else {"正式提交已有结果记录，复核结果待确认；请先重新读取状态，不要重复提交。"},
         "receiptId":receipt.receipt_id,
         "beforeRevision":receipt.before_revision,
         "afterRevision":receipt.after_revision,
@@ -1925,7 +1925,7 @@ where
             &previous,
             json!({"status":"REPLAYED","changeRequestId":change_id}),
             postverify,
-            "变更已按原回执重放并复核。",
+            "变更已按原结果记录重放并复核。",
         ));
     }
     let change = repository::load_change_request(&handle, project_id, &change_id)
@@ -2808,7 +2808,7 @@ fn apply_retcon(
             &previous,
             json!({"status":"REPLAYED","changeRequestId":change_id,"retconPlanId":plan_id}),
             postverify,
-            "事实修订已按原回执恢复。",
+            "事实修订已按原结果记录恢复。",
         ));
     }
     if change.status != "APPROVED" || plan.status != "APPROVED" {

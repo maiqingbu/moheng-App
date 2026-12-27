@@ -56,6 +56,9 @@ function makeStore() {
       currentFinalChapterCount: projectId === 'project-A' ? 1 : 0,
     })),
     loadLatestExportReceipt: vi.fn(async (_projectId?: string): Promise<any> => ({ status: 'NONE' })),
+    queryExportDirectory: vi.fn(async (): Promise<any> => ({ defaultDirectory: '/default-exports', source: 'SAVED' })),
+    setExportDirectory: vi.fn(async (directory: string): Promise<any> => ({ defaultDirectory: directory, source: 'SAVED' })),
+    pickExportDirectory: vi.fn(async (): Promise<any> => ({ cancelled: true, directory: null })),
     createExport: vi.fn(async (..._args: any[]): Promise<any> => ({ status: 'NONE' })),
     queryExportReceipt: vi.fn(async (..._args: any[]): Promise<any> => ({ status: 'NONE' })),
     search: vi.fn(async () => undefined),
@@ -101,6 +104,19 @@ function exportButton(root: HTMLElement) {
   return button as HTMLButtonElement
 }
 
+function defaultDestinationButton() {
+  const button = Array.from(document.body.querySelectorAll('button')).find(item => item.textContent?.includes('导出到默认位置'))
+  if (!button) throw new Error('导出位置弹窗未渲染')
+  return button as HTMLButtonElement
+}
+
+async function confirmDefaultExport(root: HTMLElement) {
+  exportButton(root).click()
+  await settle()
+  defaultDestinationButton().click()
+  await settle()
+}
+
 const completedReceipt = (projectId: string) => ({
   schema: 'moheng.export-receipt.v1',
   status: 'COMPLETED' as const,
@@ -139,8 +155,7 @@ describe('Reader export project and async request binding', () => {
     const mountedReader = await mountReader(store)
     expect(exportButton(mountedReader.root).disabled).toBe(false)
 
-    exportButton(mountedReader.root).click()
-    await settle()
+    await confirmDefaultExport(mountedReader.root)
     await mountedReader.router.push('/projects/project-B/reader')
     await settle()
     pending.resolve(completedReceipt('project-A'))
@@ -211,8 +226,7 @@ describe('Reader export project and async request binding', () => {
     })
     const mountedReader = await mountReader(store)
 
-    exportButton(mountedReader.root).click()
-    await settle()
+    await confirmDefaultExport(mountedReader.root)
 
     const requestId = store.createExport.mock.calls[0]?.[0]
     expect(store.queryExportReceipt.mock.calls).toContainEqual([requestId, 'project-A'])
@@ -227,8 +241,8 @@ describe('Reader export project and async request binding', () => {
     store.queryExportReceipt.mockReturnValue(lateStatus.promise)
     const mountedReader = await mountReader(store)
 
-    exportButton(mountedReader.root).click()
-    await settle()
+    await confirmDefaultExport(mountedReader.root)
+    expect(store.createExport.mock.calls[0]?.[4]).toBe('/default-exports')
     await vi.advanceTimersByTimeAsync(150)
     expect(store.queryExportReceipt.mock.calls[0]?.[1]).toBe('project-A')
 
@@ -258,14 +272,41 @@ describe('Reader export project and async request binding', () => {
     expect(mountedReader.root.textContent).toContain('/project-A/exports/book.txt')
   })
 
+  it('asks for an export folder every time and saves a picked folder as the default', async () => {
+    const store = makeStore()
+    store.queryExportDirectory.mockResolvedValue({ defaultDirectory: '/Users/test/Documents/墨衡导出', source: 'SYSTEM_DEFAULT' })
+    store.setExportDirectory.mockImplementation(async (directory: string) => ({ defaultDirectory: directory, source: 'SAVED' as const }))
+    store.pickExportDirectory.mockResolvedValue({ cancelled: false, directory: '/Users/test/我的导出' })
+    store.createExport.mockResolvedValue(completedReceipt('project-A'))
+    const mountedReader = await mountReader(store)
+
+    exportButton(mountedReader.root).click()
+    await settle()
+    expect(document.body.textContent).toContain('/Users/test/Documents/墨衡导出')
+    const pickButton = Array.from(document.body.querySelectorAll('button')).find(item => item.textContent?.includes('选择其他文件夹…'))
+    if (!pickButton) throw new Error('选择文件夹按钮未渲染')
+    pickButton.click()
+    await settle()
+    await settle()
+
+    expect(store.pickExportDirectory).toHaveBeenCalledWith('/Users/test/Documents/墨衡导出')
+    expect(store.setExportDirectory).toHaveBeenCalledWith('/Users/test/我的导出')
+    expect(store.createExport.mock.calls[0]?.[4]).toBe('/Users/test/我的导出')
+
+    // The next export asks again instead of silently reusing the last folder.
+    exportButton(mountedReader.root).click()
+    await settle()
+    expect(document.body.textContent).toContain('选择导出位置')
+    expect(document.body.textContent).toContain('/Users/test/Documents/墨衡导出')
+  })
+
   it('stops polling when the Reader route is left while export is pending', async () => {
     vi.useFakeTimers()
     const pending = deferred<any>()
     const store = makeStore()
     store.createExport.mockReturnValue(pending.promise)
     const mountedReader = await mountReader(store)
-    exportButton(mountedReader.root).click()
-    await settle()
+    await confirmDefaultExport(mountedReader.root)
     expect(vi.getTimerCount()).toBeGreaterThan(0)
 
     await mountedReader.router.push('/projects/project-B/other')

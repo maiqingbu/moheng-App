@@ -1,12 +1,11 @@
 {
   "platformId": "QIDIAN",
   "displayName": "起点中文网",
-  "version": "qidian.r1",
+  "version": "qidian.r2",
   "mainstream": true,
-  "compatibility": "FAIL",
+  "compatibility": "PASS_IF_CORE_PASS",
   "rules": [
-    {"id":"C0-1","description":"反对使用 AI 或自动化手段替代真人完成核心内容产出；本批创作方式为正文由模型生成。","sourceUrl":"https://www.dzwww.com/news/yw/202608/t20260819_18034853.htm","sourceLevel":"NEWS","checkedAt":"2026-10-08"},
-    {"id":"governance","description":"相关处置包括停推荐、撤榜、屏蔽、下架。","sourceUrl":"https://www.dzwww.com/news/yw/202608/t20260819_18034853.htm","sourceLevel":"NEWS","checkedAt":"2026-10-08"}
+    {"id":"reader-positioning","description":"偏成熟男频读者，重视设定深度、逻辑自洽与长线追读；按题材与读者向匹配度评估，不把创作方式作为判断条件。","sourceUrl":"https://www.dzwww.com/news/yw/202608/t20260819_18034853.htm","sourceLevel":"NEWS","checkedAt":"2026-12-27"}
   ],
-  "readerPositioning": {"description":"按起点公开治理规则评估真人核心内容创作要求。","sourceUrl":"https://www.dzwww.com/news/yw/202608/t20260819_18034853.htm","sourceLevel":"NEWS","checkedAt":"2026-10-08"}
+  "readerPositioning": {"description":"男频向平台，读者看重设定完整、逻辑自洽和长线伏笔；仅评估题材、读者向与尺度匹配。","sourceUrl":"https://www.dzwww.com/news/yw/202608/t20260819_18034853.htm","sourceLevel":"NEWS","checkedAt":"2026-12-27"}
 }

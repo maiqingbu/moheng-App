@@ -157,6 +157,15 @@ fn checked_bible(bible: Value) -> Result<Value, String> {
 
 fn checked_card(card: Value) -> Result<Value, String> {
     validate_style_card_r1(&card).map_err(|error| format!("STYLE_CARD_CONTRACT:{error}"))?;
+    if let Some(targets) = card.get("targets").and_then(Value::as_object) {
+        for (key, range) in targets {
+            let min = range.get("min").and_then(Value::as_f64).unwrap_or(0.0);
+            let max = range.get("max").and_then(Value::as_f64).unwrap_or(0.0);
+            if min > max {
+                return Err(format!("STYLE_CARD_TARGET_RANGE_INVALID:{key}"));
+            }
+        }
+    }
     Ok(card)
 }
 
@@ -296,20 +305,59 @@ fn genre_text(connection: &ProjectHandle, project_id: &str) -> Result<String, St
     let brief = project_entry::latest_artifact_by_type(connection, project_id, "CreativeBrief")
         .map_err(|error| error.to_string())?;
     let mut parts = brief
+        .as_ref()
         .and_then(|row| row.payload["preferences"].as_array().cloned())
         .unwrap_or_default()
         .iter()
         .filter_map(Value::as_str)
         .map(ToOwned::to_owned)
         .collect::<Vec<_>>();
+    if let Some(idea) = brief
+        .as_ref()
+        .and_then(|row| row.payload["idea"].as_str())
+        .map(str::trim)
+        .filter(|idea| !idea.is_empty())
+    {
+        parts.push(idea.to_owned());
+    }
     if let Some(row) = project_entry::canonical_head(connection, project_id, "StoryConstitution")
         .map_err(|error| error.to_string())?
     {
-        parts.extend(
-            row.payload["storyCore"]["style"]
-                .as_str()
-                .map(ToOwned::to_owned),
-        );
+        for key in ["protagonist", "desire", "mechanism", "conflict", "readerPromise", "style"] {
+            if let Some(text) = row.payload["storyCore"][key].as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                parts.push(text.to_owned());
+            }
+        }
+    }
+    // The selected direction carries the genre and tone the author chose
+    // (悬疑 / 权谋 / 底层奋斗 ...). Without reading it, an empty preferences
+    // list fell back to the first comic archetype and mismatched dark works.
+    if let Some(blueprint) = project_entry::canonical_head(connection, project_id, "StoryBlueprint")
+        .map_err(|error| error.to_string())?
+    {
+        for key in ["longTermDirection", "mechanismBoundary", "protagonistDirection", "readerPromise", "coreConflict"] {
+            if let Some(text) = blueprint.payload[key].as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                parts.push(text.to_owned());
+            }
+        }
+        let selected = blueprint.payload["selectedPitchIds"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !selected.is_empty() {
+            if let Ok((pitches, _, _)) = project_entry::list_artifacts(connection, project_id, "ProjectPitch", None, 100) {
+                for pitch in pitches {
+                    if pitch.artifact_status != "COMMITTED" || !selected.contains(&pitch.artifact_id.as_str()) {
+                        continue;
+                    }
+                    for key in ["name", "promise", "protagonistDesire", "mechanism", "worldConflict", "openingHook", "commercialEdge", "originality", "longArc", "difficulty", "failureRisk", "volumeGoal"] {
+                        if let Some(text) = pitch.payload[key].as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                            parts.push(text.to_owned());
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(parts.join(" "))
 }

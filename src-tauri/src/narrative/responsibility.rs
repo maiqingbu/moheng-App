@@ -127,7 +127,7 @@ pub fn execute_adjustment(
                 "commandId":previous.command_id,
                 "projectId":project_id,
                 "finalStatus":"committed",
-                "message":"责任调整正式回执已找到。",
+                "message":"责任调整结果已找到。",
                 "receiptId":previous.receipt_id,
                 "beforeRevision":previous.before_revision,
                 "afterRevision":previous.after_revision,

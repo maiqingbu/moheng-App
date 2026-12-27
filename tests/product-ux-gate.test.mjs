@@ -107,7 +107,7 @@ test('Product UX gate fails when Reader drops captured project identity from exp
   const source = read('src/ui/pages/ManuscriptReader.vue')
   const result = evaluateProductUx({
     sourceReader: relative => relative === 'src/ui/pages/ManuscriptReader.vue'
-      ? source.replace("store.createExport(requestId, 'TXT', projectId)", "store.createExport(requestId, 'TXT')")
+      ? source.replace("store.createExport(requestId, 'TXT', projectId, scopedVolumeId, outputDir)", "store.createExport(requestId, 'TXT', scopedVolumeId, outputDir)")
       : read(relative),
   })
   assert.equal(result.status, 'FAIL')
@@ -370,4 +370,78 @@ test('FX-12 product UX gate requires the withdraw-request surface and its produc
       : read(relative),
   })
   assert.equal(withoutMessage.checks.withdraw_request_surface, 'FAIL')
+})
+
+test('P4 反测：模板插值直出原始模式/规则字段会被拦截', () => {
+  const file = 'src/ui/pages/ProductionCenter.vue'
+  const result = evaluateProductUx({
+    sourceReader: relative => relative === file
+      ? read(relative).replace('executionModeLabel(production.nextChapter.executionMode)', 'production.nextChapter.executionMode')
+      : read(relative),
+  })
+  assert.equal(result.checks.active_ui_language, 'FAIL')
+  assert.ok(result.activeUserSurface.expressionLeaks.some(item => item.file === file))
+})
+
+test('P4 反测：共享组件里的回执/后端等开发词会被拦截', () => {
+  const file = 'src/ui/components/ProjectAssistantDock.vue'
+  const result = evaluateProductUx({
+    sourceReader: relative => relative === file
+      ? read(relative).replace('需要修改时', '需要修改时请查看后端回执')
+      : read(relative),
+  })
+  assert.equal(result.checks.active_ui_language, 'FAIL')
+  assert.ok(result.activeUserSurface.jargonLeaks.some(item => item.file === file))
+})
+
+test('P4 反测：模板里用 JSON.stringify 直出对象会被拦截', () => {
+  const file = 'src/ui/components/ProjectAssistantDock.vue'
+  const result = evaluateProductUx({
+    sourceReader: relative => relative === file
+      ? read(relative).replace('draftValueText(item.before)', 'JSON.stringify(item.before)')
+      : read(relative),
+  })
+  assert.equal(result.checks.active_ui_language, 'FAIL')
+  assert.ok(result.activeUserSurface.expressionLeaks.some(item => item.file === file))
+})
+
+test('P4 反测：页面错误未走 productErrorMessage 时会拦截', () => {
+  const file = 'src/ui/pages/WorkMemory.vue'
+  const result = evaluateProductUx({
+    sourceReader: relative => relative === file
+      ? read(relative).replace(/productErrorMessage/g, 'rawErrorText')
+      : read(relative),
+  })
+  assert.equal(result.checks.active_ui_language, 'FAIL')
+  assert.ok(result.activeUserSurface.errorMessageLeaks.some(item => item.file === file))
+})
+
+test('P4 反测：模型标识或内部版本字段重新直出时会拦截', () => {
+  const production = 'src/ui/pages/ProductionCenter.vue'
+  const expressionResult = evaluateProductUx({
+    sourceReader: relative => relative === production
+      ? read(relative).replace('{{ modelRunDetail(run) }}', '{{ run.model }}')
+      : read(relative),
+  })
+  assert.equal(expressionResult.checks.active_ui_language, 'FAIL')
+  assert.ok(expressionResult.activeUserSurface.expressionLeaks.some(item => item.file === production))
+  const volume = 'src/ui/pages/VolumeWorkspace.vue'
+  const gateResult = evaluateProductUx({
+    sourceReader: relative => relative === volume
+      ? read(relative).replace('v-if="store.advancedMode" label="记录版本"', 'label="记录版本"')
+      : read(relative),
+  })
+  assert.equal(gateResult.checks.frontend_field_mapping, 'FAIL')
+})
+
+test('P4 正测：清理后的作者界面、记忆页、助手能力与死入口均通过', () => {
+  const result = evaluateProductUx()
+  assert.equal(result.checks.active_ui_language, 'PASS')
+  assert.equal(result.checks.long_term_memory_surface, 'PASS')
+  assert.equal(result.checks.assistant_memory_capability, 'PASS')
+  assert.equal(result.checks.dead_entry_surface, 'PASS')
+  assert.equal(result.checks.frontend_field_mapping, 'PASS')
+  assert.equal(result.activeUserSurface.jargonLeaks.length, 0)
+  assert.equal(result.activeUserSurface.errorMessageLeaks.length, 0)
+  assert.equal(result.activeUserSurface.expressionLeaks.length, 0)
 })

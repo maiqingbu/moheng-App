@@ -17,8 +17,11 @@ for (const file of required) if (!fs.existsSync(path.join(root, file))) errors.p
 
 const runtime = read('src/app/providers/runtimePort.ts')
 if (!runtime.includes('const invoke = getTauriInvoke()')) errors.push('runtime must inspect Tauri first')
-if (runtime.indexOf('if (invoke)') > runtime.indexOf('VITE_BROWSER_DEMO')) errors.push('runtime demo branch precedes Tauri branch')
-if (!runtime.includes("import.meta.env.VITE_BROWSER_DEMO === 'true'")) errors.push('demo requires explicit VITE_BROWSER_DEMO=true')
+const tauriBranch = runtime.indexOf('if (invoke) return new TauriFrontendPort(invoke)')
+const demoBranch = runtime.indexOf("if (import.meta.env.VITE_BROWSER_DEMO === 'true') return browserDemoPort")
+if (tauriBranch < 0) errors.push('runtime must return the Tauri port when available')
+if (demoBranch < 0) errors.push('demo requires explicit VITE_BROWSER_DEMO=true')
+if (demoBranch >= 0 && demoBranch < tauriBranch) errors.push('runtime demo branch precedes Tauri branch')
 if (runtime.includes('import.meta.env.DEV')) errors.push('DEV must not implicitly enable browser demo')
 
 const frontend = read('src/infrastructure/tauri/frontendPort.ts')

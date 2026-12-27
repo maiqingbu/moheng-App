@@ -1,0 +1,2838 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "m0a://schemas/command/command-payloads-r1.schema.json",
+  "title": "CommandPayloadsR1",
+  "description": "写命令 payload 入参合同（69 项）：commandType + payload；payload 未知字段按前向兼容保留（additionalProperties: true），已知字段做类型/少量必填校验。",
+  "type": "object",
+  "properties": {
+    "commandType": {
+      "type": "string",
+      "enum": [
+        "settings_save",
+        "global_settings_save",
+        "model_pricing_save",
+        "production_reset_chapter_quota",
+        "decision_submit",
+        "thread_responsibility_adjust",
+        "thread_withdraw_decide",
+        "gate_policy_update",
+        "story_directions_generate",
+        "pitch_regenerate",
+        "pitch_select",
+        "story_setup_save",
+        "story_bible_generate",
+        "story_bible_confirm",
+        "style_card_generate",
+        "style_card_confirm",
+        "style_sample_save",
+        "opening_ready",
+        "opening_start_creating",
+        "writing_rule_add",
+        "memory_correction_add",
+        "memory_correction_revoke",
+        "market_refresh",
+        "market_opportunity_select",
+        "opening_evaluate",
+        "autopilot_run",
+        "signing_retry",
+        "signing_confirm",
+        "planning_confirm_interrupted",
+        "planning_finalize_book_plan",
+        "book_plan_revise",
+        "planning_create_volume_intent",
+        "planning_create_volume_plan",
+        "planning_compile_chapter_plan",
+        "planning_prepare_next_chapter",
+        "chapter_revision_confirm",
+        "production_start",
+        "production_pause",
+        "production_resume",
+        "production_cancel",
+        "repair_plan_create",
+        "repair_authorize",
+        "repair_execute",
+        "change_request_create",
+        "impact_preflight",
+        "impact_expand",
+        "impact_resume",
+        "impact_cancel",
+        "change_request_decide",
+        "change_request_apply",
+        "retcon_plan_create",
+        "retcon_apply",
+        "dependency_summary_bootstrap",
+        "volume_retry_direction",
+        "volume_replan_route",
+        "volume_close",
+        "volume_handoff",
+        "endgame_contract_create",
+        "complete_book",
+        "project_create_from_idea",
+        "project_create_from_market",
+        "project_rename",
+        "project_archive",
+        "project_restore",
+        "project_duplicate",
+        "project_delete",
+        "integrity_check_run",
+        "backup_create",
+        "backup_restore"
+      ]
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "commandType",
+    "payload"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "settings_save"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/SettingsSavePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "global_settings_save"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/SettingsSavePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "model_pricing_save"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ModelPricingSavePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "production_reset_chapter_quota"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ProductionResetChapterQuotaPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "decision_submit"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/DecisionSubmitPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "thread_responsibility_adjust"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ThreadResponsibilityAdjustPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "thread_withdraw_decide"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ThreadWithdrawDecidePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "gate_policy_update"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/GatePolicyUpdatePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "story_directions_generate"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/StoryDirectionsGeneratePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "pitch_regenerate"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/PitchRegeneratePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "pitch_select"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/PitchSelectPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "story_setup_save"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/StorySetupSavePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "story_bible_generate"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/StoryBibleGeneratePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "story_bible_confirm"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/StoryBibleConfirmPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "style_card_generate"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/StyleCardGeneratePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "style_card_confirm"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/StyleCardConfirmPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "style_sample_save"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/StyleSampleSavePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "opening_ready"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/OpeningReadyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "opening_start_creating"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/EmptyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "writing_rule_add"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/OwnerCorrectionPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "memory_correction_add"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/OwnerCorrectionPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "memory_correction_revoke"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/MemoryCorrectionRevokePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "market_refresh"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/EmptyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "market_opportunity_select"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/MarketOpportunitySelectPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "opening_evaluate"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/OpeningEvaluatePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "autopilot_run"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/AutoPilotRunPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "signing_retry"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/OpeningEvaluatePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "signing_confirm"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/SigningConfirmPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "planning_confirm_interrupted"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/PlanningConfirmInterruptedPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "planning_finalize_book_plan"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/BookPlanRevisePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "book_plan_revise"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/BookPlanRevisePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "planning_create_volume_intent"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/PlanningCreateVolumeIntentPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "planning_create_volume_plan"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/PlanningCreateVolumePlanPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "planning_compile_chapter_plan"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/PlanningCompileChapterPlanPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "planning_prepare_next_chapter"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/PlanningPrepareNextChapterPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "chapter_revision_confirm"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ChapterRevisionConfirmPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "production_start"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ProductionStartPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "production_pause"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ProductionPausePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "production_resume"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ProductionResumePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "production_cancel"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ProductionCancelPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "repair_plan_create"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/RepairPlanCreatePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "repair_authorize"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/RepairAuthorizePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "repair_execute"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/RepairExecutePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "change_request_create"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ChangeRequestCreatePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "impact_preflight"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ImpactPreflightPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "impact_expand"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ImpactPagePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "impact_resume"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ImpactPagePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "impact_cancel"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ImpactPreflightPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "change_request_decide"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ChangeRequestDecidePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "change_request_apply"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ChangeRequestApplyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "retcon_plan_create"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/RetconPlanCreatePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "retcon_apply"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/RetconApplyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "dependency_summary_bootstrap"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/EmptyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "volume_retry_direction"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/VolumeRetryDirectionPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "volume_replan_route"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/VolumeReplanRoutePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "volume_close"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/VolumeClosePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "volume_handoff"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/VolumeHandoffPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "endgame_contract_create"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/EndgameContractCreatePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "complete_book"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/EmptyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "project_create_from_idea"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ProjectCreateFromIdeaPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "project_create_from_market"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ProjectCreateFromMarketPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "project_rename"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ProjectRenamePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "project_archive"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/EmptyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "project_restore"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/EmptyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "project_duplicate"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/EmptyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "project_delete"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/EmptyPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "integrity_check_run"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/IntegrityCheckRunPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "backup_create"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/BackupCreatePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "backup_restore"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/BackupRestorePayload"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "EmptyPayload": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "AutoPilotRunPayload": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "creation": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "maxSteps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 500
+        },
+        "maxChapterAttempts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 10
+        },
+        "targetChapters": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "endingSummary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "autoHandoff": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "requestedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "SettingsSavePayload": {
+      "type": "object",
+      "properties": {
+        "settings": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ModelPricingSavePayload": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ProductionResetChapterQuotaPayload": {
+      "type": "object",
+      "properties": {
+        "chapterId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "DecisionSubmitPayload": {
+      "type": "object",
+      "properties": {
+        "decisionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "choice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "decisionId"
+      ],
+      "additionalProperties": true
+    },
+    "ThreadResponsibilityAdjustPayload": {
+      "type": "object",
+      "properties": {
+        "threadRef": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "authorityLevel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "intent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fulfillmentObject": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resumeCondition": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ThreadWithdrawDecidePayload": {
+      "type": "object",
+      "properties": {
+        "changeRequestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "GatePolicyUpdatePayload": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rule": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "predicate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": true
+    },
+    "StoryDirectionsGeneratePayload": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "PitchRegeneratePayload": {
+      "type": "object",
+      "properties": {
+        "adjustment": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "regeneratePitches": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "PitchSelectPayload": {
+      "type": "object",
+      "properties": {
+        "pitchIds": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "StorySetupSavePayload": {
+      "type": "object",
+      "properties": {
+        "storyCore": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "StoryBibleGeneratePayload": {
+      "type": "object",
+      "properties": {
+        "adjustment": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "StoryBibleConfirmPayload": {
+      "type": "object",
+      "properties": {
+        "candidateId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bible": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "StyleCardGeneratePayload": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "primary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secondary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "StyleCardConfirmPayload": {
+      "type": "object",
+      "properties": {
+        "candidateId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "card": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "StyleSampleSavePayload": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "OpeningReadyPayload": {
+      "type": "object",
+      "properties": {
+        "approved": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "OwnerCorrectionPayload": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subject": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decisionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "MemoryCorrectionRevokePayload": {
+      "type": "object",
+      "properties": {
+        "correctionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "correctionId"
+      ],
+      "additionalProperties": true
+    },
+    "MarketOpportunitySelectPayload": {
+      "type": "object",
+      "properties": {
+        "marketOpportunityId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "OpeningEvaluatePayload": {
+      "type": "object",
+      "properties": {
+        "platformId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signingEvaluationItems": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "openingCanonRefs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "signingEvidenceRefs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "SigningConfirmPayload": {
+      "type": "object",
+      "properties": {
+        "platformId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signingEvaluationItems": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "openingCanonRefs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "signingEvidenceRefs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "PlanningConfirmInterruptedPayload": {
+      "type": "object",
+      "properties": {
+        "chapterId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modelRunId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "BookPlanRevisePayload": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "PlanningCreateVolumeIntentPayload": {
+      "type": "object",
+      "properties": {
+        "volumeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "PlanningCreateVolumePlanPayload": {
+      "type": "object",
+      "properties": {
+        "volumeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "PlanningCompileChapterPlanPayload": {
+      "type": "object",
+      "properties": {
+        "chapterId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chapterGoalHint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopeSelection": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "chapterLengthRange": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "plan": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "PlanningPrepareNextChapterPayload": {
+      "type": "object",
+      "properties": {
+        "volumeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ChapterRevisionConfirmPayload": {
+      "type": "object",
+      "properties": {
+        "decisionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "choice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ProductionStartPayload": {
+      "type": "object",
+      "properties": {
+        "chapterId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "volumeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "executionMode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entityIds": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "references": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "retryOfJobId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "chapterLengthRange": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "chapterGoalHint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workerId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopeSelection": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "presentEntityIds": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "acquiredFactIds": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "satisfiedTaskIds": {
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ProductionPausePayload": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workerId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "jobId"
+      ],
+      "additionalProperties": true
+    },
+    "ProductionResumePayload": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workerId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ProductionCancelPayload": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workerId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "jobId"
+      ],
+      "additionalProperties": true
+    },
+    "RepairPlanCreatePayload": {
+      "type": "object",
+      "properties": {
+        "diagnosisRef": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "findingRefs": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "requestedOperationKinds": {
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "RepairAuthorizePayload": {
+      "type": "object",
+      "properties": {
+        "repairPlanId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operationDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "RepairExecutePayload": {
+      "type": "object",
+      "properties": {
+        "repairPlanId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "authorizationId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ChangeRequestCreatePayload": {
+      "type": "object",
+      "properties": {
+        "changeRequestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changeType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetFactId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetRefs": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "sourceRefs": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "requestedChange": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ImpactPreflightPayload": {
+      "type": "object",
+      "properties": {
+        "changeRequestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ImpactPagePayload": {
+      "type": "object",
+      "properties": {
+        "changeRequestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pageSize": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "continueGlobal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ChangeRequestDecidePayload": {
+      "type": "object",
+      "properties": {
+        "changeRequestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "impactDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopeAcknowledged": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "riskAcknowledged": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "retconPlanId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "planDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approvedScopeClass": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approvedRiskClass": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requiresBackup": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "replacementDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetAuthorityDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ChangeRequestApplyPayload": {
+      "type": "object",
+      "properties": {
+        "changeRequestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "impactDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "RetconPlanCreatePayload": {
+      "type": "object",
+      "properties": {
+        "changeRequestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retconPlanId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetFactId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fixType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "replacement": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "evidenceRefs": {
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "RetconApplyPayload": {
+      "type": "object",
+      "properties": {
+        "changeRequestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retconPlanId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "planDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "impactDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "VolumeRetryDirectionPayload": {
+      "type": "object",
+      "properties": {
+        "volumeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "VolumeReplanRoutePayload": {
+      "type": "object",
+      "properties": {
+        "volumeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidenceRefs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "additionalChapters": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expectedRealityDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "acknowledgedResponsibilityRefs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "trigger": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "VolumeClosePayload": {
+      "type": "object",
+      "properties": {
+        "volumeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "faultInjection": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "VolumeHandoffPayload": {
+      "type": "object",
+      "properties": {
+        "currentVolumeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nextVolumeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chapterStart": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "chapterEnd": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "targetWords": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "EndgameContractCreatePayload": {
+      "type": "object",
+      "properties": {
+        "requestedEnding": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "mysteryMappings": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "reservationMappings": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "hardPayoffMappings": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "relevantRefs": {
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ProjectCreateFromIdeaPayload": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "idea": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platform": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "length": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forbidden": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "ProjectCreateFromMarketPayload": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platform": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "length": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forbidden": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "marketOpportunityId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "marketSourceDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "marketSource": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "marketMaterial": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ProjectRenamePayload": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "IntegrityCheckRunPayload": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "BackupCreatePayload": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "BackupRestorePayload": {
+      "type": "object",
+      "properties": {
+        "backupName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "checksumSha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "backupName",
+        "checksumSha256"
+      ],
+      "additionalProperties": true
+    }
+  }
+}

@@ -64,6 +64,37 @@ export function bibleProblems(bible: Json): string[] {
   return problems
 }
 
+/** Client-side hints mirroring validate_style_card_r1 and the backend target
+ *  range check, so confirm is disabled with the same reasons the server uses. */
+export function styleCardProblems(card: Json): string[] {
+  const problems: string[] = []
+  if (!text(card.label)) problems.push('风格卡名称不能为空')
+  const narration = card.narration ?? {}
+  if (!['FIRST', 'THIRD'].includes(narration.person)) problems.push('叙述人称需要选择第一或第三人称')
+  if (!['STRICT', 'SHORT_CUTS_ALLOWED'].includes(narration.povPolicy)) problems.push('视角需要选择只跟主角视角或允许短切')
+  if (!text(narration.voice)) problems.push('叙述口吻不能为空')
+  const targets = card.targets ?? {}
+  for (const [key, label] of Object.entries(TARGET_LABELS)) {
+    const range = targets[key]
+    const min = Number(range?.min)
+    const max = Number(range?.max)
+    if (!Number.isFinite(min) || !Number.isFinite(max) || min < 0 || max < 0) {
+      problems.push(`量化目标「${label}」需要填写不小于 0 的最小值和最大值`)
+    } else if (min > max) {
+      problems.push(`量化目标「${label}」的最小值不能大于最大值`)
+    }
+  }
+  const listCount = (value: unknown) =>
+    Array.isArray(value) ? value.filter(item => text(item)).length : typeof value === 'string' ? linesToList(value).length : 0
+  const opening = listCount(card.openingStructure)
+  if (opening < 3 || opening > 8) problems.push('开篇结构需要 3 到 8 步')
+  const rules = listCount(card.rules)
+  if (rules < 4 || rules > 10) problems.push('写法规则需要 4 到 10 条')
+  const forbidden = listCount(card.forbidden)
+  if (forbidden < 1 || forbidden > 8) problems.push('禁用写法需要 1 到 8 条')
+  return problems
+}
+
 const PERSON: Record<string, string> = { FIRST: '第一人称', THIRD: '第三人称' }
 const POV: Record<string, string> = { STRICT: '只跟主角视角', SHORT_CUTS_ALLOWED: '允许短切到对手' }
 

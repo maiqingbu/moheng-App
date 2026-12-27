@@ -277,6 +277,8 @@ impl VolumeLifecycleRepository {
         Ok(())
     }
 
+    /// The obligation/foreshadow id columns stay frozen at `[]` by design
+    /// (TABLE_MAP §11.2): callers needing scope read the authoritative tables.
     pub fn update_planning_ledger(
         connection: &Connection,
         project_id: &str,
@@ -290,6 +292,41 @@ impl VolumeLifecycleRepository {
             libsql_rusqlite::params![project_id, volume_id, coverage_state, repair_state, updated_at],
         )?;
         Ok(())
+    }
+
+    /// P1-05: the author extended this volume's chapter range through an
+    /// explicit route replan. Only the end moves; the start and closed state
+    /// stay untouched, and no new table is introduced.
+    pub fn extend_volume_chapter_end(
+        connection: &Connection,
+        project_id: &str,
+        volume_id: &str,
+        additional_chapters: i64,
+        updated_at: &str,
+    ) -> Result<(), VolumeLifecycleRepositoryError> {
+        if additional_chapters <= 0 {
+            return Ok(());
+        }
+        connection.execute(
+            "UPDATE volumes SET chapter_end=chapter_end+?3, updated_at=?4 WHERE project_id=?1 AND volume_id=?2",
+            libsql_rusqlite::params![project_id, volume_id, additional_chapters, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn next_volume_chapter_start(
+        connection: &Connection,
+        project_id: &str,
+        volume_no: i64,
+    ) -> Result<Option<i64>, VolumeLifecycleRepositoryError> {
+        connection
+            .query_row(
+                "SELECT chapter_start FROM volumes WHERE project_id=?1 AND volume_no>?2 ORDER BY volume_no LIMIT 1",
+                libsql_rusqlite::params![project_id, volume_no],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn has_evidence_ref(

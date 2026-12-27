@@ -34,9 +34,9 @@ const deterministicIds = [...new Set(
 )]
 
 test('P5 只读能力注册表与助手规划菜单可逐项对照', () => {
-  assert.equal(new Set(registryIds).size, 27, '底层注册表应提供 27 项只读能力')
-  assert.equal(menu.length, 17, '作品问答菜单应为 17 项')
-  assert.equal(new Set(menu.map(item => item.capabilityId)).size, 17, '规划菜单能力不应重复')
+  assert.equal(new Set(registryIds).size, 28, '底层注册表应提供 28 项只读能力')
+  assert.equal(menu.length, 18, '作品问答菜单应为 18 项')
+  assert.equal(new Set(menu.map(item => item.capabilityId)).size, 18, '规划菜单能力不应重复')
   for (const item of menu) {
     assert.ok(registryIds.includes(item.capabilityId), `${item.capabilityId} 必须已登记`)
     for (const required of item.required) {
@@ -62,4 +62,20 @@ test('P5 任务进度能力与实现范围一致，不再宣称按卷过滤', ()
   assert.doesNotMatch(item.answers, /volume/i)
   assert.match(labelBlock, /query_task_states:\s*'查任务进度'/)
   assert.match(labelBlock, /query_context_manifest:\s*'查当前章节上下文'/)
+  assert.match(labelBlock, /query_work_memory:\s*'查作品记忆'/)
+})
+
+test('P5 记忆能力登记在注册表与菜单，且有反例约束（无参数、只读）', () => {
+  const item = menu.find(entry => entry.capabilityId === 'query_work_memory')
+  assert.ok(item, '规划菜单应包含 query_work_memory')
+  assert.deepEqual(item.inputs, [], '记忆查询不应要求内部标识参数')
+  assert.deepEqual(item.required, [], '记忆查询不应有必填参数')
+  assert.ok(registryIds.includes('query_work_memory'), '底层注册表必须登记 query_work_memory')
+  assert.ok(!menu.some(entry => entry.capabilityId.includes('memory_write')), '记忆能力必须只读，不得出现写入菜单项')
+  assert.ok(!registryIds.some(id => id.includes('memory_write')), '记忆能力必须只读，不得登记写入能力')
+})
+
+test('P5 记忆问题走确定性记忆计划，不混入其他查询', () => {
+  assert.match(harness, /"记得"[\s\S]*?"记住"[\s\S]*?"记忆"/)
+  assert.match(planBlock, /"MEMORY"\s*=>\s*vec!\["query_work_memory"\]/)
 })

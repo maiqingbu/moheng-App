@@ -9,7 +9,7 @@ import { withChapterLengthRange, type ChapterLengthRange } from '../presentation
 import { useProjectStore } from '../stores/projectStore'
 import ContinuityPanel from '../components/ContinuityPanel.vue'
 import type { ContinuityThreadViewProjection, VolumeDetailProjection } from '../../application/contracts'
-import { sanitizeProductText, statusLabel as productStatusLabel } from '../presentation/productLanguage'
+import { productErrorMessage, sanitizeProductText, statusLabel as productStatusLabel } from '../presentation/productLanguage'
 import VolumePlanningProgress from '../components/VolumePlanningProgress.vue'
 import { createVolumePlanningRuntimePoller } from '../runtime/volumePlanningRuntimeSync'
 
@@ -19,6 +19,7 @@ const router = useRouter()
 const volumeId = computed(() => String(route.params.volumeId ?? ''))
 const detail = computed(() => store.volumeDetail?.volume.id === volumeId.value ? store.volumeDetail : null)
 const workspaceError = ref('')
+const needsVolumeRoute = ref(false)
 const planRoute = computed(() => store.planningRoute?.volumeId === volumeId.value ? store.planningRoute : null)
 const continuity = computed(() => store.continuityVolumeId === volumeId.value ? store.continuityProjection : null)
 const continuityError = ref('')
@@ -26,8 +27,36 @@ const lifecycle = computed(() => store.volumeLifecycle?.volumeId === volumeId.va
 const planningState = computed(() => lifecycle.value?.planningState ?? {})
 const tasks = computed(() => planRoute.value?.tasks ?? [])
 const state = computed(() => store.commandState('volume-build'))
+const interruptedState = computed(() => store.commandState('chapter-plan-interrupted'))
 const closeState = computed(() => store.commandState('volume-close'))
+const handoffState = computed(() => store.commandState('volume-handoff'))
+const replanState = computed(() => store.commandState('volume-replan'))
+const replanOpen = ref(false)
+const replanReason = ref('')
+const replanAdditionalChapters = ref<number | null>(null)
+const capacityExhausted = computed(() => {
+  const remaining = Number(planningState.value.remainingChapterCapacity ?? Number.NaN)
+  return Number.isFinite(remaining) && remaining <= 0 && !closeReady.value
+})
 const directionState = computed(() => store.commandState('volume-retry-direction'))
+const handoffDestinationId = computed(() => {
+  const handoff = lifecycle.value?.latestHandoff
+  return handoff?.fromVolumeId === volumeId.value && typeof handoff.toVolumeId === 'string'
+    ? handoff.toVolumeId
+    : null
+})
+const nextVolumePlan = computed(() => {
+  const volume = detail.value?.volume
+  if (!volume) return null
+  const span = Math.max(1, volume.chapterEnd - volume.chapterStart + 1)
+  const chapterStart = volume.chapterEnd + 1
+  return {
+    number: volume.number + 1,
+    chapterStart,
+    chapterEnd: chapterStart + span - 1,
+    targetWords: volume.targetWords || 120000,
+  }
+})
 const locked = computed(() => detail.value?.volume.status === 'LOCKED')
 const chapterActionsAvailable = computed(() => !!detail.value && !locked.value && detail.value.volume.status !== 'CLOSED' && !workspaceError.value && planRoute.value?.truncated !== true)
 const taskReality = computed(() => planRoute.value?.taskReality ?? [])
@@ -59,6 +88,9 @@ const nextChapter = computed(() => detail.value?.chapters.items
   .filter(chapter => chapter.status !== 'official')
   .sort((left, right) => left.number - right.number)[0] ?? null)
 const currentChapterPlan = computed(() => planRoute.value?.currentChapterPlan ?? null)
+const unfinishedChapterPlan = computed(() =>
+  lifecycle.value?.unfinishedChapterPlans?.find(item => item.chapterId === nextChapter.value?.id) ?? null,
+)
 const chapterPlanningBusy = (status: string) => ['submitting', 'accepted', 'processing'].includes(status)
 type ScopeBudgetGroup = { key: string; kind: string; ref: string; estimatedTokens: number; serializedBytes: number }
 const chapterBudgetFailure = computed(() => {
@@ -122,6 +154,7 @@ const predicateLabel = (kind: string) => ({
   FUTURE_RESERVATION_STATUS: '后续安排达到对应状态',
   OBLIGATION_STATUS: '剧情责任达到对应状态',
 } as Record<string, string>)[kind] ?? '按已记录的条件判断'
+const advancedText = (value: unknown, fallback = '未提供') => String(value ?? fallback)
 const taskPredicate = (task: Record<string, unknown>) => {
   const predicate = task.completionPredicate
   if (!predicate || typeof predicate !== 'object') return '未记录'
@@ -177,6 +210,57 @@ async function closeVolume() {
   await store.loadVolumeLifecycle(volumeId.value, true)
 }
 
+async function handoffNextVolume() {
+  const next = nextVolumePlan.value
+  if (!next || !lifecycle.value?.latestClose || handoffDestinationId.value || chapterPlanningBusy(handoffState.value.status)) return
+  const bytes = crypto.getRandomValues(new Uint8Array(12))
+  const nextVolumeId = 'vol:' + Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  await store.runCommand('volume-handoff', {
+    type: 'volume_handoff',
+    projectId: store.currentProjectId ?? undefined,
+    payload: {
+      currentVolumeId: volumeId.value,
+      nextVolumeId,
+      title: `第${next.number}卷`,
+      chapterStart: next.chapterStart,
+      chapterEnd: next.chapterEnd,
+      targetWords: next.targetWords,
+    },
+  })
+  await store.loadVolumeLifecycle(volumeId.value, true)
+  await store.loadVolumes(true)
+}
+
+async function replanVolumeRoute() {
+  const routePlan = planRoute.value
+  if (!routePlan || !replanReason.value.trim() || chapterPlanningBusy(replanState.value.status)) return
+  const evidenceRefs = [routePlan.volumeIntentRef?.artifactId, routePlan.volumePlanRef?.artifactId]
+    .filter((ref): ref is string => typeof ref === 'string' && ref.length > 0)
+  const payload: Record<string, unknown> = {
+    volumeId: volumeId.value,
+    reason: replanReason.value.trim(),
+    evidenceRefs,
+  }
+  const extra = Number(replanAdditionalChapters.value ?? 0)
+  if (Number.isFinite(extra) && extra > 0) payload.additionalChapters = Math.trunc(extra)
+  const digest = planningState.value.stateDigest
+  if (typeof digest === 'string' && digest) payload.expectedRealityDigest = digest
+  const acknowledged = responsibilities.value
+    .map(item => item.threadRef)
+    .filter((ref): ref is string => typeof ref === 'string' && ref.length > 0)
+  if (acknowledged.length) payload.acknowledgedResponsibilityRefs = acknowledged
+  await store.runCommand('volume-replan', {
+    type: 'volume_replan_route',
+    projectId: store.currentProjectId ?? undefined,
+    payload,
+  })
+  replanOpen.value = false
+  replanReason.value = ''
+  replanAdditionalChapters.value = null
+  await store.loadVolumeLifecycle(volumeId.value, true)
+  await store.loadPlanningRoute(volumeId.value, true)
+}
+
 async function prepareNextChapter() {
   if (!chapterActionsAvailable.value || chapterPlanningBusy(chapterPrepareState.value.status)) return
   await store.runCommand('chapter-prepare', {
@@ -191,8 +275,21 @@ async function prepareNextChapter() {
   if (chapter) await store.loadPlanningRoute(volumeId.value, true)
 }
 
+async function confirmInterruptedPlan() {
+  const run = unfinishedChapterPlan.value
+  if (!run || chapterPlanningBusy(interruptedState.value.status)) return
+  await store.runCommand('chapter-plan-interrupted', {
+    type: 'planning_confirm_interrupted',
+    payload: { chapterId: run.chapterId, modelRunId: run.modelRunId },
+  })
+  await store.loadVolumeLifecycle(volumeId.value, true)
+  await store.loadDecisions('pending', true)
+  await router.push(`/projects/${store.currentProjectId}/decisions`)
+}
+
 // FX-18: a long-form chapter's length range is fixed when its plan is made.
 const chapterLengthRange = ref<ChapterLengthRange | null>(null)
+const chapterGoalHint = ref('')
 async function compileNextChapterPlan(adjustScope = false) {
   const chapter = nextChapter.value
   if (!chapterActionsAvailable.value || !chapter || chapterPlanningBusy(chapterPlanState.value.status)) return
@@ -207,15 +304,17 @@ async function compileNextChapterPlan(adjustScope = false) {
     projectId: store.currentProjectId ?? undefined,
     payload: withChapterLengthRange({
       chapterId: chapter.id,
-      chapterGoalHint: '推进当前卷任务，并让真实选择产生可核对后果。',
+      chapterGoalHint: chapterGoalHint.value.trim() || '推进当前卷任务，并让真实选择产生可核对后果。',
       ...(scopeSelection ? { scopeSelection } : {}),
     }, chapterLengthRange.value),
   })
   await store.loadPlanningRoute(volumeId.value, true)
+  chapterGoalHint.value = ''
 }
 
 async function loadWorkspace(force = false) {
   workspaceError.value = ''
+  needsVolumeRoute.value = false
   continuityError.value = ''
   workspaceRuntimePoller.stop()
   const requestedVolumeId = volumeId.value
@@ -233,8 +332,13 @@ async function loadWorkspace(force = false) {
     await store.loadPlanningRoute(requestedVolumeId, true)
     if (!workspaceMounted || requestedVolumeId !== volumeId.value) return
     if (initial?.runtimeOperation?.active === true) workspaceRuntimePoller.start()
-  } catch {
-    if (workspaceMounted && requestedVolumeId === volumeId.value) workspaceError.value = '卷工作区查询未完成，当前结果可能不完整，请重新读取。'
+  } catch (error) {
+    if (!workspaceMounted || requestedVolumeId !== volumeId.value) return
+    const message = error instanceof Error ? error.message : String(error)
+    needsVolumeRoute.value = /\bVOLUME_(INTENT|PLAN)_NOT_FOUND\b/.test(message)
+    workspaceError.value = needsVolumeRoute.value
+      ? '这一卷还没有可用的路线。先建立卷目标和路线，再准备下一章。'
+      : '卷工作区查询未完成，当前结果可能不完整，请重新读取。'
   }
 }
 
@@ -253,7 +357,10 @@ function requestContinuityChange(thread: ContinuityThreadViewProjection) {
 }
 
 async function performAction(action: () => Promise<void>) {
-  try { await action() } catch { workspaceError.value = '操作结果尚待核对，请重新读取当前卷确认。' }
+  try { await action() } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    workspaceError.value = productErrorMessage(message, '操作结果尚待核对，请重新读取当前卷确认。')
+  }
 }
 
 onMounted(() => { workspaceMounted = true; void loadWorkspace() })
@@ -265,12 +372,15 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="detail" class="page">
+  <div v-if="detail" id="volume-workspace" class="page">
     <PageHeader :title="`第 ${detail.volume.number} 卷 · ${detail.volume.title}`" :subtitle="detail.volume.goal"><button class="btn" @click="loadWorkspace(true)">重新读取</button>
     </PageHeader>
     <section class="card pad section"><span class="badge">本卷计划</span><h2 class="card-title" style="margin-top:8px">本卷目标</h2><p class="card-subtitle">{{ detail.volume.goal }}</p></section>
     <CommandFeedback :state="state" @confirm="store.confirmCommandResult('volume-build')" />
-    <div v-if="workspaceError || planRoute?.truncated" class="banner warning" role="alert">{{ workspaceError || '当前卷查询结果已截断，不能据此确认必需信息完整。' }}</div>
+    <div v-if="workspaceError || planRoute?.truncated" class="banner warning" role="alert">
+      <span>{{ workspaceError || '当前卷查询结果已截断，不能据此确认必需信息完整。' }}</span>
+      <RouterLink v-if="needsVolumeRoute && store.currentProjectId" class="btn" :to="{ name: 'volumes', params: { id: store.currentProjectId } }">去分卷页建立卷目标</RouterLink>
+    </div>
 
     <p v-if="continuityError" class="banner warning section" role="alert">{{ continuityError }}</p>
     <ContinuityPanel
@@ -287,10 +397,23 @@ onUnmounted(() => {
       <div class="card-head"><div><h2 class="card-title">下一章正式生产</h2><p class="card-subtitle">先准备当前章节并生成计划，再到“创作”页检查和开始生产。</p></div><span class="badge">当前章计划</span></div>
       <CommandFeedback :state="chapterPrepareState" @confirm="store.confirmCommandResult('chapter-prepare')" />
       <CommandFeedback :state="chapterPlanState" @confirm="store.confirmCommandResult('chapter-plan-compile')" />
+      <div v-if="capacityExhausted" class="banner warning section" data-volume-capacity-exhausted>
+        <span>本卷原定 {{ detail.volume.chapterEnd - detail.volume.chapterStart + 1 }} 章已经全部写完，但还有 {{ String(planningState.requiredTasksRemaining ?? 0) }} 项任务没有完成。请在下方“重新规划本卷路线”里填写要增加的章数，再准备下一章。</span>
+      </div>
       <ChapterLengthPicker v-if="nextChapter" v-model="chapterLengthRange" allow-default :default-range="store.settings?.chapterLengthRange ?? null" :label="`第 ${nextChapter.number} 章字数区间（生成计划时生效）`" style="margin-top:14px" />
       <div v-if="!nextChapter" class="actions" style="margin-top:14px"><button class="btn primary" data-action="prepare" :disabled="chapterPlanningBusy(chapterPrepareState.status)" @click="performAction(prepareNextChapter)">准备下一章</button><span class="muted" style="font-size:12px">以正式提交的章节为起点，准备当前章。</span></div>
-      <div v-else-if="!currentChapterPlan" class="actions" style="margin-top:14px"><div><strong>第 {{ nextChapter.number }} 章 · {{ nextChapter.title }}</strong><div class="muted" style="font-size:12px;margin-top:4px">章节已准备，尚未生成当前章计划。</div></div><button class="btn primary" data-action="compile" :disabled="chapterPlanningBusy(chapterPlanState.status)" @click="performAction(compileNextChapterPlan)">生成当前章节计划</button></div>
-      <div v-else class="actions" style="margin-top:14px"><div><strong>第 {{ nextChapter.number }} 章计划已绑定</strong><div class="muted" style="font-size:12px;margin-top:4px">第 {{ currentChapterPlan.version }} 版 · 执行有效性以生产前检查为准</div></div><span class="muted" style="font-size:12px">请在“创作”页从正式 UI 启动本章生产。</span></div>
+      <div v-else-if="unfinishedChapterPlan" class="banner warning section">
+        <div>
+          <strong>上次第 {{ unfinishedChapterPlan.chapterNumber }} 章的章纲请求尚无结果</strong>
+          <p v-if="unfinishedChapterPlan.status === 'RUNNING'">如果此前生成已经中断，请确认后到待决定处理结果，再重新生成章纲。</p>
+          <p v-else>请先到待决定处理此前未确认的结果。</p>
+          <CommandFeedback :state="interruptedState" />
+          <button v-if="unfinishedChapterPlan.status === 'RUNNING'" class="btn" :disabled="chapterPlanningBusy(interruptedState.status)" @click="performAction(confirmInterruptedPlan)">确认此前生成已中断</button>
+          <RouterLink v-else class="btn" :to="`/projects/${store.currentProjectId}/decisions`">去处理待决定</RouterLink>
+        </div>
+      </div>
+      <div v-else-if="!currentChapterPlan" class="actions" style="margin-top:14px"><div><strong>第 {{ nextChapter.number }} 章 · {{ nextChapter.title }}</strong><div class="muted" style="font-size:12px;margin-top:4px">章节已准备，尚未生成当前章计划。</div></div><input v-model="chapterGoalHint" class="input" data-chapter-goal-hint style="min-width:280px" placeholder="本章目标提示（可选）：例如这一章要让主角完成什么、要收束哪些事情" :disabled="chapterPlanningBusy(chapterPlanState.status)" /><button class="btn primary" data-action="compile" :disabled="chapterPlanningBusy(chapterPlanState.status)" @click="performAction(compileNextChapterPlan)">生成当前章节计划</button></div>
+      <div v-else class="actions" style="margin-top:14px"><div><strong>第 {{ nextChapter.number }} 章计划已绑定</strong><div class="muted" style="font-size:12px;margin-top:4px"><template v-if="store.advancedMode">第 {{ currentChapterPlan.version }} 版 · </template>生产前会自动再核对一次是否仍适用</div></div><span class="muted" style="font-size:12px">请在“创作”页从正式 UI 启动本章生产。</span></div>
       <section v-if="chapterBudgetFailure" class="section-subgroup" data-hard-budget-scope-adjustment aria-labelledby="hard-budget-scope-title">
         <h3 id="hard-budget-scope-title">减少本章要带的资料后重新生成计划</h3>
         <p class="muted">必须遵守的目标不会改变。取消本章不需要的任务、剧情线、预留或人物设定后，由你手动重新生成；系统不会自动删掉来源、降低硬性要求或提高预算。</p>
@@ -298,7 +421,7 @@ onUnmounted(() => {
           <legend>可调整的本章资料</legend>
           <label v-for="group in scopeBudgetGroups" :key="group.key" class="context-budget-scope-option">
             <input v-model="selectedScopeKeys" type="checkbox" :value="group.key">
-            <span>{{ scopeGroupLabel(group) }}<code v-if="store.advancedMode"> · {{ group.ref }} · {{ group.estimatedTokens }} token / {{ group.serializedBytes }} 字节</code></span>
+            <span>{{ scopeGroupLabel(group) }}<code v-if="store.advancedMode"> · 约 {{ group.estimatedTokens }} 用量单位 / {{ group.serializedBytes }} 字节</code></span>
           </label>
         </fieldset>
         <p v-else class="muted">超出的部分都属于必须保留的约定或约束。请先在作品记录里调整，再重新读取并生成计划。</p>
@@ -306,20 +429,39 @@ onUnmounted(() => {
       </section>
     </section>
 
-    <section v-if="lifecycle" class="card pad section">
+    <section v-if="lifecycle" id="volume-closing-conditions" class="card pad section">
       <div class="card-head"><div><h2 class="card-title">卷生命周期</h2><p class="card-subtitle">状态来自当前作品记录，关闭与下一卷安排会在同一流程中核对。</p></div><span class="badge" :class="closeReady ? 'success' : 'warning'">{{ closeReady ? '可关闭' : '待完成' }}</span></div>
       <div class="metric-grid compact-grid">
         <MetricCard label="关闭准入" :value="closeReady ? '可关闭' : '条件未满足'" :note="`待补条件 ${String(planningState.exitConditionGap ?? 0)} 项`" />
         <MetricCard label="待完成重点" :value="String(planningState.requiredTasksRemaining ?? '—')" note="来自当前实际进展" />
         <MetricCard label="下一卷" :value="handoffReadiness" note="按当前退出条件判断" data-handoff-readiness />
-        <MetricCard label="记录版本" :value="String(planningState.generatedRevision ?? lifecycle.projectRevision)" note="可重新生成的当前记录" />
+        <MetricCard v-if="store.advancedMode" label="记录版本" :value="String(planningState.generatedRevision ?? lifecycle.projectRevision)" note="可重新生成的当前记录" />
       </div>
       <div v-if="remainingTasks.length" class="muted" style="margin-top:10px">还有 {{ remainingTasks.length }} 项任务待完成。</div>
       <div v-if="responsibilities.length" class="section-subgroup" style="margin-top:14px"><strong>未完成的跨卷事项</strong><div class="timeline"><div v-for="item in responsibilities" :key="String(item.threadRef)" class="timeline-item"><div class="timeline-marker">线</div><div><strong>相关剧情线</strong><div class="muted" style="font-size:12px">{{ statusLabel(item.status ?? 'OPEN') }} · 需要在后续卷继续核对</div></div></div></div></div>
       <div v-if="routeReplans.length" class="section-subgroup" style="margin-top:14px"><strong>规划调整记录</strong><div class="timeline"><div v-for="item in routeReplans" :key="String(item.replanId)" class="timeline-item"><div class="timeline-marker">调</div><div><strong>第 {{ String(item.newVersion) }} 次调整 · {{ statusLabel(item.validationStatus ?? 'UNKNOWN') }}</strong><div class="muted" style="font-size:12px">{{ sanitizeProductText(item.reason, '调整原因已记录。') }}</div></div></div></div></div>
-      <div class="section-subgroup" style="margin-top:14px"><strong>下一卷交接</strong><div v-if="lifecycle.latestHandoff" class="muted">{{ statusLabel(lifecycle.latestHandoff.handoffStatus ?? 'UNKNOWN') }} · 下一卷安排已记录</div><div v-else class="muted">当前卷尚无交接记录；关闭并满足条件后才可创建。</div></div>
+      <div class="section-subgroup" style="margin-top:14px">
+        <strong>下一卷交接</strong>
+        <div v-if="handoffDestinationId" class="muted">
+          {{ statusLabel(lifecycle.latestHandoff?.handoffStatus ?? 'UNKNOWN') }} · 下一卷安排已记录
+          <RouterLink v-if="store.currentProjectId" :to="{ name: 'volume-workspace', params: { id: store.currentProjectId, volumeId: handoffDestinationId } }">打开下一卷</RouterLink>
+        </div>
+        <div v-else class="muted">当前卷尚无向下一卷的交接记录。关闭并满足条件后可以创建。</div>
+      </div>
+      <div v-if="detail.volume.status === 'CLOSED' && lifecycle.latestClose && !handoffDestinationId && nextVolumePlan" class="actions" style="margin-top:14px">
+        <button class="btn primary" type="button" :disabled="chapterPlanningBusy(handoffState.status)" @click="performAction(handoffNextVolume)">创建下一卷（第 {{ nextVolumePlan.number }} 卷 · 第 {{ nextVolumePlan.chapterStart }}–{{ nextVolumePlan.chapterEnd }} 章）</button>
+        <span class="muted" style="font-size:12px">沿用本卷章节容量，创建后到分卷页建立新卷目标与计划。</span>
+      </div>
+      <CommandFeedback :state="handoffState" @confirm="store.confirmCommandResult('volume-handoff')" />
       <button v-if="lifecycle.volumeDirectionRetryAvailable && directionState.confirmation !== 'pending'" class="btn" type="button"
         :disabled="chapterPlanningBusy(directionState.status)" @click="performAction(retryVolumeDirection)">重新生成本卷方向</button>
+      <div v-if="!closeReady && store.currentProjectId" class="banner info" style="margin-top:12px" data-close-author-exit>
+        <div><div class="banner-title">本卷还不能关闭</div><div class="banner-copy">逐项完成待办任务并在写作页提交正式正文；需要调整本卷路线时，可在下方「本卷任务路线」中重新规划。未达条件时系统不会跳过检查。</div></div>
+        <div class="actions">
+          <button class="btn primary" @click="router.push({ name: 'production', params: { id: store.currentProjectId } })">继续写作下一章</button>
+          <button class="btn" @click="router.push({ name: 'volumes', params: { id: store.currentProjectId } })">查看分卷规划</button>
+        </div>
+      </div>
       <CommandFeedback :state="directionState" @confirm="store.confirmCommandResult('volume-retry-direction')" />
       <CommandFeedback :state="closeState" @confirm="store.confirmCommandResult('volume-close')" />
       <div class="actions" style="margin-top:14px"><button class="btn primary" :disabled="!closeReady || !chapterActionsAvailable || chapterPlanningBusy(closeState.status)" @click="performAction(closeVolume)">生成本卷退出记录并关闭本卷</button><span class="muted" style="font-size:12px">关闭与退出记录会在同一流程中提交；失败会完整回滚。</span></div>
@@ -329,8 +471,8 @@ onUnmounted(() => {
 
     <div v-if="planRoute" class="metric-grid section">
       <MetricCard label="剩余容量" :value="String(planRoute.planningPressure.remainingChapterCapacity ?? '—')" note="根据当前卷安排推算" />
-      <MetricCard label="规划压力" :value="String(planRoute.planningPressure.priorityScore ?? '—')" note="由待完成事项和退出条件共同判断" />
-      <MetricCard label="规划版本" :value="String(planRoute.routeVersion)" note="当前卷的安排版本" />
+      <MetricCard v-if="store.advancedMode" label="规划压力" :value="String(planRoute.planningPressure.priorityScore ?? '—')" note="由待完成事项和退出条件共同判断" />
+      <MetricCard v-if="store.advancedMode" label="规划版本" :value="String(planRoute.routeVersion)" note="当前卷的安排版本" />
       <MetricCard label="任务数" :value="String(tasks.length)" note="状态来自实际进展" />
     </div>
 
@@ -361,13 +503,27 @@ onUnmounted(() => {
       </div>
       <div class="section-subgroup" style="margin-top:14px"><strong>路线约束</strong><ul class="muted"><li v-for="invariant in invariantLabels" :key="invariant">{{ invariant }}</li><li v-if="!invariantLabels.length">暂无路线约束</li></ul></div>
       <div class="section-subgroup" style="margin-top:14px"><strong>退出条件</strong><ul class="muted"><li v-for="condition in exitConditions" :key="String(condition.kind) + String(condition.value)">{{ exitConditionLabel(condition) }}</li><li v-if="!exitConditions.length">暂无退出条件</li></ul></div>
-      <div class="section-subgroup" style="margin-top:14px"><strong>容量预算</strong><div class="muted">最少 {{ String(capacityBudget.minChapters ?? '—') }} 章 · 预计 {{ String(capacityBudget.preferredChapters ?? '—') }} 章 · 最多 {{ String(capacityBudget.maxChapters ?? '—') }} 章</div></div>
+      <div v-if="store.advancedMode" class="section-subgroup" style="margin-top:14px"><strong>容量预算</strong><div class="muted">最少 {{ String(capacityBudget.minChapters ?? '—') }} 章 · 预计 {{ String(capacityBudget.preferredChapters ?? '—') }} 章 · 最多 {{ String(capacityBudget.maxChapters ?? '—') }} 章</div></div>
+      <div class="section-subgroup" style="margin-top:14px" data-volume-route-replan>
+        <strong>原路线和实际进展不一致？</strong>
+        <p class="muted" style="font-size:12px">重新规划会根据已经提交的正文和事实，重新整理本卷后面的任务安排；旧版本保留在调整记录里。</p>
+        <div v-if="!replanOpen" class="actions"><button class="btn" type="button" :disabled="!chapterActionsAvailable" @click="replanOpen=true">重新规划本卷路线</button></div>
+        <template v-else>
+          <label class="field"><span>调整原因</span><textarea v-model="replanReason" class="textarea" rows="2" placeholder="例如：实际进展和原路线差异较大，需要调整后面的任务安排" :disabled="chapterPlanningBusy(replanState.status)" /></label>
+          <label class="field" data-replan-additional-chapters><span>本卷增加章数（可选）</span><input v-model.number="replanAdditionalChapters" class="input" type="number" min="1" max="100" step="1" placeholder="例如：2（本卷原定章数已写完时填写）" :disabled="chapterPlanningBusy(replanState.status)" /><span class="help">本卷按第 {{ detail.volume.chapterStart }}–{{ detail.volume.chapterEnd }} 章安排。如果原定章数写完还有任务没完成，在这里填写要增加的章数（1–100），本卷会按新的章数上限继续安排后面的章节。</span></label>
+          <div class="actions">
+            <button class="btn primary" type="button" :disabled="!replanReason.trim() || chapterPlanningBusy(replanState.status)" @click="performAction(replanVolumeRoute)">确认重新规划</button>
+            <button class="btn" type="button" :disabled="chapterPlanningBusy(replanState.status)" @click="replanOpen=false">取消</button>
+          </div>
+        </template>
+        <CommandFeedback :state="replanState" @confirm="store.confirmCommandResult('volume-replan')" />
+      </div>
     </section>
 
     <section v-if="store.advancedMode" class="card pad section">
       <h2 class="card-title">高级详情</h2>
-      <dl v-if="planRoute" class="pitch-kv"><div><dt>本卷目标记录</dt><dd>已记录 · v{{ planRoute.volumeIntentRef.version }}</dd></div><div><dt>本卷规划版本</dt><dd>第 {{ planRoute.volumePlanRef.version }} 版</dd></div><div><dt>作品记录版本</dt><dd>{{ planRoute.projectRevision }}</dd></div><div><dt>编译版本 / 相关摘要</dt><dd>{{ planRoute.compiledFromProjectRevision ?? '未提供' }} / {{ planRoute.semanticDigest ?? '未提供' }}</dd></div><div><dt>来源证据</dt><dd>{{ planRoute.sourceEvidenceRefs?.join('、') || '未提供' }}</dd></div></dl>
+      <dl v-if="planRoute" class="pitch-kv"><div><dt>本卷目标记录</dt><dd>已记录 · 第 {{ planRoute.volumeIntentRef.version }} 版</dd></div><div><dt>本卷规划版本</dt><dd>第 {{ planRoute.volumePlanRef.version }} 版</dd></div><div><dt>作品记录版本</dt><dd>{{ advancedText(planRoute.projectRevision) }}</dd></div><div><dt>生成依据版本 / 状态校验值</dt><dd>{{ planRoute.compiledFromProjectRevision ?? '未提供' }} / {{ planRoute.semanticDigest ?? '未提供' }}</dd></div><div><dt>来源依据</dt><dd>{{ planRoute.sourceEvidenceRefs?.length ? `${planRoute.sourceEvidenceRefs.length} 条` : '未提供' }}</dd></div></dl>
     </section>
   </div>
-  <div v-else class="page"><PageHeader title="卷工作区" subtitle="读取当前卷的正式记录。" /><p role="status">{{ workspaceError || '正在读取当前卷…' }}</p><button class="btn" @click="loadWorkspace(true)">重新读取</button></div>
+  <div v-else id="volume-workspace" class="page"><PageHeader title="卷工作区" subtitle="读取当前卷的正式记录。" /><p role="status">{{ workspaceError || '正在读取当前卷…' }}</p><button class="btn" @click="loadWorkspace(true)">重新读取</button></div>
 </template>

@@ -1,0 +1,40 @@
+{
+  "date": "2026-12-23",
+  "service": "腾讯朱雀AI检测助手",
+  "url": "https://matrix.tencent.com/ai-detect/",
+  "account": "匿名页面（负责人确认当日 5 次免费额度已刷新）",
+  "quota_before": 5,
+  "remaining_after": 2,
+  "files": {
+    "old": {
+      "path": "/private/tmp/moheng-zhuque-ch10.txt",
+      "chapter": 10,
+      "label": "旧稿（第10章，旧提示词）",
+      "bytes": 5823,
+      "sha256": "82a28a9573614ed2c30e4f97916fec8b67b10eedbbde07f1bd434bab8d757971",
+      "human_feature_percent": 0,
+      "suspected_ai_percent": 72.7,
+      "ai_feature_percent": 27.3,
+      "verdict": "未发现明显的人工创作特征",
+      "segments_total": 4,
+      "segments_danger": 2,
+      "segments_warning": 2
+    },
+    "new": {
+      "path": "/private/tmp/moheng-zhuque-ch11.txt",
+      "chapter": 11,
+      "label": "新稿（第11章，改写后提示词）",
+      "bytes": 7253,
+      "sha256": "acba0fcae1157906a9f3fd22623ed6f7e34150dddab5666758bc3e295cce6fea",
+      "human_feature_percent": 0,
+      "suspected_ai_percent": 100,
+      "ai_feature_percent": 0,
+      "verdict": "未发现明显的人工创作特征",
+      "segments_total": 1,
+      "segments_danger": 0,
+      "segments_warning": 1
+    }
+  },
+  "conclusion": "两稿人工创作特征均为 0%，均未达到“人工创作特征阈值”；新稿相比旧稿消除了“AI特征”段（27.3%→0%，危险段 2→0），但仍全部落在“疑似AI”。按 WRITE-05 口径不得以本地指标替代朱雀结论，仍需继续改提示词并复测。",
+  "notes": "旧稿/新稿检测过程均经腾讯滑块验证码人工完成；检测结果来自页面环形图标签与判定文案。"
+}

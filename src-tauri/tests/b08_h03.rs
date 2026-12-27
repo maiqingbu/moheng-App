@@ -954,11 +954,14 @@ impl ProductionModelGateway for AuditVariantGateway {
                     ]);
                 }
                 "missing-category" => {
+                    // WRITE-04 normalization fills an omitted empty
+                    // `evidenceRanges` (it means "no cited range"); a missing
+                    // real category such as `qualityFindings` stays off-spec.
                     response
                         .output
                         .as_object_mut()
                         .unwrap()
-                        .remove("evidenceRanges");
+                        .remove("qualityFindings");
                 }
                 "unresolved-hard" => {
                     response.output["auditCompleteness"] = json!("UNRESOLVED_HARD");
@@ -1525,17 +1528,20 @@ fn default_b08_gate_policy() -> Value {
 }
 
 /// The reasons of the audit items a committed chapter held back (LD-1
-/// step 2: the chapter commits and its reminder names them).
+/// step 2: the chapter commits and the bound audit records them).
 fn held_back_reasons(connection: &Connection, project_id: &str) -> Vec<String> {
     let payload: String = connection
         .query_row(
-            "SELECT payload_json FROM decisions WHERE project_id=?1 AND decision_type='AUDIT_REMINDER'",
+            "SELECT json_extract(p.payload_json, '$.audit.normalization.heldBack')
+             FROM artifacts a JOIN artifact_payloads p USING(artifact_id, version)
+             WHERE a.project_id=?1 AND a.artifact_type='ReviewReport' AND a.artifact_status='COMMITTED'
+             ORDER BY a.rowid DESC LIMIT 1",
             [project_id],
             |row| row.get(0),
         )
         .unwrap();
     let payload: Value = serde_json::from_str(&payload).unwrap();
-    payload["heldBack"]
+    payload
         .as_array()
         .unwrap()
         .iter()
@@ -1727,6 +1733,15 @@ fn seed_chapter_and_gate_with_policy_and_artifact_id_inner(
         book_plan_maturity,
         volume_max_chapters,
     );
+    // S0-C: this fixture's synthetic prose has a plain ending and no time
+    // markers; it exercises length/craft mechanics under the legacy balanced
+    // policy. Strict policy behaviour has its own production test.
+    connection
+        .execute(
+            "INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,'qualityPolicy','\"balanced\"',?2) ON CONFLICT(project_id,setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
+            libsql_rusqlite::params![project_id, NOW],
+        )
+        .unwrap();
     chapter_id
 }
 
@@ -4337,12 +4352,19 @@ fn rv11_rejects_a_second_production_for_a_committed_chapter_before_model_runs() 
     let chapter_id = seed_chapter_and_gate(&connection, project_id);
     drop(connection);
 
-    let first = execute_command_impl(&state, json!({
+    let request = json!({
         "type":"production_start","commandId":"cmd:rv11:first","idempotencyKey":"key:rv11:first",
         "projectId":project_id,"expectedRevision":0,"requestedAt":NOW,
         "payload":{"chapterId":chapter_id,"executionMode":"OPENING_BOOTSTRAP","entityIds":["entity:actual:linzhou"]}
-    })).unwrap();
+    });
+    let first = execute_command_impl(&state, request.clone()).unwrap();
     assert_eq!(first["finalStatus"], "committed");
+    let replay = execute_command_impl(&state, request.clone()).unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["receipt"], first["receipt"]);
+    let mut changed = request;
+    changed["payload"]["chapterId"] = json!("another-chapter");
+    assert_eq!(execute_command_impl(&state, changed).unwrap_err(), "IDEMPOTENCY_CONFLICT");
 
     let connection = state
         .manager
@@ -8815,4 +8837,156 @@ fn b08_a_long_form_chapter_keeps_its_facts_when_the_audit_follow_up_comes_back_e
         )
         .unwrap();
     assert!(facts > 0, "the first audit's registered facts are kept");
+}
+
+#[test]
+fn owner_20261228_autopilot_real_gateway_produces_next_chapter_through_existing_commands() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = KernelState::with_production_gateway(
+        AppPaths::new(temp.path()),
+        Arc::new(RecordingGateway),
+    );
+    let project_id = "p-autopilot-real";
+    let (_chapter_id, _volume_id, _, _) = seed_b08_long_form_project(&state, project_id);
+    {
+        let handle = state
+            .manager
+            .open(project_id, "autopilot real", NOW)
+            .unwrap();
+        ai_novel_production_system_core::repositories::provider::ProviderSettingsRepository::write_mode(
+            &handle,
+            project_id,
+            "AUTO",
+            NOW,
+        )
+        .unwrap();
+    }
+    let before = query_production_center_impl(
+        &state,
+        json!({"projectId":project_id,"scope":"PROJECT","pageSize":50}),
+    )
+    .unwrap();
+    let revision = state.manager.project_revision(project_id).unwrap();
+    let report = execute_command_impl(
+        &state,
+        json!({
+            "type":"autopilot_run",
+            "commandId":"cmd:autopilot:real",
+            "idempotencyKey":"key:autopilot:real",
+            "projectId":project_id,
+            "expectedRevision":revision,
+            "requestedAt":NOW,
+            "payload":{"projectId":project_id,"targetChapters":4,"maxSteps":8}
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        report["status"], "TARGET_REACHED",
+        "report={report}\nbefore={before}"
+    );
+    let after = query_production_center_impl(
+        &state,
+        json!({"projectId":project_id,"scope":"PROJECT","pageSize":50}),
+    )
+    .unwrap();
+    assert_eq!(after["committedChapters"], 4, "after={after}");
+    let history = ai_novel_production_system_core::commands::query_history_impl(
+        &state,
+        json!({"projectId":project_id,"kind":"AUTOPILOT","pageSize":20}),
+    )
+    .unwrap();
+    assert!(history["stats"]["autopilot"].as_i64().unwrap_or(0) > 0, "history={history}");
+    assert!(
+        history["entries"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["kind"] == "AUTOPILOT"),
+        "history={history}"
+    );
+    let status = ai_novel_production_system_core::commands::query_autopilot_status_impl(
+        &state,
+        json!({"projectId": project_id}),
+    )
+    .unwrap();
+    assert_eq!(status["canResume"], true, "status={status}");
+    assert!(
+        status["actions"]
+            .as_array()
+            .is_some_and(|actions| actions.iter().any(|action| {
+                action["action"] == "PRODUCE_CHAPTER"
+            })),
+        "status={status}"
+    );
+}
+
+#[test]
+fn owner_20261228_autopilot_status_only_requires_author_for_non_routine_decisions() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = KernelState::with_production_gateway(
+        AppPaths::new(temp.path()),
+        Arc::new(RecordingGateway),
+    );
+    let project_id = "p-autopilot-status-decisions";
+    seed_b08_long_form_project(&state, project_id);
+    {
+        let handle = state
+            .manager
+            .open(project_id, "autopilot status", NOW)
+            .unwrap();
+        ai_novel_production_system_core::repositories::provider::ProviderSettingsRepository::write_mode(
+            &handle,
+            project_id,
+            "AUTO",
+            NOW,
+        )
+        .unwrap();
+        handle
+            .execute(
+                "INSERT INTO decisions(decision_id,project_id,decision_type,outcome,reason,source_ref,payload_json,created_at,updated_at) VALUES ('routine:1',?1,'AUDIT_REMINDER','OPEN','常规提醒','src:routine',?2,?3,?3)",
+                libsql_rusqlite::params![
+                    project_id,
+                    r#"{"title":"常规提醒：留意节奏","rememberable":false}"#,
+                    NOW
+                ],
+            )
+            .unwrap();
+    }
+    let status = ai_novel_production_system_core::commands::query_autopilot_status_impl(
+        &state,
+        json!({"projectId": project_id}),
+    )
+    .unwrap();
+    assert_eq!(
+        status["requiresAuthor"], false,
+        "routine reminders stay auto-acknowledgeable: {status}"
+    );
+    assert!(
+        status["pendingDecisions"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "status={status}"
+    );
+
+    {
+        let handle = state
+            .manager
+            .open(project_id, "autopilot status", NOW)
+            .unwrap();
+        handle
+            .execute(
+                "INSERT INTO decisions(decision_id,project_id,decision_type,outcome,reason,source_ref,payload_json,created_at,updated_at) VALUES ('author:1',?1,'CHAPTER_REVISION_FACT_REVIEW','OPEN','需要作者决定','src:author',?2,?3,?3)",
+                libsql_rusqlite::params![project_id, r#"{"title":"确认旧稿事实"}"#, NOW],
+            )
+            .unwrap();
+    }
+    let status = ai_novel_production_system_core::commands::query_autopilot_status_impl(
+        &state,
+        json!({"projectId": project_id}),
+    )
+    .unwrap();
+    assert_eq!(status["requiresAuthor"], true, "status={status}");
+    let pending = status["pendingDecisions"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "status={status}");
+    assert_eq!(pending[0]["decisionType"], "CHAPTER_REVISION_FACT_REVIEW");
 }

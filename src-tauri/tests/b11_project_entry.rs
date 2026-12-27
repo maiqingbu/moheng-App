@@ -1317,6 +1317,12 @@ fn p5_rebuild_fts_repair_is_planned_authorized_and_verified() {
 fn b11_regeneration_creates_a_new_candidate_generation_and_merge_requires_explicit_selection() {
     let state = state();
     let project_id = create_idea_fixture(&state, "cmd:b11:regenerate");
+    let initial = query_story_directions_impl(
+        &state,
+        json!({"projectId":project_id,"scope":"directions","pageSize":10}),
+    )
+    .unwrap();
+    let superseded_pitch_id = initial["pitches"][0]["id"].as_str().unwrap();
     let regenerated = execute_command_impl(
         &state,
         json!({
@@ -1343,6 +1349,22 @@ fn b11_regeneration_creates_a_new_candidate_generation_and_merge_requires_explic
         .iter()
         .all(|pitch| pitch["generation"] == 2 && pitch["authoritative"] == false));
     assert!(directions["selectedPitchId"].is_null());
+    let stale_selection = execute_command_impl(
+        &state,
+        json!({
+            "type":"pitch_select",
+            "commandId":"cmd:b11:regenerate:obsolete-selection",
+            "idempotencyKey":"cmd:b11:regenerate:obsolete-selection:key",
+            "projectId":project_id,
+            "expectedRevision":2,
+            "requestedAt":NOW,
+            "payload":{"pitchIds":[superseded_pitch_id],"mode":"single"}
+        }),
+    );
+    assert_eq!(
+        stale_selection.unwrap_err(),
+        "B11_PITCH_GENERATION_MISMATCH"
+    );
 
     let selected_ids = pitches
         .iter()
@@ -1831,6 +1853,28 @@ fn b11_assistant_repair_question_causality_selects_a_semantic_operation() {
 }
 
 #[test]
+fn assistant_does_not_offer_to_recompile_an_already_committed_opening_plan() {
+    let state = state();
+    let project_id = create_opening_ready_fixture(&state, "cmd:b11:repair-finished-opening");
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    connection.execute(
+        "UPDATE chapters SET status='COMMITTED' WHERE project_id=?1",
+        [&project_id],
+    ).unwrap();
+    connection.execute(
+        "UPDATE project_meta SET revision=revision+1 WHERE project_id=?1",
+        [&project_id],
+    ).unwrap();
+    drop(connection);
+
+    let result = query_assistant_repair_plan_impl(&state, json!({
+        "projectId":project_id,"scope":"assistant","question":"重新整理当前章节规划","requestedAt":NOW
+    })).unwrap();
+    assert_eq!(result["action"], "NO_ACTION", "{result}");
+    assert_eq!(result["diagnosis"]["diagnosisType"], "CHAPTER_PLAN_UNAVAILABLE");
+}
+
+#[test]
 fn b11_assistant_repair_diagnosis_evidence_is_grounded() {
     let state = state();
     let project_id = create_opening_ready_fixture(&state, "cmd:b11:repair-evidence");
@@ -1890,4 +1934,56 @@ fn ld3_a_new_work_must_name_one_target_platform() {
         execute_command_impl(&state, request).unwrap()["finalStatus"],
         "committed"
     );
+}
+
+#[test]
+fn creation_mode_is_persisted_and_reported_by_project_projections() {
+    let state = state();
+    let mut auto_request = idea_request("cmd:b11:mode:auto");
+    auto_request["payload"]["title"] = json!("全自动模式作品");
+    auto_request["payload"]["mode"] = json!("AUTO");
+    let auto_created = execute_command_impl(&state, auto_request).expect("create AUTO project");
+    assert_eq!(auto_created["finalStatus"], "committed");
+    let auto_id = auto_created["projectId"].as_str().unwrap().to_owned();
+
+    let mut director_request = idea_request("cmd:b11:mode:director");
+    director_request["payload"]["title"] = json!("导演模式作品");
+    let director_created = execute_command_impl(&state, director_request).expect("create DIRECTOR project");
+    let director_id = director_created["projectId"].as_str().unwrap().to_owned();
+
+    let persisted_mode: String = state
+        .manager
+        .with_read_connection(&auto_id, NOW, |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT setting_value FROM project_settings WHERE project_id=?1 AND setting_key='mode'",
+                    [&auto_id],
+                    |row| row.get(0),
+                )
+                .unwrap())
+        })
+        .unwrap();
+    println!("[PROOF] AUTO persisted project_settings.mode={}", persisted_mode);
+    let auto_overview = query_project_overview_impl(&state, json!({"projectId": auto_id})).unwrap();
+    println!("[PROOF] AUTO overview.mode={}", auto_overview["project"]["mode"]);
+    assert_eq!(auto_overview["project"]["mode"], "AUTO");
+    let director_overview = query_project_overview_impl(&state, json!({"projectId": director_id})).unwrap();
+    assert_eq!(director_overview["project"]["mode"], "DIRECTOR");
+
+    let library = query_project_library_impl(&state).unwrap();
+    let projects = library["projects"].as_array().unwrap();
+    let auto_item = projects.iter().find(|item| item["id"] == auto_id).unwrap();
+    let director_item = projects.iter().find(|item| item["id"] == director_id).unwrap();
+    println!("[PROOF] AUTO library.mode={} DIRECTOR library.mode={}", auto_item["mode"], director_item["mode"]);
+    assert_eq!(auto_item["mode"], "AUTO");
+    assert_eq!(director_item["mode"], "DIRECTOR");
+
+    // Unknown/legacy values never surface as a raw engineering token.
+    let mut legacy_request = idea_request("cmd:b11:mode:legacy");
+    legacy_request["payload"]["title"] = json!("旧模式作品");
+    legacy_request["payload"]["mode"] = json!("SOMETHING_OLD");
+    let legacy_created = execute_command_impl(&state, legacy_request).unwrap();
+    let legacy_id = legacy_created["projectId"].as_str().unwrap().to_owned();
+    let legacy_overview = query_project_overview_impl(&state, json!({"projectId": legacy_id})).unwrap();
+    assert_eq!(legacy_overview["project"]["mode"], "DIRECTOR");
 }

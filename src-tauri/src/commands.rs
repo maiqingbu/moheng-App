@@ -18,7 +18,7 @@ use crate::project_db::{ManagerError, ProjectCommandOutcome, ProjectCommandSpec,
 use crate::provider::ProviderAdapter;
 use crate::repositories::ops::{chapter_page, single_chapter, volume_page, SearchService};
 use crate::runtime::{
-    pending_decision_count, DurableJobService, DurableModelRunner, JobSpec, SecretStore,
+    pending_decision_count, DurableJobService, DurableModelRunner, SecretStore,
 };
 use crate::stable_id::{StableIdKind, StableIdentityFactory};
 use serde::Deserialize;
@@ -318,6 +318,39 @@ fn outcome_receipt<T>(outcome: ProjectCommandOutcome<T>) -> ProjectCommandReceip
     }
 }
 
+/// Batch 76: an owner command answers with the same flattened receipt shape
+/// every other command uses (top-level `commandId`/`finalStatus`/`message`/
+/// `acceptedAt`/revisions), while keeping the raw receipt under `receipt` for
+/// existing callers. Without the flat fields the UI treated an owner commit
+/// as a protocol binding error.
+fn owner_committed_response(
+    receipt: crate::generated::types::CommitReceipt,
+    owner: &str,
+    message: &str,
+    extra: Value,
+) -> Value {
+    let nested = serde_json::to_value(&receipt).unwrap_or(Value::Null);
+    let mut response = serde_json::Map::new();
+    response.insert("commandId".into(), json!(receipt.command_id));
+    response.insert("projectId".into(), json!(receipt.project_id));
+    response.insert("resultProjectId".into(), json!(receipt.project_id));
+    response.insert("idempotencyKey".into(), json!(receipt.idempotency_key));
+    response.insert("finalStatus".into(), json!("committed"));
+    response.insert("message".into(), json!(message));
+    response.insert("acceptedAt".into(), json!(receipt.committed_at));
+    response.insert("receiptId".into(), json!(receipt.receipt_id));
+    response.insert("beforeRevision".into(), json!(receipt.before_revision));
+    response.insert("afterRevision".into(), json!(receipt.after_revision));
+    response.insert("owner".into(), json!(owner));
+    if let Value::Object(extra) = extra {
+        for (key, value) in extra {
+            response.entry(key).or_insert(value);
+        }
+    }
+    response.insert("receipt".into(), nested);
+    Value::Object(response)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_command_spec<'a>(
     project_id: &'a str,
@@ -445,14 +478,20 @@ pub fn query_project_library_impl(state: &KernelState) -> Result<Value, String> 
             runtime.progress,
             runtime.generated_revision,
         );
+        // The card badge shows this project's pending decisions (falling back to
+        // its run state), so the library total must count the same project once.
+        // The library top metric uses the same unit as each card badge:
+        // sum pending decisions, while still counting a WAITING_DECISION run
+        // that has no persisted decision row as one waiting item.
+        waiting_decision += pending_decisions.max(i64::from(run_state == "WAITING_DECISION"));
         match run_state.as_str() {
             "ACTIVE" => producing += 1,
-            "WAITING_DECISION" => waiting_decision += 1,
             "COMPLETED" => completed += 1,
             _ => {}
         }
         total_cost += cost_cents;
         let mut entry = library_catalog_fields(&row);
+        entry["mode"] = json!(runtime.mode);
         entry["phase"] = json!(phase);
         entry["runState"] = json!(run_state);
         entry["blockReason"] = block_reason.map(Value::String).unwrap_or(Value::Null);
@@ -534,6 +573,13 @@ pub fn query_project_overview_impl(state: &KernelState, request: Value) -> Resul
             .map_err(|error| ManagerError::ProjectCommand(error.to_string()))
         })
         .map_err(|error| error.to_string())?;
+    let current_volume = state
+        .manager
+        .with_read_connection(project_id, &updated_at, |connection| {
+            crate::repositories::ui_projection::current_volume_summary(connection, project_id)
+                .map_err(|error| ManagerError::ProjectCommand(error.to_string()))
+        })
+        .map_err(|error| error.to_string())?;
     let health_summary =
         match state
             .manager
@@ -547,6 +593,7 @@ pub fn query_project_overview_impl(state: &KernelState, request: Value) -> Resul
             Err(_) => project_health_summary("source_unavailable"),
         };
     let mut project = project_snapshot(project_id, &title, revision, &updated_at);
+    project["mode"] = json!(runtime.mode);
     project["phase"] = json!(runtime.current_phase);
     project["runState"] = json!(runtime.run_state);
     project["blockReason"] = runtime
@@ -563,6 +610,7 @@ pub fn query_project_overview_impl(state: &KernelState, request: Value) -> Resul
         "pendingDecisionCount": pending_decisions,
         "recentChapters": recent_chapters,
         "recentArtifacts": [],
+        "currentVolume": current_volume,
         "healthSummary": health_summary
     }))
 }
@@ -770,54 +818,52 @@ fn execute_owner_correction(
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
     };
-    let handle = state
-        .manager
-        .open(project_id, "", requested_at)
-        .map_err(|error| error.to_string())?;
-    let (message, correction_id) = if command_type == "memory_correction_revoke" {
-        let correction_id =
-            text("correctionId").ok_or_else(|| "IPC_INVALID:payload.correctionId".to_string())?;
-        if !crate::repositories::work_memory::revoke_correction(
-            &handle,
-            project_id,
-            &correction_id,
-            requested_at,
-        )? {
-            return Err("WM2_CORRECTION_NOT_FOUND".into());
-        }
-        ("已撤销这条纠正，之后的章节不再按它写。", correction_id)
-    } else {
-        let content =
-            text("content").ok_or_else(|| "WM2_CORRECTION_CONTENT_REQUIRED".to_string())?;
-        let subject = (command_type == "memory_correction_add")
-            .then(|| text("subject"))
-            .flatten();
-        if let Some(subject) = &subject {
-            if !crate::repositories::work_memory::subject_known(&handle, project_id, subject)? {
-                return Err(format!("WM2_CORRECTION_SUBJECT_UNKNOWN:{subject}"));
+    state.manager.with_owner_correction_write(project_id, |connection| {
+        let (message, correction_id) = if command_type == "memory_correction_revoke" {
+            let correction_id =
+                text("correctionId").ok_or_else(|| "IPC_INVALID:payload.correctionId".to_string())?;
+            if !crate::repositories::work_memory::revoke_correction(
+                connection,
+                project_id,
+                &correction_id,
+                requested_at,
+            )? {
+                return Err("WM2_CORRECTION_NOT_FOUND".into());
             }
-        }
-        let correction = crate::work_memory::Correction {
-            // From the command, so a retried command records it once.
-            correction_id: format!(
-                "correction:{}",
-                &sha256_canonical(&json!(command_id)).map_err(|error| error.to_string())?[..24]
-            ),
-            subject,
-            content,
-            source_decision_id: text("decisionId"),
-            created_at: requested_at.into(),
+            ("已撤销这条纠正，之后的章节不再按它写。", correction_id)
+        } else {
+            let content =
+                text("content").ok_or_else(|| "WM2_CORRECTION_CONTENT_REQUIRED".to_string())?;
+            let subject = (command_type == "memory_correction_add")
+                .then(|| text("subject"))
+                .flatten();
+            if let Some(subject) = &subject {
+                if !crate::repositories::work_memory::subject_known(connection, project_id, subject)? {
+                    return Err(format!("WM2_CORRECTION_SUBJECT_UNKNOWN:{subject}"));
+                }
+            }
+            let correction = crate::work_memory::Correction {
+                // From the command, so a retried command records it once.
+                correction_id: format!(
+                    "correction:{}",
+                    &sha256_canonical(&json!(command_id)).map_err(|error| error.to_string())?[..24]
+                ),
+                subject,
+                content,
+                source_decision_id: text("decisionId"),
+                created_at: requested_at.into(),
+            };
+            crate::repositories::work_memory::add_correction(connection, project_id, &correction)?;
+            (
+                "已记住。之后每一章的规划和写作都会照这条来，和其他内容冲突时以它为准。",
+                correction.correction_id,
+            )
         };
-        crate::repositories::work_memory::add_correction(&handle, project_id, &correction)?;
-        (
-            "已记住。之后每一章的规划和写作都会照这条来，和其他内容冲突时以它为准。",
-            correction.correction_id,
-        )
-    };
-    Ok(json!({
-        "commandId":command_id,"projectId":project_id,"resultProjectId":project_id,
-        "finalStatus":"committed","message":message,"correctionId":correction_id
-    }))
+        Ok(json!({
+            "commandId":command_id,"projectId":project_id,"resultProjectId":project_id,
+            "finalStatus":"committed","message":message,"correctionId":correction_id
+        }))
+    })
 }
 
 pub fn query_opening_ready_impl(state: &KernelState, request: Value) -> Result<Value, String> {
@@ -951,7 +997,7 @@ pub fn query_command_receipt_impl(state: &KernelState, request: Value) -> Result
                     "idempotencyKey":receipt.idempotency_key,
                     "acceptedAt":receipt.committed_at,
                     "finalStatus":"committed",
-                    "message":"正式回执已找到。",
+                    "message":"正式结果记录已找到。",
                     "receiptId":receipt.receipt_id,
                     "beforeRevision":receipt.before_revision,
                     "afterRevision":receipt.after_revision,
@@ -971,7 +1017,7 @@ pub fn query_command_receipt_impl(state: &KernelState, request: Value) -> Result
                     "idempotencyKey":receipt.idempotency_key,
                     "acceptedAt":receipt.committed_at,
                     "finalStatus":"committed",
-                    "message":"正式回执已找到。",
+                    "message":"正式结果记录已找到。",
                     "receiptId":receipt.receipt_id,
                     "beforeRevision":receipt.before_revision,
                     "afterRevision":receipt.after_revision,
@@ -1125,6 +1171,10 @@ pub fn query_volume_detail_impl(state: &KernelState, request: Value) -> Result<V
             .map_err(|error| ManagerError::ProjectCommand(error.to_string()))
         })
         .map_err(|error| error.to_string())
+}
+
+pub fn query_autopilot_status_impl(state: &KernelState, request: Value) -> Result<Value, String> {
+    crate::autopilot::query_autopilot_status_impl(state, request)
 }
 
 pub fn query_decisions_impl(state: &KernelState, request: Value) -> Result<Value, String> {
@@ -1283,6 +1333,56 @@ pub fn query_chapter_versions_impl(state: &KernelState, request: Value) -> Resul
             .map_err(|error| ManagerError::ProjectCommand(error.to_string()))
         })
         .map_err(|error| error.to_string())
+}
+
+pub fn query_chapter_version_impl(state: &KernelState, request: Value) -> Result<Value, String> {
+    let project_id = required_string(&request, "projectId")?;
+    let chapter_id = required_string(&request, "chapterId")?;
+    let version_id = required_string(&request, "versionId")?;
+    state
+        .manager
+        .with_read_connection(project_id, "1970-01-01T00:00:00Z", |connection| {
+            crate::repositories::ui_projection::chapter_version_detail(
+                connection, project_id, chapter_id, version_id,
+            )
+            .map_err(|error| ManagerError::ProjectCommand(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn export_chapter_version_impl(state: &KernelState, request: Value) -> Result<Value, String> {
+    let project_id = required_string(&request, "projectId")?;
+    let project_dir = state
+        .paths
+        .project_dir(project_id)
+        .map_err(|_| "EXPORT_PROJECT_NOT_FOUND".to_string())?;
+    let output_dir = optional_export_output_dir(&request)?;
+    let version = query_chapter_version_impl(state, request)?;
+    let chapter_number = version["chapterNumber"].as_u64().unwrap_or(0);
+    let chapter_title = version["chapterTitle"].as_str().unwrap_or("").to_owned();
+    let label = version["label"].as_str().unwrap_or("v1").to_owned();
+    let body = version["body"].as_str().unwrap_or("").to_owned();
+    if body.trim().is_empty() {
+        return Err("EXPORT_VERSION_EMPTY".into());
+    }
+    let final_path = crate::export::write_chapter_version_text(
+        &project_dir,
+        chapter_number,
+        &chapter_title,
+        &label,
+        &body,
+        output_dir.as_deref(),
+    )?;
+    let file_name = std::path::Path::new(&final_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(json!({
+        "fileName":file_name,
+        "finalPath":final_path,
+        "chapterNumber":chapter_number,
+        "label":label
+    }))
 }
 
 pub fn query_canon_impl(state: &KernelState, request: Value) -> Result<Value, String> {
@@ -3970,6 +4070,8 @@ pub fn query_volume_lifecycle_impl(state: &KernelState, request: Value) -> Resul
                 "volumeDirectionRetryAvailable": volume_direction_retry_available(connection, project_id, volume_id, handoff.as_ref())
                     .map_err(ManagerError::ProjectCommand)?,
                 "routeReplans": replans,
+                "unfinishedChapterPlans": crate::repositories::runtime::unfinished_chapter_plans(connection, project_id, volume_id, None)
+                    .map_err(|error| ManagerError::ProjectCommand(error.to_string()))?,
                 "owner": "B09::VolumeLifecycleOwner"
             }))
         })
@@ -4383,13 +4485,21 @@ fn query_b14_skill_runtime(
         "methodGuidance":method_guidance,
         "prompt":"仅输出软性创作建议 JSON；不得改变正式完结状态。"
     });
-    let outcome = crate::production::execute_production_model(
+    // ADR-033: the B14 assistant holds only model-run records, so its writer is
+    // released for the duration of the provider call.
+    let project_dir = state
+        .manager
+        .project_directory(project_id)
+        .map_err(|error| error.to_string())?;
+    let model_gate = crate::production::ModelCallGate::new(&handle, &project_dir);
+    let outcome = crate::production::execute_production_model_gated(
         &handle,
         state.production_gateway.as_ref(),
         &spec,
         capability,
         input,
         &now,
+        Some(&model_gate),
     )?;
     let output = crate::creative_skills::normalize_skill_output(
         outcome
@@ -4470,9 +4580,12 @@ fn b14_replayed_receipt(
     if receipt.command_id != command_id {
         return Err("IDEMPOTENCY_CONFLICT".into());
     }
-    Ok(Some(
-        json!({"finalStatus":"committed","receipt":receipt,"owner":"B14::EndgameCompletionOwner"}),
-    ))
+    Ok(Some(owner_committed_response(
+        receipt,
+        "B14::EndgameCompletionOwner",
+        "本卷收束与完结流程的正式提交已完成。",
+        json!({}),
+    )))
 }
 
 pub fn create_endgame_contract_impl(
@@ -4621,7 +4734,12 @@ pub fn create_endgame_contract_impl(
     .map_err(|error| error.to_string())?;
     let receipt =
         CommitService::commit(&handle, &bundle, requested_at).map_err(|error| error.to_string())?;
-    Ok(json!({"finalStatus":"committed","receipt":receipt,"owner":"B14::EndgameCompletionOwner"}))
+    Ok(owner_committed_response(
+        receipt,
+        "B14::EndgameCompletionOwner",
+        "卷收束契约已建立。",
+        json!({}),
+    ))
 }
 
 pub fn complete_book_impl(
@@ -4801,7 +4919,12 @@ pub fn complete_book_impl(
     .map_err(|error| error.to_string())?;
     let receipt =
         CommitService::commit(&handle, &bundle, requested_at).map_err(|error| error.to_string())?;
-    Ok(json!({"finalStatus":"committed","receipt":receipt,"owner":"B14::EndgameCompletionOwner"}))
+    Ok(owner_committed_response(
+        receipt,
+        "B14::EndgameCompletionOwner",
+        "作品完结已提交。",
+        json!({}),
+    ))
 }
 
 pub fn query_context_manifest_impl(state: &KernelState, request: Value) -> Result<Value, String> {
@@ -4925,6 +5048,101 @@ fn adapter_scope(
     )
 }
 
+fn asks_about_volume_close(question: &str) -> bool {
+    ["关卷", "关不了", "结卷", "收卷", "退出条件", "不能关闭", "关闭本卷", "关闭这一卷"]
+        .iter()
+        .any(|term| question.contains(term))
+}
+
+fn diagnose_volume_close(
+    connection: &libsql_rusqlite::Connection,
+    project_id: &str,
+    volume_id: &str,
+) -> Result<Value, String> {
+    use crate::repositories::{
+        narrative::NarrativeRepository, volume_lifecycle::VolumeLifecycleRepository,
+    };
+    use crate::volume_lifecycle::VolumeLifecycleOwner;
+
+    let unavailable = json!({
+        "diagnosisType":"VOLUME_CLOSE",
+        "status":"INSUFFICIENT_DATA",
+        "supportStatus":"INSUFFICIENT",
+        "claim":"当前卷还缺少有效的关闭依据，请先在卷工作区重新读取。"
+    });
+    let Some(volume) = VolumeLifecycleRepository::volume_metadata(connection, project_id, volume_id)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(unavailable);
+    };
+    let Some(route_ref) = NarrativeRepository::volume_plan_route(connection, project_id, volume_id)
+        .map_err(|error| error.to_string())?
+    else {
+        let mut no_route = unavailable;
+        no_route["claim"] = json!("当前卷还没有正式路线。请先完成开篇评估与本卷规划，再核对关卷条件。");
+        return Ok(no_route);
+    };
+    let Some(state) = VolumeLifecycleOwner::read_planning_state(connection, project_id, volume_id)?
+    else {
+        return Ok(unavailable);
+    };
+    if state["routeRef"] != json!(route_ref)
+        || crate::repositories::change_retcon::has_pending_stale_for_refs(
+            connection, project_id, &[route_ref.artifact_id.as_str()],
+        ).map_err(|error| error.to_string())?
+    {
+        return Ok(unavailable);
+    }
+    let (Some(gap), Some(tasks), Some(readiness)) = (
+        state["exitConditionGap"].as_u64(),
+        state["remainingTaskIds"].as_array(),
+        state["closeReadiness"].as_str(),
+    ) else {
+        return Ok(unavailable);
+    };
+    let active_task = state["taskReality"].as_array().into_iter().flatten().find_map(|task| {
+        let task_id = task["taskId"].as_str()?;
+        (task["status"] == "ACTIVE"
+            && state["requiredTaskIds"].as_array()?.iter().any(|id| id == task_id))
+            .then_some(task_id)
+    });
+    let objective = if let Some(task_id) = active_task {
+        NarrativeRepository::artifact_payload_by_ref(connection, project_id, &route_ref)
+            .map_err(|error| error.to_string())?
+            .and_then(|route| {
+                route["tasks"].as_array()?.iter()
+                    .find(|task| task["taskId"] == task_id)?
+                    .get("objective")?.as_str().map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    let readiness = if volume.status == "CLOSED" { "CLOSED" } else { readiness };
+    let next_action = match readiness {
+        "CLOSED" => "本卷已关闭，可以在卷工作区核对交接记录。".to_owned(),
+        "READY" => "当前卷满足关闭准入，可以在卷工作区核对后确认。".to_owned(),
+        _ => objective.as_ref().map_or_else(
+            || "先在卷工作区核对待补条件和当前路线。".to_owned(),
+            |task| format!("可以先核对正在推进的任务「{task}」。"),
+        ),
+    };
+    Ok(json!({
+        "diagnosisType":"VOLUME_CLOSE",
+        "supportStatus":"SUPPORTED",
+        "claim":format!("当前打开的是第 {} 卷，待补关闭条件 {gap} 项，待完成路线任务 {} 项。{next_action}", volume.volume_no, tasks.len()),
+        "volumePlanRef":route_ref,
+        "volumeClosure":{
+            "volumeId":volume_id,
+            "volumeNumber":volume.volume_no,
+            "readiness":readiness,
+            "exitConditionGap":gap,
+            "remainingTaskCount":tasks.len(),
+            "activeTaskObjective":objective,
+        },
+        "recommendedNextAction":"INSPECT_ROUTE"
+    }))
+}
+
 impl ReadCapabilityAdapter for RepositoryReadAdapter<'_> {
     fn invoke(
         &self,
@@ -5001,6 +5219,50 @@ impl ReadCapabilityAdapter for RepositoryReadAdapter<'_> {
                 )?)?)
                 .map_err(|e| e.to_string())?
             }
+            "query_work_memory" => {
+                let memories = crate::repositories::work_memory::all_memories(
+                    self.connection,
+                    self.project_id,
+                )
+                .map_err(|e| e.to_string())?;
+                let established = crate::work_memory::established(&memories);
+                let total = memories.len();
+                let mut items = memories
+                    .iter()
+                    .zip(established)
+                    .map(|(memory, remembered)| {
+                        serde_json::json!({
+                            "chapter":memory.chapter,
+                            "subject":memory.subject,
+                            "kind":memory.kind,
+                            "memoryType":crate::work_memory::memory_type(&memory.kind),
+                            "detail":memory.detail,
+                            "established":remembered
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                items.sort_by(|left, right| {
+                    let left_rank = left["established"] == serde_json::json!(true);
+                    let right_rank = right["established"] == serde_json::json!(true);
+                    right_rank
+                        .cmp(&left_rank)
+                        .then_with(|| right["chapter"].as_i64().cmp(&left["chapter"].as_i64()))
+                });
+                let requested_limit = input
+                    .get("pageSize")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(12)
+                    .clamp(1, 20) as usize;
+                let limit = requested_limit.min(bounds.max_results.max(1));
+                truncated = items.len() > limit;
+                items.truncate(limit);
+                serde_json::json!({
+                    "memories": items,
+                    "worn": crate::work_memory::worn(&memories),
+                    "total": total,
+                    "truncated": truncated
+                })
+            }
             "query_project_meta" => serde_json::to_value(
                 crate::repositories::narrative::NarrativeRepository::goal_contract_refs(
                     self.connection,
@@ -5011,7 +5273,8 @@ impl ReadCapabilityAdapter for RepositoryReadAdapter<'_> {
             )
             .map_err(|e| e.to_string())?,
             "query_story_premise" => {
-                let stages: [(&str, &[&str]); 2] = [
+                let stages: [(&str, &[&str]); 3] = [
+                    ("StoryConstitution", &["protagonist", "storyCore", "storyPromise"]),
                     (
                         "StoryBible",
                         &[
@@ -5232,6 +5495,12 @@ impl ReadCapabilityAdapter for RepositoryReadAdapter<'_> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 value
+            }
+            "diagnose_planning_constraints"
+                if input["question"].as_str().is_some_and(asks_about_volume_close) =>
+            {
+                let volume_id = required_string(input, "volumeId")?;
+                diagnose_volume_close(self.connection, self.project_id, volume_id)?
             }
             "diagnose_planning_constraints" => {
                 if input.get("volumeId").and_then(Value::as_str).is_none() {
@@ -5784,7 +6053,14 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
         .manager
         .project_revision(project_id)
         .map_err(|e| e.to_string())?;
-    let scope = resolve_project_scope(project_id, revision, question, mode, requested_scope)?;
+    let mut scope = resolve_project_scope(project_id, revision, question, mode, requested_scope)?;
+    let close_volume = request["volumeId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && asks_about_volume_close(question));
+    if let Some(volume_id) = close_volume {
+        scope.question_digest = sha256_canonical(&json!([question, volume_id]))
+            .map_err(|error| error.to_string())?;
+    }
     let registry = CapabilityRegistry::read_only_r1();
     let executor = BoundedCapabilityExecutor {
         registry: registry.clone(),
@@ -5824,8 +6100,13 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
     } else {
         (None, None)
     };
-    let model_planned = match (&directory, &model_session) {
-        (Some(directory), Some(session)) => {
+    let close_call = close_volume.map(|volume_id| crate::assistant_answer::PlannedCall {
+        capability_id: "diagnose_planning_constraints".into(),
+        input: json!({"volumeId":volume_id,"question":question}),
+    });
+    let model_planned = match (&close_call, &directory, &model_session) {
+        (Some(call), _, Some(_)) => Some(vec![call.clone()]),
+        (None, Some(directory), Some(session)) => {
             crate::assistant_answer::plan_with_model_in_session(session, question, directory, None)
                 .ok()
                 .map(|planned| crate::assistant_answer::ensure_question_coverage(question, planned))
@@ -5860,12 +6141,13 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
         request.get("chapterId").and_then(Value::as_str).is_some(),
         requested_at,
     )?;
-    match &model_planned {
-        Some(planned) => plan.steps = planned_support_steps(planned, 0),
-        None => {
-            for step in &mut plan.steps {
-                step.typed_args = input.clone();
-            }
+    if let Some(call) = &close_call {
+        plan.steps = planned_support_steps(std::slice::from_ref(call), 0);
+    } else if let Some(planned) = &model_planned {
+        plan.steps = planned_support_steps(planned, 0);
+    } else {
+        for step in &mut plan.steps {
+            step.typed_args = input.clone();
         }
     }
     let runner = SupportRunner {
@@ -5885,7 +6167,7 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
     // queries all came back empty.
     if let (Some(directory), Some(_), Some(session)) = (&directory, &model_planned, &model_session)
     {
-        if run.nothing_found() {
+        if close_call.is_none() && run.nothing_found() {
             let earlier = run.prompt_views();
             if let Ok(more) = crate::assistant_answer::plan_with_model_in_session(
                 session,
@@ -5930,9 +6212,9 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
     .iter()
     .any(|term| question.to_lowercase().contains(term));
     // A model-planned answer rests on its own queries, not the keyword checks.
-    let diagnostic_finding = if model_planned.is_some() {
+    let diagnostic_finding = if model_planned.is_some() && close_call.is_none() {
         None
-    } else if question.contains("知道") {
+    } else if close_call.is_none() && question.contains("知道") {
         state
             .manager
             .with_read_connection(project_id, requested_at, |connection| {
@@ -5995,7 +6277,7 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
                 Ok::<_, ManagerError>(finding)
             })
             .map_err(|e| e.to_string())?
-    } else if planning_question {
+    } else if planning_question || close_call.is_some() {
         calls
             .iter()
             .find(|call| call.result.get("diagnosisType").is_some())
@@ -6030,15 +6312,14 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
         None
     };
     let mut finding = diagnostic_finding.unwrap_or_else(|| {
+        let missing_answer = model_planned.is_none()
+            && request.get("chapterId").and_then(Value::as_str).is_none();
+        let evidence_gap = missing_answer || (requires_evidence && !evidence_found);
         grounded_finding(
             &scope,
-            if requires_evidence && !evidence_found {
-                "EVIDENCE_GAP"
-            } else {
-                "NO_ISSUE"
-            },
-            question,
-            if requires_evidence && !evidence_found {
+            if evidence_gap { "EVIDENCE_GAP" } else { "NO_ISSUE" },
+            if missing_answer { "已核对作品记录，暂时无法确认这个问题。" } else { question },
+            if evidence_gap {
                 Vec::new()
             } else {
                 source_refs.iter().cloned().collect()
@@ -6050,6 +6331,28 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
     // results alone; a sentence citing no returned record is dropped, and the
     // support is the system's, not the model's.
     let mut answer = Value::Null;
+    if model_planned.is_none() {
+        // LATER-03: no model configured — answer a memory question from the
+        // work-memory records the deterministic plan already read.
+        if let Some(call) = calls.iter().find(|call| {
+            plan.steps.iter().any(|step| {
+                step.capability_id == "query_work_memory"
+                    && call.call_id == format!("call:{}", step.step_id)
+            })
+        }) {
+            if let Some((sentences, status)) =
+                crate::assistant_answer::memory_answer_from_result(&call.result, &call.call_id)
+            {
+                finding.claim = sentences
+                    .iter()
+                    .map(|sentence| sentence.text.as_str())
+                    .collect::<String>();
+                finding.support_status = status;
+                finding.source_refs = vec![call.call_id.clone()];
+                answer = json!({"planner":"DETERMINISTIC","sentences":sentences});
+            }
+        }
+    }
     if model_planned.is_some() {
         // Nothing came back: the answer is that, without asking the model.
         let reply = if nothing_found {
@@ -6099,28 +6402,30 @@ pub fn support_session_impl(state: &KernelState, request: Value) -> Result<Value
                 &verification,
                 conflicting_result,
             );
-            finding.claim = if sentences.is_empty() {
-                if nothing_found {
-                    "现有作品记录里查不到能回答这个问题的内容。".into()
-                } else if composition_failed || verification.is_null() {
-                    "已查到作品记录，暂时无法核对回答。".into()
+            if close_call.is_none() || !sentences.is_empty() {
+                finding.claim = if sentences.is_empty() {
+                    if nothing_found {
+                        "现有作品记录里查不到能回答这个问题的内容。".into()
+                    } else if composition_failed || verification.is_null() {
+                        "已查到作品记录，暂时无法核对回答。".into()
+                    } else {
+                        "查到的作品记录尚不足以支持拟答。".into()
+                    }
                 } else {
-                    "查到的作品记录尚不足以支持拟答。".into()
-                }
-            } else {
-                sentences
+                    sentences
+                        .iter()
+                        .map(|sentence| sentence.text.as_str())
+                        .collect::<String>()
+                };
+                finding.support_status = status;
+                finding.source_refs = sentences
                     .iter()
-                    .map(|sentence| sentence.text.as_str())
-                    .collect::<String>()
-            };
-            finding.support_status = status;
-            finding.source_refs = sentences
-                .iter()
-                .flat_map(|sentence| sentence.sources.iter().cloned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            answer = json!({"planner":"MODEL","sentences":sentences});
+                    .flat_map(|sentence| sentence.sources.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                answer = json!({"planner":"MODEL","sentences":sentences});
+            }
         }
     }
     let plan_digest = sha256_canonical(&serde_json::to_value(&plan).map_err(|e| e.to_string())?)
@@ -6253,62 +6558,6 @@ pub fn support_checkpoint_resume_impl(
         .map_err(|e| e.to_string())?;
     }
     Ok(result)
-}
-
-fn runtime_job_spec(request: &Value, command_id: &str) -> Result<JobSpec, String> {
-    let payload = request.get("payload");
-    if payload
-        .and_then(|value| value.get("jobId"))
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        return Err("new production jobs must use factory-derived stable ids".into());
-    }
-    let job_id = payload
-        .and_then(|value| value.get("jobId"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or(StableIdentityFactory::from_command(
-            StableIdKind::Job,
-            command_id,
-        )?);
-    let stages = payload
-        .and_then(|value| value.get("stages"))
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|values| !values.is_empty())
-        .unwrap_or_else(|| vec!["outline".into(), "draft".into(), "review".into()]);
-    Ok(JobSpec {
-        job_id,
-        job_type: payload
-            .and_then(|value| value.get("jobType"))
-            .and_then(Value::as_str)
-            .unwrap_or("CHAPTER")
-            .to_string(),
-        parent_job_id: payload
-            .and_then(|value| value.get("parentJobId"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        book_id: payload
-            .and_then(|value| value.get("bookId"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        volume_id: payload
-            .and_then(|value| value.get("volumeId"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        chapter_id: payload
-            .and_then(|value| value.get("chapterId"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        stages,
-    })
 }
 
 struct KernelRepairOwner<'a> {
@@ -6564,8 +6813,12 @@ impl crate::repair::TypedRepairOwner for KernelRepairOwner<'_> {
                     )
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| "CHAPTER_NOT_FOUND".to_string())?;
+                let execution_mode = crate::planning::resolve_chapter_execution_mode(
+                    self.connection, self.project_id, chapter_id,
+                )?;
                 let authority_request = json!({
                     "projectId":self.project_id,"chapterId":chapter_id,"volumeId":volume_id,
+                    "executionMode":execution_mode,"scope":"CHAPTER",
                     "entityIds":operation.params.get("entityIds").cloned().unwrap_or_else(|| json!([])),
                     "references":operation.params.get("references").cloned().unwrap_or_else(|| json!([]))
                 });
@@ -6739,6 +6992,11 @@ impl crate::repair::TypedRepairOwner for KernelRepairOwner<'_> {
                         .filter_map(Value::as_str)
                         .map(ToOwned::to_owned)
                         .collect(),
+                    additional_chapters: operation
+                        .params
+                        .get("additionalChapters")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
                     now: self.now.into(),
                 };
                 let result = crate::volume_lifecycle::VolumeLifecycleOwner::replan_volume_route(
@@ -6843,8 +7101,9 @@ impl crate::repair::TypedRepairOwner for KernelRepairOwner<'_> {
                     .unwrap_or("LONG_FORM");
                 let authority = json!({
                     "projectId":self.project_id,"chapterId":chapter_id,"volumeId":volume_id,
-                    "executionMode":execution_mode,"entityIds":operation.params.get("entityIds").cloned().unwrap_or_else(|| json!([])),
-                    "references":operation.params.get("references").cloned().unwrap_or_else(|| json!([]))
+                    "executionMode":execution_mode,"scope":"CHAPTER","entityIds":operation.params.get("entityIds").cloned().unwrap_or_else(|| json!([])),
+                    "references":operation.params.get("references").cloned().unwrap_or_else(|| json!([])),
+                    "chapterPlan":actual.clone()
                 });
                 let input = context_input_from_authority(
                     self.connection,
@@ -7185,17 +7444,17 @@ fn execute_repair_command(
                 {
                     (
                         "blocked",
-                        "正式变更已提交，但验证不完整；可重新核对现有回执，不会再次执行变更。",
+                        "正式变更已提交，但验证不完整；可重新核对现有结果记录，不会再次执行变更。",
                     )
                 }
                 "REPAIR_VERIFICATION_INCOMPLETE" => (
                     "blocked",
-                    "修复操作已执行，但验证不完整；可重新核对现有回执，不会再次执行操作。",
+                    "修复操作已执行，但验证不完整；可重新核对现有结果记录，不会再次执行操作。",
                 ),
-                _ if owner_failed => ("failed", "修复执行未完成；请查看回执中的失败原因。"),
+                _ if owner_failed => ("failed", "修复执行未完成；请查看结果记录中的失败原因。"),
                 _ => (
                     "failed",
-                    "修复已执行，但结果未满足预期；请查看回执中的验证项。",
+                    "修复已执行，但结果未满足预期；请查看结果记录中的验证项。",
                 ),
             };
             Ok(json!({
@@ -7260,6 +7519,10 @@ fn execute_volume_lifecycle_command(
                     acknowledged_responsibility_refs: string_array(
                         payload.get("acknowledgedResponsibilityRefs"),
                     ),
+                    additional_chapters: payload
+                        .get("additionalChapters")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
                     now: requested_at.into(),
                 },
             )?
@@ -7718,28 +7981,6 @@ fn execute_runtime_command(
         .commit_project_command_with_control_result(spec, |connection| {
             let mut control_result = None;
             match command_type {
-                "production_start" => {
-                    let job = runtime_job_spec(request, command_id)
-                        .map_err(ManagerError::ProjectCommand)?;
-                    DurableJobService::start_job(connection, &job, requested_at)
-                        .map_err(|error| ManagerError::ProjectCommand(error.to_string()))?;
-                    DurableJobService::transition(
-                        connection,
-                        project_id,
-                        &job.job_id,
-                        "RUNNING",
-                        requested_at,
-                    )
-                    .map_err(|error| ManagerError::ProjectCommand(error.to_string()))?;
-                    DurableJobService::set_runtime_state(
-                        connection,
-                        project_id,
-                        "ACTIVE",
-                        None,
-                        requested_at,
-                    )
-                    .map_err(|error| ManagerError::ProjectCommand(error.to_string()))?
-                }
                 "production_pause" | "production_resume" | "production_cancel" => {
                     let job_id = request
                         .pointer("/payload/jobId")
@@ -7921,6 +8162,11 @@ fn compile_current_chapter_plan(
     )
     .map_err(|error| error.to_string())?
     .ok_or_else(|| "CHAPTER_NOT_FOUND".to_string())?;
+    let pending = crate::repositories::runtime::unfinished_chapter_plans(&handle, project_id, &volume_id, Some(chapter_id))
+        .map_err(|error| error.to_string())?;
+    if pending.iter().any(|item| item["chapterId"] == chapter_id) {
+        return Err("UNKNOWN_REMOTE_OUTCOME_REQUIRES_DECISION".into());
+    }
     let execution_mode =
         crate::planning::preflight_chapter_plan_owner(&handle, project_id, chapter_id)?;
     if execution_mode != "LONG_FORM" {
@@ -7984,7 +8230,7 @@ fn compile_current_chapter_plan(
         project_id,
         chapter_id,
         history.number(),
-        state.production_gateway.enforces_chapter_length(),
+        state.production_gateway.allows_derived_story_bible(),
     )?;
     let profile = state
         .production_gateway
@@ -8154,15 +8400,22 @@ fn compile_current_chapter_plan(
         let horizon_capacity = planning_input["horizonPreviewCapacity"]
             .as_i64()
             .unwrap_or(0);
-        let craft = planner.check_craft(&plan, horizon_capacity);
-        crate::production::note_if_lenient(lenient, &mut problems, craft)?;
-        problems.extend(planner.reminders(&plan));
+        // Batch 76: the lenient pass fits fixable shape problems before the
+        // checks run, so a problem already repaired by the system is not
+        // committed again as an author reminder.
         if lenient {
             problems.extend(crate::planning::fit_lenient_plan_shape(
                 &mut plan,
                 horizon_capacity,
             ));
+            if planner.capability() == crate::craft_plan::PLAN_CHAPTER_CRAFT {
+                crate::craft_plan::fit_chapter_goal(&mut plan);
+                crate::craft_plan::fit_direction_fields(&mut plan);
+            }
         }
+        let craft = planner.check_craft(&plan, horizon_capacity);
+        crate::production::note_if_lenient(lenient, &mut problems, craft)?;
+        problems.extend(planner.reminders(&plan));
         let mut soft = |result| crate::production::note_if_lenient(lenient, &mut problems, result);
         // r2 plans had their horizon checked with the craft problems; r1 here.
         soft(crate::planning::validate_chapter_plan_horizon(
@@ -9176,9 +9429,12 @@ fn execute_planning_command_with_observer(
                 .pointer("/payload/modelRunId")
                 .and_then(Value::as_str),
         )?;
-        return Ok(
-            json!({"finalStatus":"committed","receipt":receipt,"owner":"B07::PlanningOwner"}),
-        );
+        return Ok(owner_committed_response(
+            receipt,
+            "B07::PlanningOwner",
+            "章节计划已提交。",
+            json!({}),
+        ));
     }
     let artifact_id = format!("plan:{}:{}", artifact_type.to_lowercase(), scope_key);
     let version = crate::repositories::narrative::NarrativeRepository::next_artifact_version(
@@ -9368,9 +9624,12 @@ fn execute_planning_command_with_observer(
     if b03_volume_job.is_some() {
         observer("COMPLETED");
     }
-    Ok(
-        json!({"finalStatus":"committed","receipt":receipt,"owner":"B07::PlanningOwner","result":result_payload}),
-    )
+    Ok(owner_committed_response(
+        receipt,
+        "B07::PlanningOwner",
+        "规划内容已提交。",
+        json!({"result":result_payload}),
+    ))
 }
 
 #[doc(hidden)]
@@ -9748,6 +10007,7 @@ pub fn execute_command_impl(state: &KernelState, request: Value) -> Result<Value
     let project_id = request.get("projectId").and_then(Value::as_str);
     let expected_revision = expected_revision(&request)?;
     let digest = request_digest(&request)?;
+    crate::command_contract::validate_command_payload(command_type, &request)?;
     match command_type {
         "settings_save" | "global_settings_save" => {
             let id = project_id;
@@ -9820,6 +10080,12 @@ pub fn execute_command_impl(state: &KernelState, request: Value) -> Result<Value
                 &digest,
             )
         }
+        "autopilot_run" => crate::autopilot::run_autopilot_command_impl(
+            state,
+            &request,
+            project_id,
+            requested_at,
+        ),
         "thread_responsibility_adjust" => {
             let id = project_id.ok_or_else(|| "IPC_INVALID:projectId".to_string())?;
             crate::narrative::responsibility::execute_adjustment(
@@ -9990,6 +10256,19 @@ pub fn execute_command_impl(state: &KernelState, request: Value) -> Result<Value
         }
         // `planning_finalize_book_plan` is an INTERNAL_COMPAT alias;
         // `book_plan_revise` is the only product command for this operation.
+        "planning_confirm_interrupted" => {
+            let id = project_id.ok_or_else(|| "IPC_INVALID:projectId".to_string())?;
+            let payload = request.get("payload").unwrap_or(&Value::Null);
+            let chapter_id = required_string(payload, "chapterId")?;
+            let model_run_id = required_string(payload, "modelRunId")?;
+            let spec = project_command_spec(id, id, command_id, idempotency_key,
+                "planning_confirm_interrupted", &digest, expected_revision, requested_at, true);
+            let outcome = state.manager.commit_project_command(spec, |connection| {
+                crate::repositories::runtime::confirm_interrupted_chapter_plan(connection, id, chapter_id, model_run_id, requested_at)
+                    .map_err(|error| ManagerError::ProjectCommand(error.to_string()))
+            }).map_err(|error| error.to_string())?;
+            Ok(project_command_response(&outcome_receipt(outcome)))
+        }
         "planning_finalize_book_plan"
         | "book_plan_revise"
         | "planning_create_volume_intent"
@@ -10019,6 +10298,12 @@ pub fn execute_command_impl(state: &KernelState, request: Value) -> Result<Value
                 expected_revision,
                 &digest,
             )
+        }
+        "chapter_revision_confirm" => {
+            if project_id.is_none() {
+                return Err("IPC_INVALID:projectId".into());
+            }
+            crate::production::confirm_chapter_revision(&state.manager, &request)
         }
         "production_start" | "production_pause" | "production_resume" | "production_cancel" => {
             let id = project_id.ok_or_else(|| "IPC_INVALID:projectId".to_string())?;
@@ -10055,11 +10340,11 @@ pub fn execute_command_impl(state: &KernelState, request: Value) -> Result<Value
                     .manager
                     .lock_production_control(id)
                     .map_err(|error| error.to_string())?;
-                let writer_held = state
+                let production_running = state
                     .manager
-                    .writer_is_held(id)
+                    .production_is_running(id, requested_at)
                     .map_err(|error| error.to_string())?;
-                if writer_held {
+                if production_running {
                     if let Some(outcome) = state
                         .manager
                         .replay_production_control(&guard, id, command_id, idempotency_key, &digest)
@@ -10323,6 +10608,16 @@ pub fn execute_command_impl(state: &KernelState, request: Value) -> Result<Value
                     .map_err(|error| error.to_string())?,
                 Err(error) => return Err(error.to_string()),
             };
+            let project_mode = crate::project_db::normalized_project_mode(
+                request.pointer("/payload/mode").and_then(Value::as_str),
+            );
+            crate::repositories::provider::ProviderSettingsRepository::write_mode(
+                &handle,
+                &id,
+                &project_mode,
+                requested_at,
+            )
+            .map_err(|error| error.to_string())?;
             crate::gate_policy::ensure_default_policy(
                 &handle,
                 &id,
@@ -10805,11 +11100,6 @@ pub fn query_chapter_list(state: State<'_, KernelState>, request: Value) -> Resu
 }
 
 #[tauri::command]
-pub fn query_chapter(state: State<'_, KernelState>, request: Value) -> Result<Value, String> {
-    query_single_chapter_impl(&state, request)
-}
-
-#[tauri::command]
 pub fn query_chapter_final(state: State<'_, KernelState>, request: Value) -> Result<Value, String> {
     query_single_chapter_impl(&state, request)
 }
@@ -10825,11 +11115,38 @@ pub fn query_decisions(state: State<'_, KernelState>, request: Value) -> Result<
 }
 
 #[tauri::command]
+pub fn query_autopilot_status(
+    state: State<'_, KernelState>,
+    request: Value,
+) -> Result<Value, String> {
+    query_autopilot_status_impl(&state, request)
+}
+
+#[tauri::command]
 pub fn query_chapter_versions(
     state: State<'_, KernelState>,
     request: Value,
 ) -> Result<Value, String> {
     query_chapter_versions_impl(&state, request)
+}
+
+#[tauri::command]
+pub fn query_chapter_version(
+    state: State<'_, KernelState>,
+    request: Value,
+) -> Result<Value, String> {
+    query_chapter_version_impl(&state, request)
+}
+
+#[tauri::command]
+pub async fn export_chapter_version(
+    state: State<'_, KernelState>,
+    request: Value,
+) -> Result<Value, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || export_chapter_version_impl(&state, request))
+        .await
+        .map_err(|_| "EXPORT_WORKER_FAILED".to_string())?
 }
 
 #[tauri::command]
@@ -10848,6 +11165,17 @@ pub fn query_export_capability(
     serde_json::to_value(capability).map_err(|_| "EXPORT_CAPABILITY_SERIALIZE_FAILED".into())
 }
 
+fn optional_export_output_dir(request: &Value) -> Result<Option<std::path::PathBuf>, String> {
+    match request.get("outputDir") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(dir)) if dir.trim().is_empty() => Ok(None),
+        Some(Value::String(dir)) if std::path::Path::new(dir).is_absolute() => {
+            Ok(Some(std::path::PathBuf::from(dir)))
+        }
+        Some(_) => Err("EXPORT_PATH_INVALID".into()),
+    }
+}
+
 fn create_export_impl(state: &KernelState, request: Value) -> Result<Value, String> {
     let project_id = required_string(&request, "projectId")?;
     let request_id = required_string(&request, "requestId")?;
@@ -10855,6 +11183,12 @@ fn create_export_impl(state: &KernelState, request: Value) -> Result<Value, Stri
         .get("format")
         .and_then(Value::as_str)
         .unwrap_or("TXT");
+    let volume_id = match request.get("volumeId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.as_str()),
+        Some(_) => return Err("EXPORT_VOLUME_ID_INVALID".into()),
+    };
+    let output_dir = optional_export_output_dir(&request)?;
     let project_dir = state
         .paths
         .project_dir(project_id)
@@ -10862,11 +11196,97 @@ fn create_export_impl(state: &KernelState, request: Value) -> Result<Value, Stri
     let receipt = state
         .manager
         .with_read_connection(project_id, "1970-01-01T00:00:00Z", |connection| {
-            crate::export::create_export(connection, &project_dir, project_id, request_id, format)
+            crate::export::create_export(
+                connection,
+                &project_dir,
+                project_id,
+                request_id,
+                format,
+                volume_id,
+                output_dir.as_deref(),
+            )
                 .map_err(ManagerError::ProjectCommand)
         })
         .map_err(|error| error.to_string())?;
     serde_json::to_value(receipt).map_err(|_| "EXPORT_RECEIPT_SERIALIZE_FAILED".into())
+}
+
+/// The export folder the app will use when the author takes the default:
+/// the saved choice when there is one, otherwise a Documents subfolder. The
+/// frontend always asks on export; the first time it asks for a folder and
+/// saves the choice here so App Settings can show the full path.
+fn default_export_directory(state: &KernelState) -> Result<(String, &'static str), String> {
+    let settings = crate::repositories::provider::ProviderSettingsRepository::read_global(
+        &state.paths,
+    )
+    .map_err(|error| error.to_string())?;
+    if let Some(saved) = settings
+        .get("exportDirectory")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok((saved.to_owned(), "SAVED"));
+    }
+    let fallback = std::env::var("HOME")
+        .map(|home| format!("{home}/Documents/墨衡导出"))
+        .unwrap_or_else(|_| state.paths.root().join("exports").to_string_lossy().into_owned());
+    Ok((fallback, "SYSTEM_DEFAULT"))
+}
+
+#[tauri::command]
+pub fn query_export_directory(state: State<'_, KernelState>) -> Result<Value, String> {
+    let (default_directory, source) = default_export_directory(&state)?;
+    Ok(json!({"defaultDirectory":default_directory,"source":source}))
+}
+
+#[tauri::command]
+pub fn set_export_directory(
+    state: State<'_, KernelState>,
+    request: Value,
+) -> Result<Value, String> {
+    let directory = required_string(&request, "directory")?;
+    let validated = crate::export::validate_output_dir(std::path::Path::new(&directory))?;
+    let mut settings = crate::repositories::provider::ProviderSettingsRepository::read_global(
+        &state.paths,
+    )
+    .map_err(|error| error.to_string())?;
+    settings["exportDirectory"] = json!(validated.to_string_lossy());
+    let saved = crate::repositories::provider::ProviderSettingsRepository::write_global(
+        &state.paths,
+        &settings,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(json!({"defaultDirectory":saved["exportDirectory"],"source":"SAVED"}))
+}
+
+/// Opens the system folder picker for the export location. A cancelled pick
+/// returns `{"cancelled":true}` and changes nothing.
+#[tauri::command]
+pub async fn pick_export_directory<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    request: Option<Value>,
+) -> Result<Value, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let start = request
+        .as_ref()
+        .and_then(|request| request.get("startDirectory"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app.dialog().file();
+        if let Some(start) = start.filter(|path| path.is_dir()) {
+            builder = builder.set_directory(start);
+        }
+        builder.blocking_pick_folder()
+    })
+    .await
+    .map_err(|_| "EXPORT_DIRECTORY_PICKER_FAILED".to_string())?;
+    match picked {
+        Some(path) => Ok(json!({"cancelled":false,"directory":path.to_string()})),
+        None => Ok(json!({"cancelled":true,"directory":Value::Null})),
+    }
 }
 
 #[tauri::command]
@@ -11370,12 +11790,17 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool {
         query_volume_list,
         query_reader_volumes,
         query_chapter_list,
-        query_chapter,
         query_chapter_final,
         query_volume_detail,
         query_decisions,
+        query_autopilot_status,
         query_chapter_versions,
+        query_chapter_version,
+        export_chapter_version,
         query_export_capability,
+        query_export_directory,
+        set_export_directory,
+        pick_export_directory,
         create_export,
         query_export_receipt,
         query_latest_export_receipt,

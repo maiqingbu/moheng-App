@@ -85,9 +85,41 @@ fn library_revision_matches_db_after_an_advancing_command() {
     assert_ne!(p1["revision"], 0);
 }
 
+/// LIBRARY-WAIT-01: the library total 等待决定 must sum the exact unit each
+/// project card badge shows (待决定 N), even when the run state is not
+/// WAITING_DECISION.
 #[test]
-fn library_marks_unreadable_project_nonoperational_with_error() {
+fn library_waiting_decision_total_matches_pending_decisions() {
     let temp = tempdir().unwrap();
+    let state = create_state(&temp);
+    create_project(&state, "p1", "作品甲");
+
+    let connection = state.manager.open("p1", "", NOW).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO decisions(decision_id,project_id,decision_type,outcome,reason,source_ref,payload_json,created_at,updated_at) VALUES ('dec:fixture:p1a','p1','CHAPTER_REVISION_FACT_REVIEW','PENDING','fixture','src','{}','2026-12-22T00:00:00Z','2026-12-22T00:00:00Z');\
+             INSERT INTO decisions(decision_id,project_id,decision_type,outcome,reason,source_ref,payload_json,created_at,updated_at) VALUES ('dec:fixture:p1b','p1','CHAPTER_REVISION_FACT_REVIEW','PENDING','fixture','src','{}','2026-12-22T00:00:01Z','2026-12-22T00:00:01Z');",
+        )
+        .unwrap();
+    drop(connection);
+
+    let library = query_project_library_impl(&state).unwrap();
+    let project = library["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|project| project["id"] == "p1")
+        .expect("p1 in library")
+        .clone();
+    assert_eq!(project["pendingDecisions"], 2);
+    assert_eq!(
+        library["totals"]["waitingDecision"], 2,
+        "the top metric must equal the card's 待决定 2, not count the project once"
+    );
+}
+
+#[test]
+fn library_marks_unreadable_project_nonoperational_with_error() {    let temp = tempdir().unwrap();
     let state = create_state(&temp);
     create_project(&state, "p1", "作品甲");
 

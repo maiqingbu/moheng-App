@@ -52,7 +52,7 @@ function mountWorkspace(
     runCommand: vi.fn(async () => ({ finalStatus: 'committed', message: 'ok' })),
     loadVolumeDetail: vi.fn(async () => store.volumeDetail),
     loadPlanningRoute: vi.fn(async () => store.planningRoute), loadVolumeLifecycle: vi.fn(async () => null),
-    loadContinuity: vi.fn(async () => null),
+    loadContinuity: vi.fn(async () => null), loadDecisions: vi.fn(async () => null),
   })
   harness.store = store
   const container = document.createElement('div')
@@ -105,6 +105,26 @@ describe('B04-B06 chapter planning controls', () => {
     mounted.app.unmount()
   })
 
+  it('shows an interrupted planning request and requires a decision before regeneration', async () => {
+    const mounted = mountWorkspace('producing')
+    mounted.store.volumeLifecycle = {
+      volumeId: 'volume-b04-b06',
+      planningState: {},
+      unfinishedChapterPlans: [{ modelRunId: 'run:1', chapterId: 'chapter:4', chapterNumber: 4, status: 'RUNNING' }],
+    } as never
+    await nextTick()
+    expect(mounted.container.textContent).toContain('上次第 4 章的章纲请求尚无结果')
+    expect(mounted.container.querySelector('[data-action="compile"]')).toBeNull()
+    const button = [...mounted.container.querySelectorAll('button')].find(element => element.textContent?.includes('确认此前生成已中断'))!
+    button.click()
+    await Promise.resolve()
+    expect(mounted.store.runCommand).toHaveBeenCalledWith('chapter-plan-interrupted', {
+      type: 'planning_confirm_interrupted',
+      payload: { chapterId: 'chapter:4', modelRunId: 'run:1' },
+    })
+    mounted.app.unmount()
+  })
+
   it('compiles the prepared chapter through the formal ChapterPlan command', async () => {
     const mounted = mountWorkspace('producing')
     const button = mounted.container.querySelector('[data-next-chapter-actions] [data-action="compile"]') as HTMLButtonElement
@@ -142,10 +162,11 @@ describe('B04-B06 chapter planning controls', () => {
     expect(panel?.textContent).not.toContain('token')
     mounted.store.advancedMode = true
     await nextTick()
-    expect(panel?.textContent).toContain('task:optional')
-    expect(panel?.textContent).toContain('500 token / 1500 字节')
+    expect(panel?.textContent).not.toContain('task:optional')
+    expect(panel?.textContent).not.toContain('token')
+    expect(panel?.textContent).toContain('约 500 用量单位 / 1500 字节')
     const optionalTask = [...panel!.querySelectorAll('label')]
-      .find(label => label.textContent?.includes('task:optional'))
+      .find(label => label.textContent?.includes('约 500 用量单位'))
       ?.querySelector('input') as HTMLInputElement
     optionalTask.click()
     await Promise.resolve()

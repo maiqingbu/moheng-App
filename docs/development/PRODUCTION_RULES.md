@@ -144,6 +144,7 @@
 - [卷纲合同](../../contracts/schemas/narrative/volume-plan-r1.schema.json)、[章纲合同](../../contracts/schemas/narrative/chapter-plan-r2.schema.json)和[卷一方向门禁](../../src-tauri/src/book_direction.rs)。
 - [章纲契约](../../src-tauri/src/chapter_contract.rs)：从计划与当前阶段小步派生第 2 节的五项交接，写入写手与审计的同一个 `chapterContract`；审计只按 `mustChange` 逐项给结论和可定位引文。
 - [质量规则合同](../../contracts/rules/chapter-quality-r1.json)：第 6 节三项结论中自动核对的维度、权重、每项扣分与通过阈值；代码只读取，改规则须同时改版本号。
+- 质量策略（S0-C，2026-12-27 负责人确认）：每部作品在既有 `project_settings` 存 `qualityPolicy`，默认 `strict`、可选 `balanced`，未知值按 `strict` 处理；不新增表或错误码。硬门槛在两种策略下都扣章；`strict` 额外扣下确定性软项（无时间变化交代的时间倒退，含传统时辰；弱结尾钩子）；`balanced` 与两种策略下的人味、计划落地都只记录。`chapter_quality::evaluate` 接受策略并输出 `qualityPolicy`、`policy.softGate`（HOLD/RECORD_ONLY）、`verdictReasons` 与逐项 `findings`；`quality:ending_hook`/`quality:timeline` 在 strict 下 `blocking=true`，其余软项始终只记录。质量报告的 `verdict` 与提交/扣章结果一致，扣章草稿随附同一份报告。
 - [生产、小步取证及入库回执](../../src-tauri/src/production.rs)、[完成谓词](../../src-tauri/src/planning.rs)、[连续性候选核验](../../src-tauri/src/chapter_craft.rs)和[正式提交校验](../../src-tauri/src/commit/final_gate.rs)。
 - 第 5 节的复制与重复边界：`chapter_craft::copied_prior_span` 查跨章连续重合，`repeated_sentence_span` 查章内第三次整句，`salvage_continuity_payload` 重建不合规范的复核回包；对应错误码 `B08_PRIOR_COPY_SPAN`、`B08_RENDER_DUPLICATE_SPAN`、`B08_CONTINUITY_PAYLOAD_SALVAGED`。
 - [QC-1 质量治理设计](QUALITY_CONTROL_DESIGN.md)记录了此前的句子定位、局部改写和提醒策略。跨阶段的通过与暂停条件统一登记在规则合同中。

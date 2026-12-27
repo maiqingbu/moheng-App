@@ -48,6 +48,10 @@ test('R2-04A market entry requires an explicit live official sample or user-prov
   assert.match(launch, /marketDiscovery\.value\.status === 'READY'|\['READY', 'PARTIAL'\]/)
   assert.match(launch, /selected\.stale !== true/)
   assert.match(launch, /marketMaterial\.value\.trim\(\)/)
+  assert.match(launch, /marketSourceDigest/)
+  assert.match(launch, /payload\.marketSourceDigest = digest/)
+  assert.doesNotMatch((launch.match(/<template>[\s\S]*<\/template>/) ?? [''])[0], /sourceDigest|来源摘要/)
+  assert.match(launch, /collectedAtEpochMs \?\? item\.collectedAt/)
 })
 
 test('B11 decision inbox renders only backend-authorized decision actions', () => {

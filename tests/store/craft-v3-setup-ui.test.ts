@@ -12,6 +12,7 @@ import {
   sampleReadiness,
   storyBibleGenerateRequest,
   styleCardGenerateRequest,
+  styleCardProblems,
   styleSummary,
   TARGET_LABELS,
 } from '../../src/ui/presentation/craftSetup'
@@ -72,6 +73,38 @@ describe('故事底稿与风格卡（CRAFT v3 第 1 步）', () => {
     const summary = styleSummary({ label: '冷峻市井（纯版）', narration: { person: 'THIRD', povPolicy: 'STRICT', voice: '话少' }, rules: ['甲', '乙', '丙', '丁'] })
     expect(summary.title).toBe('冷峻市井（纯版）')
     expect(summary.lines).toEqual(['第三人称 · 只跟主角视角 · 话少', '甲', '乙', '丙'])
+  })
+
+  it('Given 风格卡 When 校验 Then 与后端合同一致地拦截缺项、越界与反向区间', () => {
+    const valid = () => ({
+      label: '冷峻市井',
+      narration: { person: 'THIRD', povPolicy: 'STRICT', voice: '话少，短句' },
+      targets: {
+        avgParagraphChars: { min: 20, max: 30 }, shortParagraphPct: { min: 30, max: 50 },
+        dialogueParagraphPct: { min: 30, max: 60 }, similePer1k: { min: 0, max: 1 },
+        explainPer1k: { min: 0, max: 1.5 }, exclaimPer1k: { min: 0, max: 3 },
+        questionPer1k: { min: 1, max: 6 }, ellipsisPer1k: { min: 0, max: 8 },
+      },
+      openingStructure: ['一', '二', '三'],
+      rules: ['甲', '乙', '丙', '丁'],
+      forbidden: ['不是……而是……'],
+    })
+    expect(styleCardProblems(valid())).toEqual([])
+    const card = valid()
+    card.label = ' '
+    card.narration.voice = ''
+    card.targets.avgParagraphChars = { min: 80, max: 20 }
+    card.openingStructure = ['一', '二']
+    card.rules = ['甲', '乙', '丙']
+    card.forbidden = []
+    const problems = styleCardProblems(card)
+    expect(problems).toContain('风格卡名称不能为空')
+    expect(problems).toContain('叙述口吻不能为空')
+    expect(problems).toContain('量化目标「平均段长（字）」的最小值不能大于最大值')
+    expect(problems).toContain('开篇结构需要 3 到 8 步')
+    expect(problems).toContain('写法规则需要 4 到 10 条')
+    expect(problems).toContain('禁用写法需要 1 到 8 条')
+    expect(productErrorMessage('STYLE_CARD_TARGET_RANGE_INVALID:avgParagraphChars')).toContain('最小值不能大于最大值')
   })
 
   it('Given 范文 When 判断 Then 不足最低字数时提示还差多少，列表与多行文本可互转', () => {

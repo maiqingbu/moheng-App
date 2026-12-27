@@ -784,3 +784,35 @@ fn repository_typed_rejects_raw_nul_without_emitting_partial_body() {
     assert_eq!(result.unwrap_err(), "EXPORT_SOURCE_NUL_UNSUPPORTED");
     assert!(output.is_empty());
 }
+
+#[test]
+fn scoped_txt_export_keeps_the_selected_volume_and_rejects_a_scope_change_on_replay() {
+    let root = tempdir().unwrap();
+    seed_project(root.path(), &[(1, "首卷", "首卷正式正文。"), (2, "次卷", "次卷正式正文。")]);
+    {
+        let state = KernelState::new(AppPaths::new(root.path().to_path_buf()));
+        let connection = state.manager.open(PROJECT_ID, "", NOW).unwrap();
+        connection.execute(
+            "INSERT INTO volumes(volume_id,project_id,book_id,volume_no,title,status,chapter_start,chapter_end,target_words,created_at,updated_at) VALUES ('volume:second',?1,'book:export',2,'第二卷','CLOSED',2,2,2000,?2,?2)",
+            params![PROJECT_ID, NOW],
+        ).unwrap();
+        connection.execute(
+            "UPDATE chapters SET volume_id='volume:second' WHERE project_id=?1 AND chapter_no=2",
+            [PROJECT_ID],
+        ).unwrap();
+    }
+    let app = build_app(root.path());
+    let webview = build_webview(&app);
+    let request = json!({"request":{"projectId":PROJECT_ID,"requestId":"export-two","format":"TXT","volumeId":"volume:second"}});
+    let receipt = invoke(&webview, "create_export", request.clone()).unwrap();
+    assert_eq!(receipt["chapters"].as_array().unwrap().len(), 1);
+    assert_eq!(receipt["chapters"][0]["chapterNumber"], 2);
+    assert_eq!(receipt["volumeId"], "volume:second");
+    let file = std::fs::read_to_string(receipt["finalPath"].as_str().unwrap()).unwrap();
+    assert!(file.contains("次卷正式正文。"));
+    assert!(!file.contains("首卷正式正文。"));
+    assert_eq!(invoke(&webview, "create_export", request).unwrap(), receipt);
+    assert!(invoke_create_export(&webview, "export-two")
+        .unwrap_err()
+        .contains("EXPORT_SCOPE_MISMATCH"));
+}

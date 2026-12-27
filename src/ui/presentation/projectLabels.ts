@@ -1,5 +1,14 @@
 import type { BlockReason, ProjectPhase, RunState, SigningStatus } from '../../application/contracts'
 
+export const projectModeLabels: Record<'AUTO' | 'DIRECTOR', string> = {
+  AUTO: '全自动',
+  DIRECTOR: '导演模式'
+}
+
+export function projectModeLabel(mode?: 'AUTO' | 'DIRECTOR') {
+  return mode ? projectModeLabels[mode] : projectModeLabels.DIRECTOR
+}
+
 export const phaseLabels: Record<ProjectPhase, string> = {
   SETUP: '项目准备中',
   PITCHING: '故事方向待确认',
@@ -50,13 +59,23 @@ export const blockReasonLabels: Record<Exclude<BlockReason, null>, string> = {
   CANON_CONFLICT: '正式设定发生冲突',
   RETRY_EXHAUSTED: '自动修复次数已用尽',
   PERSISTENCE_FAILURE: '本机数据写入失败',
-  UNKNOWN_REMOTE_OUTCOME: '远端请求结果未知，等待处理决定'
+  UNKNOWN_REMOTE_OUTCOME: '远端请求结果未知，等待处理决定',
+  NARRATIVE_REVIEW_REQUIRED: '这一章被扣下，等你核对'
 }
 
-export function phaseLabel(phase?: ProjectPhase) {
-  return phase ? phaseLabels[phase] : '项目准备中'
+// 旧作品库里还保留着分卷规划完成时的阶段值；它们不在前端新合同枚举里，
+// 但真实记录会读到，必须给出中文而不是 undefined。
+const legacyPhaseLabels: Record<string, string> = {
+  VOLUME_INTENT_READY: '卷方向已就绪',
+  VOLUME_PLAN_READY: '卷路线已就绪'
 }
 
-export function runStateLabel(state?: RunState) {
-  return state ? runStateLabels[state] : '未运行'
+export function phaseLabel(phase?: ProjectPhase | string) {
+  if (!phase) return '项目准备中'
+  return (phaseLabels as Record<string, string>)[phase] ?? legacyPhaseLabels[phase] ?? '创作推进中'
+}
+
+export function runStateLabel(state?: RunState | string) {
+  if (!state) return '未运行'
+  return (runStateLabels as Record<string, string>)[state] ?? '状态待核对'
 }

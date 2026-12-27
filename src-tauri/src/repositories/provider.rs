@@ -27,10 +27,10 @@ impl ProviderSettingsRepository {
         json!({
             "provider":"OpenAI Compatible","model":"gpt-4o-mini","endpoint":"",
             "monthlyBudget":null,"chapterBudget":null,
-            "privacyMode":"local-first","sendDraftOnly":true,"exportFormat":"DOCX",
+            "privacyMode":"local-first","sendDraftOnly":true,"exportFormat":"DOCX","exportDirectory":"",
             "platform":"","theme":"system","providerId":"openai-compatible",
             "modelId":"gpt-4o-mini","enabled":false,"secretStatus":"NOT_CONFIGURED",
-            "capabilityStatus":"UNAVAILABLE","budgetHistory":[]
+            "capabilityStatus":"UNAVAILABLE","qualityPolicy":"strict","budgetHistory":[]
         })
     }
 
@@ -48,6 +48,7 @@ impl ProviderSettingsRepository {
             "privacyMode",
             "sendDraftOnly",
             "exportFormat",
+            "exportDirectory",
             "platform",
             "theme",
             "providerId",
@@ -98,6 +99,13 @@ impl ProviderSettingsRepository {
             .collect::<serde_json::Map<_, _>>();
         if !thinking.is_empty() {
             result["thinking"] = Value::Object(thinking);
+        }
+        // 2026-12-27 S0-B (O-01): secretStatus/capabilityStatus are derived
+        // from the keychain and model configuration when queried. Persisted
+        // copies went stale; never expose them from the stored projection.
+        if let Some(object) = result.as_object_mut() {
+            object.remove("secretStatus");
+            object.remove("capabilityStatus");
         }
         result
     }
@@ -165,16 +173,37 @@ impl ProviderSettingsRepository {
         project_id: &str,
     ) -> Result<Value, ProviderSettingsError> {
         let mut value = Self::default_projection();
-        let mut statement = connection.prepare("SELECT setting_key, setting_value FROM project_settings WHERE project_id=?1 AND setting_key IN ('provider','model','endpoint','monthlyBudget','chapterBudget','budgetHistory','privacyMode','sendDraftOnly','exportFormat','platform','theme','providerId','modelId','enabled','timeoutMs','chapterLengthRange') ORDER BY setting_key")?;
+        let mut statement = connection.prepare("SELECT setting_key, setting_value FROM project_settings WHERE project_id=?1 AND setting_key IN ('provider','model','endpoint','monthlyBudget','chapterBudget','budgetHistory','privacyMode','sendDraftOnly','exportFormat','platform','theme','providerId','modelId','enabled','timeoutMs','chapterLengthRange','mode','qualityPolicy') ORDER BY setting_key")?;
         let rows = statement.query_map([project_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         for row in rows {
             let (key, raw) = row?;
             let parsed = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
-            value[key] = parsed;
+            if key == "mode" {
+                value[key] = json!(crate::project_db::normalized_project_mode(
+                    parsed.as_str()
+                ));
+            } else {
+                value[key] = parsed;
+            }
         }
         Ok(value)
+    }
+
+    /// Persists the creation mode selected at project entry (DIRECTOR default, AUTO opt-in).
+    pub fn write_mode(
+        connection: &Connection,
+        project_id: &str,
+        mode: &str,
+        now: &str,
+    ) -> Result<(), ProviderSettingsError> {
+        let normalized = crate::project_db::normalized_project_mode(Some(mode));
+        connection.execute(
+            "INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,'mode',?2,?3) ON CONFLICT(project_id,setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at",
+            libsql_rusqlite::params![project_id, json!(normalized).to_string(), now],
+        )?;
+        Ok(())
     }
 
     pub fn write_project(
@@ -209,6 +238,25 @@ impl ProviderSettingsRepository {
                 connection.execute("INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(project_id,setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at", libsql_rusqlite::params![project_id,key,setting.to_string(),now])?;
                 result[key] = setting.clone();
             }
+        }
+        // S1-B: read/write the work's creation mode through the same
+        // project_settings row written at project entry. Earlier the loop
+        // wrote `sanitized(settings)["mode"]` (a dropped key, i.e. null), so
+        // any settings save silently downgraded an AUTO work to DIRECTOR.
+        if let Some(source) = source {
+            if let Some(mode) = source.get("mode") {
+                let normalized = crate::project_db::normalized_project_mode(mode.as_str());
+                Self::write_mode(connection, project_id, &normalized, now)?;
+                result["mode"] = json!(normalized);
+            }
+        }
+        // S0-C: the work's quality policy (strict / balanced). Stored in the
+        // existing project_settings table; an unknown value fails closed to
+        // strict, and the effective value is returned in the saved projection.
+        if let Some(policy) = source.and_then(|source| source.get("qualityPolicy")) {
+            let normalized = crate::chapter_quality::normalized_quality_policy(policy.as_str());
+            connection.execute("INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,'qualityPolicy',?2,?3) ON CONFLICT(project_id,setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=excluded.updated_at", libsql_rusqlite::params![project_id,json!(normalized).to_string(),now])?;
+            result["qualityPolicy"] = json!(normalized);
         }
         // FX-18: the work's default chapter length range (project only).
         if let Some(range) = source.and_then(|source| source.get("chapterLengthRange")) {

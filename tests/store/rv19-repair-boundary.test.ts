@@ -63,7 +63,25 @@ describe('RV-19 repair request boundary', () => {
     })
   })
 
-  it('rereads a lost authorization response and continues without resubmitting authorization', async () => {
+  it('rejects a repair recheck after switching to a different work', async () => {
+    holder.port = {
+      queryProjectOverview: vi.fn(async ({ projectId }: { projectId: string }) => ({ project: { id: projectId, revision: 0 }, recentChapters: [] })),
+      queryProjectLibrary: vi.fn(async () => ({ projects: [], totals: {} })),
+      executeCommand: vi.fn(),
+    }
+    const { useProjectStore } = await import('../../src/ui/stores/projectStore')
+    const store = useProjectStore()
+    await store.openProject('p-other')
+    const plan = { action: 'EXECUTABLE', projectId: 'p', repairPlanId: 'repair:p' } as AssistantRepairPlan
+    await expect(store.reverifyAssistantRepair(plan)).rejects.toThrow('作品已切换')
+    await expect(store.requeryAssistantRepair(plan)).rejects.toThrow('作品已切换')
+    expect(holder.port.executeCommand).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['uses the recovered receipt for the same plan', false],
+    ['requires authorization for a different plan', true],
+  ])('%s after recovering a lost authorization response', async (_, differentPlan) => {
     const plan: AssistantRepairPlan = {
       action: 'EXECUTABLE',
       repairPlanId: 'assistant-repair:confirmed-auth',
@@ -122,6 +140,14 @@ describe('RV-19 repair request boundary', () => {
 
     await store.confirmCommandResult('assistant-authorize')
     expect(store.commandState('assistant-authorize')).toMatchObject({ status: 'committed', confirmation: 'confirmed', receiptId: 'authorization-receipt' })
+    if (differentPlan) {
+      const nextPlan = { ...plan, repairPlanId: 'assistant-repair:another-plan' }
+      await expect(store.authorizeAssistantRepair(nextPlan)).rejects.toThrow('transport response lost')
+      expect(requests.at(-1)).toMatchObject({
+        type: 'repair_authorize', payload: { repairPlanId: nextPlan.repairPlanId },
+      })
+      return
+    }
     await store.authorizeAssistantRepair(plan)
     expect(requests.filter(request => request.type === 'repair_authorize')).toHaveLength(1)
     expect(requests.filter(request => request.type === 'repair_execute')).toHaveLength(1)

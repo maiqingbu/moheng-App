@@ -1,0 +1,41 @@
+[
+  {
+    "capability": "RENDER_CHAPTER_CRAFT",
+    "inputDigest": "185b4714bcbc22f42a0858d7f58d66af957c05da0986a69603676941ca316757",
+    "response": {
+      "choices": [
+        {
+          "message": {
+            "content": "{\"body\":\"她先核对登记时间。\"}"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "capability": "REWRITE_PASSAGES",
+    "inputDigest": "7782b7d2cc04d7099a7e8f09ebfc00794db57d03f58f80ab874ab2182e117b12",
+    "response": {
+      "choices": [
+        {
+          "message": {
+            "content": "{\"edits\":[{\"quote\":\"第2次。\",\"replacement\":\"她第二次打开门。\"}]}"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "capability": "REWRITE_PASSAGES",
+    "inputDigest": "0a219a01e0b3be96d1f36ce1797467a9a3b42da05329973110959635ebf32744",
+    "response": {
+      "choices": [
+        {
+          "message": {
+            "content": "{\"edits\":[]}"
+          }
+        }
+      ]
+    }
+  }
+]

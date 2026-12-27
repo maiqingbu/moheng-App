@@ -14,12 +14,13 @@ import { readerHistoryStatusLabel } from '../flows/readerRevision'
 const store = useProjectStore()
 const route = useRoute()
 const productUxEvidenceMode = computed(() => isProductUxEvidenceDemoEnabled() ? String(route.query.productUxEvidence ?? '') : '')
-type HistoryKind = 'all' | 'VERSION' | 'CHANGE_REQUEST' | 'RETCON'
+type HistoryKind = 'all' | 'VERSION' | 'CHANGE_REQUEST' | 'RETCON' | 'AUTOPILOT'
 const filters: { value: HistoryKind; label: string }[] = [
   { value: 'all', label: '全部' },
   { value: 'VERSION', label: '版本' },
   { value: 'CHANGE_REQUEST', label: '修改' },
-  { value: 'RETCON', label: '事实修订' }
+  { value: 'RETCON', label: '事实修订' },
+  { value: 'AUTOPILOT', label: '自动驾驶' }
 ]
 const kind = ref<HistoryKind>('all')
 const loadedHistoryKind = ref<HistoryKind | null>(null)
@@ -56,11 +57,19 @@ const impactItems = ref<string[]>([])
 const actionMessage = ref('')
 const historyStatusLabel = (value: string) => changeStatusLabel(value)
 function historyEntryStatusLabel(entry: HistoryEntry) {
+  if (entry.kind === 'AUTOPILOT') return entry.status === 'stopped' ? '已停下' : '已执行'
   return readerHistoryStatusLabel(entry) ?? historyStatusLabel(entry.status)
 }
 function historyEntryStatusClass(entry: HistoryEntry) {
+  if (entry.kind === 'AUTOPILOT') return entry.status === 'stopped' ? 'warning' : 'success'
   if (entry.source === 'MANUSCRIPT_READER') return entry.status === 'rejected' ? '' : 'warning'
   return entry.status === 'applied' ? 'success' : entry.status === 'impact_ready' ? 'warning' : ''
+}
+function historyEntryKindLabel(entry: HistoryEntry) {
+  if (entry.kind === 'VERSION') return '版本'
+  if (entry.kind === 'CHANGE_REQUEST') return '修改请求'
+  if (entry.kind === 'AUTOPILOT') return '自动驾驶'
+  return '事实修订'
 }
 function historyFilterLabel(value: HistoryKind) {
   return filters.find(item => item.value === value)?.label ?? '全部'
@@ -94,7 +103,7 @@ const changeScopeLabel = (value: unknown) => scopeLabel(value)
 const readerProposalOnly = computed(() => isReaderProposalOnlySource(activeChange.value?.source))
 const activeChangeStatusLabel = computed(() => {
   if (!readerProposalOnly.value || !activeChange.value) return changeStatusLabel(activeChange.value?.status ?? '')
-  return readerProposalStatusLabel(activeChange.value.status)
+  return readerProposalStatusLabel(activeChange.value.status, activeChange.value.source)
 })
 const changeImpactLabel = (value: unknown) => productErrorMessage(value, '影响范围已完成分析。')
 const impactSummary = computed(() => impactItems.value.length ? `已识别 ${impactItems.value.length} 项可能受影响的内容${impactItems.value.length > 12 ? '，其余内容将在继续分析后显示。' : '。'}` : '')
@@ -384,8 +393,9 @@ async function continueImpact() {
     if (bootstrapPending) startSummaryBootstrap(activeChange.value.id)
     return
   }
+  const resuming = activeChange.value.status === 'CANCELLED'
   const result = await store.runCommand('history-impact', {
-    type: 'impact_expand',
+    type: resuming ? 'impact_resume' : 'impact_expand',
     projectId: store.currentProjectId ?? undefined,
     payload: { changeRequestId: activeChange.value.id, pageSize: 40, continueGlobal: true },
   })
@@ -491,6 +501,7 @@ async function approveAndApply() {
       <div class="metric-card"><div class="metric-label">修改请求</div><div class="metric-value">{{ history.stats.changes }}</div></div>
       <div class="metric-card"><div class="metric-label">事实修订</div><div class="metric-value">{{ history.stats.retcons }}</div></div>
       <div class="metric-card"><div class="metric-label">待确认</div><div class="metric-value">{{ history.stats.pending }}</div></div>
+      <div class="metric-card"><div class="metric-label">自动推进</div><div class="metric-value">{{ history.stats.autopilot ?? 0 }}</div></div>
     </div>
 
     <div class="segmented section" style="width:max-content">
@@ -503,7 +514,7 @@ async function approveAndApply() {
     </div>
 
     <section v-if="withdrawItems.length" class="card pad section" data-withdraw-requests>
-      <div class="card-head"><div><h2 class="card-title">待确认的撤销责任请求</h2><p class="card-subtitle">批准后这项责任正式撤销，原审计记录与证据仍然保留；保留则责任继续有效。</p></div><span class="badge warning">{{ withdrawItems.length }} 项</span></div>
+      <div class="card-head"><div><h2 class="card-title">待确认的撤销责任请求</h2><p class="card-subtitle">批准后这项责任正式撤销，原有核对记录与依据仍然保留；保留则责任继续有效。</p></div><span class="badge warning">{{ withdrawItems.length }} 项</span></div>
       <div v-for="item in withdrawItems" :key="item.changeRequestId" class="list-row">
         <div><strong>{{ sanitizeProductText(item.summary, '撤销一项剧情责任') }}</strong><div class="muted">{{ withdrawOriginLabel(item.origin) }}</div></div>
         <div class="actions">
@@ -535,8 +546,8 @@ async function approveAndApply() {
         <div class="task-row"><strong>开篇 / 签约影响</strong><span>{{ activeChange.plan.signingImpact ? '需要重新核对' : '未发现' }}</span></div>
       </div>
       <p v-if="actionMessage" class="banner warning">{{ actionMessage }}</p>
-      <div v-if="!formalWriteOutcomePending" class="actions" style="justify-content:flex-end;margin-top:14px"><button class="btn small" :disabled="activeChange.status === 'APPLIED' || activeChange.status === 'CANCELLED' || activeChange.status === 'REJECTED'" @click="continueImpact">继续分析影响</button><button class="btn small" :disabled="activeChange.status === 'APPLIED' || activeChange.status === 'CANCELLED' || activeChange.status === 'REJECTED'" @click="cancelImpact">取消分析</button><button class="btn small" :disabled="!activeChange.digest || activeChange.status === 'APPLIED' || activeChange.status === 'CANCELLED' || activeChange.status === 'REJECTED' || activeChange.expandedEdges < activeChange.totalEdges" @click="rejectChange">{{ readerProposalOnly ? '拒绝建议' : '拒绝方案' }}</button><button v-if="!readerProposalOnly" class="btn primary small" :disabled="!activeChange.digest || activeChange.status === 'APPLIED' || activeChange.status === 'CANCELLED' || activeChange.status === 'REJECTED' || activeChange.expandedEdges < activeChange.totalEdges" @click="approveAndApply">{{ activeChange.type === 'RETCON' && !activeChange.plan ? '生成事实修订方案' : activeChange.type === 'RETCON' ? '确认执行事实修订' : '确认并执行' }}</button></div>
-      <p v-else class="banner warning">正式写入结果待确认；请只重新读取现有回执，系统不会再次提交。</p>
+      <div v-if="!formalWriteOutcomePending" class="actions" style="justify-content:flex-end;margin-top:14px"><button class="btn small" :disabled="activeChange.status === 'APPLIED' || activeChange.status === 'REJECTED'" @click="continueImpact">{{ activeChange.status === 'CANCELLED' ? '恢复并继续分析影响' : '继续分析影响' }}</button><button class="btn small" :disabled="activeChange.status === 'APPLIED' || activeChange.status === 'CANCELLED' || activeChange.status === 'REJECTED'" @click="cancelImpact">取消分析</button><button class="btn small" :disabled="!activeChange.digest || activeChange.status === 'APPLIED' || activeChange.status === 'CANCELLED' || activeChange.status === 'REJECTED' || activeChange.expandedEdges < activeChange.totalEdges" @click="rejectChange">{{ readerProposalOnly ? '拒绝建议' : '拒绝方案' }}</button><button v-if="!readerProposalOnly" class="btn primary small" :disabled="!activeChange.digest || activeChange.status === 'APPLIED' || activeChange.status === 'CANCELLED' || activeChange.status === 'REJECTED' || activeChange.expandedEdges < activeChange.totalEdges" @click="approveAndApply">{{ activeChange.type === 'RETCON' && !activeChange.plan ? '生成事实修订方案' : activeChange.type === 'RETCON' ? '确认执行事实修订' : '确认并执行' }}</button></div>
+      <p v-else class="banner warning">正式写入结果待确认；请只重新读取现有结果记录，系统不会再次提交。</p>
       <CommandFeedback :state="impactState" @confirm="store.confirmCommandResult('history-impact')" /><CommandFeedback :state="decisionState" @confirm="store.confirmCommandResult('history-decision')" /><CommandFeedback :state="applyState" @confirm="store.confirmCommandResult('history-apply')" />
       <CommandFeedback :state="retconPlanState" @confirm="store.confirmCommandResult('retcon-plan')" /><CommandFeedback :state="retconDecisionState" @confirm="store.confirmCommandResult('retcon-decision')" /><CommandFeedback :state="retconApplyState" @confirm="store.confirmCommandResult('retcon-apply')" />
     </section>
@@ -545,13 +556,14 @@ async function approveAndApply() {
       <article v-for="entry in history.entries.items" :key="`${entry.kind}:${entry.id}`" class="card pad">
         <div class="card-head">
           <div>
-            <span class="badge">{{ entry.kind === 'VERSION' ? '版本' : entry.kind === 'CHANGE_REQUEST' ? '修改请求' : '事实修订' }}</span>
-            <h3 style="margin:8px 0 4px">{{ entry.title }}</h3>
-            <p class="muted">{{ entry.summary }}</p>
+            <span class="badge">{{ historyEntryKindLabel(entry) }}</span>
+            <h3 style="margin:8px 0 4px">{{ sanitizeProductText(entry.title, '历史记录') }}</h3>
+            <p class="muted">{{ sanitizeProductText(entry.summary, '这条记录的说明暂未提供。') }}</p>
           </div>
           <span class="badge" :class="historyEntryStatusClass(entry)">{{ historyEntryStatusLabel(entry) }}</span>
         </div>
-        <div class="banner info"><div><div class="banner-title">影响范围 · {{ changeScopeLabel(entry.scope) }}</div><div class="banner-copy">{{ changeImpactLabel(entry.impact) }}</div></div></div>
+        <div v-if="entry.kind === 'AUTOPILOT'" class="banner info"><div><div class="banner-title">自动驾驶记录</div><div class="banner-copy">{{ sanitizeProductText(entry.impact, '自动驾驶只通过已有命令推进；这里记录每一步动作和停下原因。') }}</div></div></div>
+        <div v-else class="banner info"><div><div class="banner-title">影响范围 · {{ changeScopeLabel(entry.scope) }}</div><div class="banner-copy">{{ changeImpactLabel(entry.impact) }}</div></div></div>
       </article>
     </div>
 

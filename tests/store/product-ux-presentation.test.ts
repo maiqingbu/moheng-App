@@ -16,8 +16,17 @@ import {
   statusLabel,
 } from '../../src/ui/presentation/productLanguage'
 import { presentAssistantSession, sanitizeAssistantText } from '../../src/ui/presentation/assistantPresentation'
+import { phaseLabel, runStateLabel } from '../../src/ui/presentation/projectLabels'
 
 describe('Product UX 展示语义映射', () => {
+  it('maps legacy runtime phases and unknown states without showing undefined', () => {
+    expect(phaseLabel('VOLUME_PLAN_READY')).toBe('卷路线已就绪')
+    expect(phaseLabel('VOLUME_INTENT_READY')).toBe('卷方向已就绪')
+    expect(phaseLabel('UNKNOWN_PHASE')).toBe('创作推进中')
+    expect(phaseLabel(undefined)).toBe('项目准备中')
+    expect(runStateLabel('UNKNOWN_STATE')).toBe('状态待核对')
+  })
+
   it('maps H03 execution and verification receipt states without claiming rollback', () => {
     expect(repairExecutionLabel({ status: 'REPAIR_VERIFIED', postconditions: [] })).toBe('已执行并验证')
     expect(repairExecutionLabel({ status: 'REPAIR_VERIFICATION_INCOMPLETE', postconditions: [] })).toBe('已执行，验证不完整')
@@ -59,24 +68,45 @@ describe('Product UX 展示语义映射', () => {
     )
     expect(message).toContain('设定与事实')
     expect(message).toContain('依据材料')
-    expect(message).toContain('chapter:3')
-    expect(message).not.toMatch(/CONTEXT_HARD_INCOMPLETE|CANON|EVIDENCE/)
+    expect(message).toContain('第 3 章')
+    expect(message).not.toMatch(/chapter:3|CONTEXT_HARD_INCOMPLETE|CANON|EVIDENCE/)
 
     const unavailable = productErrorMessage(
       'CONTEXT_SOURCE_UNAVAILABLE|source=KNOWLEDGE|scope=VOLUME:volume:2',
     )
     expect(unavailable).toContain('人物认知')
-    expect(unavailable).toContain('volume:2')
+    expect(unavailable).toContain('第 2 卷')
+    expect(unavailable).not.toMatch(/volume:2/)
   })
 
-  it('shows measured aggregate HARD usage and limit without exposing the protocol payload', () => {
-    const message = productErrorMessage(
-      'CONTEXT_HARD_BUDGET_EXCEEDED|usedTokens=1530|limitTokens=1024|serializedBytes=4590|limitBytes=8192|scope=CHAPTER:chapter:3',
-    )
-    expect(message).toContain('1530')
-    expect(message).toContain('1024')
-    expect(message).toContain('chapter:3')
-    expect(message).not.toMatch(/CONTEXT_HARD_BUDGET_EXCEEDED|usedTokens|serializedBytes|CHAPTER/)
+  it('keeps aggregate HARD token and byte numbers behind advanced mode while giving authors a clear normal message', () => {
+    const raw = 'CONTEXT_HARD_BUDGET_EXCEEDED|usedTokens=1530|limitTokens=1024|serializedBytes=4590|limitBytes=8192|scope=CHAPTER:chapter:3'
+    const message = productErrorMessage(raw)
+    expect(message).toContain('第 3 章')
+    expect(message).toContain('超过硬性上限')
+    expect(message).toContain('重新生成章纲')
+    expect(message).not.toMatch(/1530|1024|token|字节|chapter:3|CONTEXT_HARD_BUDGET_EXCEEDED|usedTokens|serializedBytes|CHAPTER/)
+    const advanced = productErrorMessage(raw, '', { advanced: true })
+    expect(advanced).toContain('1530')
+    expect(advanced).toContain('1024')
+    expect(advanced).toContain('chapter:3')
+    expect(advanced).not.toMatch(/CONTEXT_HARD_BUDGET_EXCEEDED|usedTokens|serializedBytes/)
+  })
+
+  it('maps common entry, volume, export, completion and settings failures to actionable author copy', () => {
+    const codes = [
+      'B11_MARKET_SOURCE_REQUIRED', 'B11_OPENING_NOT_READY', 'B11_OPENING_APPROVAL_REQUIRED',
+      'B11_MARKET_OPPORTUNITY_NOT_FOUND', 'B09_VOLUME_SCOPE_REQUIRED', 'VOLUME_NOT_FOUND',
+      'REPLAN_REASON_REQUIRED', 'VOLUME_CLOSE_REASON_REQUIRED', 'NEXT_VOLUME_TITLE_REQUIRED',
+      'EXPORT_VERSION_EMPTY', 'EXPORT_VOLUME_ID_INVALID', 'SIGNING_EVALUATION_STALE',
+      'B14_ALREADY_COMPLETED', 'B14_COMPLETION_NOT_READY', 'P01_SECRET_STORE',
+    ]
+    for (const code of codes) {
+      const message = productErrorMessage(code)
+      expect(message).not.toBe('操作未完成，请刷新当前作品后重试。')
+      expect(message).toMatch(/[\u4e00-\u9fff]/)
+      expect(message).not.toContain(code)
+    }
   })
 
   it('parses versioned HARD budget source sizes for manual scope adjustment', () => {
@@ -107,7 +137,9 @@ describe('Product UX 展示语义映射', () => {
       budgetPolicyVersion: 'b06-hard-budget.r2',
       sourceSizes: [{ kind: 'TASK', selectionRef: 'task:current', adjustable: true }],
     })
-    expect(commandMessage({ status: 'failed', message: failure.message })).toContain('手动重新编译')
+    const message = commandMessage({ status: 'failed', message: failure.message })
+    expect(message).toContain('重新生成章纲')
+    expect(message).not.toMatch(/4200|4096|token|chapter:3/)
   })
 
   it('blocks every dynamic internal engineering token while preserving a caller fallback', () => {
@@ -141,6 +173,18 @@ describe('Product UX 展示语义映射', () => {
       expect(sanitizeProductText(input, fallback), input).toBe(fallback)
       expect(productErrorMessage(input, fallback), input).toBe(fallback)
     }
+  })
+
+  it('treats camelCase field names and backend codes as internal tokens while mapping known codes to Chinese', () => {
+    expect(containsInternalProductToken('当前 payloadJson 为异常值。')).toBe(true)
+    expect(containsInternalProductToken('当前 projectRevision 为 7。')).toBe(true)
+    expect(containsInternalProductToken('B08_PRIOR_COPY_SPAN 当前不可用。')).toBe(true)
+    expect(sanitizeProductText('当前 payloadJson 为异常值。', '备用')).toBe('备用')
+    expect(sanitizeProductText('当前 projectRevision 为 7。', '备用')).toBe('备用')
+    const mapped = productErrorMessage('B08_PRIOR_COPY_SPAN 当前不可用。', '备用')
+    expect(mapped).not.toContain('B08_PRIOR_COPY_SPAN')
+    expect(mapped).not.toContain('payloadJson')
+    expect(mapped).toMatch(/[\u4e00-\u9fff]/)
   })
 
   it('keeps provider connection errors actionable without opening a generic engineering bypass', () => {

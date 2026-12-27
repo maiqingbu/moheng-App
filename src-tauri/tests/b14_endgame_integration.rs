@@ -419,6 +419,165 @@ fn b14_contract_and_completion_use_atomic_commit_receipts() {
     assert_eq!(after["projectRevision"], 2);
 }
 
+/// Code-simulated acceptance for the final stage of a three-volume book:
+/// volumes 1 and 2 are recorded as closed with their exit snapshots, the final
+/// volume is closed, the author confirms the ending, the completion commits,
+/// and a reopened KernelState reads the same completed state. No model is
+/// called; volume close and handoff commands themselves are covered by
+/// b09_h04 (`b09_three_volume_fixture_carries_boundary_state_and_rebuilds_deterministically`).
+#[test]
+fn b14_three_volume_code_simulation_reaches_completion_and_reopens() {
+    let (state, temp) = test_state();
+    {
+        let handle = state.manager.open("proj-b14", "", NOW).unwrap();
+        handle
+            .execute(
+                "INSERT INTO books(book_id,project_id,book_no,title,status,created_at,updated_at) VALUES ('book:b14:sim','proj-b14',1,'三卷模拟作品','ACTIVE',?1,?1)",
+                [NOW],
+            )
+            .unwrap();
+        for (volume_no, chapter_start, chapter_end, volume_id) in [
+            (1, 1, 30, "volume:b14:sim:1"),
+            (2, 31, 60, "volume:b14:sim:2"),
+            (3, 61, 90, "volume:b14:sim:3"),
+        ] {
+            handle
+                .execute(
+                    "INSERT INTO volumes(volume_id,project_id,book_id,volume_no,title,status,chapter_start,chapter_end,target_words,created_at,updated_at) VALUES (?1,'proj-b14','book:b14:sim',?2,?3,'CLOSED',?4,?5,90000,?6,?6)",
+                    libsql_rusqlite::params![
+                        volume_id,
+                        volume_no,
+                        format!("第{volume_no}卷"),
+                        chapter_start,
+                        chapter_end,
+                        NOW
+                    ],
+                )
+                .unwrap();
+            let volume_scope = format!(r#"{{"level":"VOLUME","volumeId":"{volume_id}"}}"#);
+            insert_committed_artifact(
+                &handle,
+                "proj-b14",
+                &format!("volume-exit:b14:sim:{volume_no}"),
+                "VolumeExitState",
+                "VOLUME",
+                &volume_scope,
+                &json!({
+                    "payloadSchema":"volume-exit-state.r1",
+                    "volumeId":volume_id,
+                    "closedAt":NOW,
+                    "stateDigest":format!("sim-digest-{volume_no}"),
+                    "remainingTaskIds":[],
+                    "unresolvedThreadRefs":[],
+                    "nextVolumeEligibility":"ELIGIBLE",
+                    "handoffEvidenceRefs":[]
+                }),
+            );
+        }
+        insert_committed_artifact(
+            &handle,
+            "proj-b14",
+            "book-plan:b14:sim",
+            "BookPlan",
+            "PROJECT",
+            r#"{"level":"PROJECT"}"#,
+            &json!({
+                "payloadSchema":"book-plan.r1",
+                "planningMaturity":"APPROVED",
+                "majorMysteryGoals":[],
+                "futureReservations":[],
+                "mustAchieve":[{"id":"book-goal","description":"三卷主线走到终局"}]
+            }),
+        );
+        handle
+            .execute(
+                "INSERT OR IGNORE INTO mystery_states(mystery_id,project_id,mystery_type,status,created_at,updated_at) VALUES ('mystery:b14:sim:resolved','proj-b14','已完成的基线谜团','RESOLVED',?1,?1)",
+                [NOW],
+            )
+            .unwrap();
+    }
+
+    let initial = query_completion_status_impl(&state, json!({"projectId":"proj-b14"})).unwrap();
+    assert_eq!(initial["status"], "NEEDS_DECISION");
+
+    let contract = execute_command_impl(
+        &state,
+        json!({
+            "type":"endgame_contract_create",
+            "projectId":"proj-b14",
+            "commandId":"b14-sim-contract",
+            "idempotencyKey":"b14-sim-contract:key",
+            "expectedRevision":0,
+            "requestedAt":NOW,
+            "payload":{"requestedEnding":{"summary":"主角在三卷后完成选择并承担终局代价。","confirmationSource":"USER_CONFIRMED","confirmedAt":NOW}}
+        }),
+    )
+    .unwrap();
+    assert_eq!(contract["finalStatus"], "committed");
+    let ready = query_completion_status_impl(&state, json!({"projectId":"proj-b14"})).unwrap();
+    assert_eq!(ready["status"], "READY");
+
+    let completion = execute_command_impl(
+        &state,
+        json!({
+            "type":"complete_book",
+            "projectId":"proj-b14",
+            "commandId":"b14-sim-complete",
+            "idempotencyKey":"b14-sim-complete:key",
+            "expectedRevision":1,
+            "requestedAt":NOW
+        }),
+    )
+    .unwrap();
+    assert_eq!(completion["finalStatus"], "committed");
+    assert_eq!(completion["receipt"]["appliedDeltaCounts"]["artifacts"], 2);
+
+    // All three volumes stay closed and the completion artifacts are on head.
+    {
+        let handle = state.manager.open("proj-b14", "", NOW).unwrap();
+        let closed: i64 = handle
+            .query_row(
+                "SELECT COUNT(*) FROM volumes WHERE project_id='proj-b14' AND status='CLOSED'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(closed, 3);
+        let heads: i64 = handle
+            .query_row(
+                "SELECT COUNT(*) FROM canonical_heads WHERE project_id='proj-b14' AND artifact_type IN ('BookExitState','BookCompletionReport','EndgameContract')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(heads, 3);
+    }
+
+    // Reopen from disk (restart simulation): same completed truth, no replay
+    // divergence, and a repeated completion call returns the original receipt.
+    drop(state);
+    let reopened = KernelState::new(AppPaths::new(temp.path()));
+    let after = query_completion_status_impl(&reopened, json!({"projectId":"proj-b14"})).unwrap();
+    assert_eq!(after["completed"], true);
+    assert_eq!(after["projectRevision"], 2);
+    let replay = execute_command_impl(
+        &reopened,
+        json!({
+            "type":"complete_book",
+            "projectId":"proj-b14",
+            "commandId":"b14-sim-complete",
+            "idempotencyKey":"b14-sim-complete:key",
+            "expectedRevision":1,
+            "requestedAt":NOW
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        replay["receipt"]["receiptId"],
+        completion["receipt"]["receiptId"]
+    );
+}
+
 #[test]
 fn b14_completion_rejects_second_command_after_book_exit_state() {
     let (state, _temp) = test_state();

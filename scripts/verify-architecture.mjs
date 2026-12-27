@@ -27,7 +27,7 @@ const manifestPath = path.join(contractRoot, 'manifests/schema-manifest.json')
 const errors = []
 
 const frozenDocuments = {
-  'docs/architecture/Narrative_Runtime_Architecture_Amendment_R1_FROZEN.md': '1207bc780fd63df5ce4dd8495432c5ec518ee2b3f56acfd8ee37ff1c8adf101b',
+  'docs/architecture/Narrative_Runtime_Architecture_Amendment_R1_FROZEN.md': 'fc42abef88629baccb611d57af16e34d2c3ce4e8e13d61f339f2f351d884b5b3',
   'docs/product/Narrative_Runtime_PRD_R1_FROZEN.md': '5cfc22ac950b799982302989695b026931b8eb2d54e1db86b0897ce37a71ab44',
   'docs/development/Narrative_Runtime_Batch_Master_Plan_R1_FROZEN.md': '71e07de16c609c381c3fe27dd75b574d1a973488792e9d910af9958fff0fa206',
 }
@@ -145,9 +145,8 @@ for (const contract of [
   if (!contracts.includes(contract)) errors.push(`缺少长篇 Query 合同：${contract}`)
 }
 for (const command of [
-  'book_plan_create', 'book_plan_revise', 'volume_plan_build', 'volume_production_start',
-  'volume_production_pause', 'volume_close', 'change_request_create',
-  'change_request_apply', 'retcon_plan_create', 'retcon_apply', 'market_pulse_refresh',
+  'book_plan_revise', 'volume_close', 'change_request_create',
+  'change_request_apply', 'retcon_plan_create', 'retcon_apply',
   'backup_create', 'integrity_check_run'
 ]) {
   if (!contracts.includes(`'${command}'`)) errors.push(`缺少冻结 Command：${command}`)
@@ -192,7 +191,8 @@ if (!exportCommands.every(command => tauriPort.includes(`'${command}'`) && comma
 }
 if (!reader.includes('store.loadExportCapability(projectId)')
   || !reader.includes('store.loadLatestExportReceipt(projectId)')
-  || !reader.includes("store.createExport(requestId, 'TXT', projectId)")
+  || !/store\.createExport\(requestId,\s*'TXT',\s*projectId(?:,[^)]*)?\)/.test(reader)
+  || !reader.includes("exportDestinationRequest")
   || !reader.includes('store.queryExportReceipt(requestId, projectId)')
   || !reader.includes('watch(() => store.currentProjectId')
   || !reader.includes('onUnmounted(')

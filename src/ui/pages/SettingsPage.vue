@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch, watchEffect } from 'vue'
+import { computed, reactive, ref, watch, watchEffect } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import CommandFeedback from '../components/CommandFeedback.vue'
@@ -17,11 +17,41 @@ const projectStore=useProjectStore()
 const libraryStore=useProjectLibraryStore()
 const isProjectSettings=computed(()=>route.meta.scope==='project')
 const section=ref('model')
-const form=reactive<SettingsProjection>({provider:'OpenAI Compatible',model:'gpt-4o-mini',endpoint:'',monthlyBudget:null,chapterBudget:null,privacyMode:'local-first',sendDraftOnly:true,exportFormat:'DOCX',platform:'番茄小说',theme:'light',providerId:'openai-compatible',modelId:'gpt-4o-mini',enabled:false,timeoutMs:120000})
+const form=reactive<SettingsProjection>({provider:'OpenAI Compatible',model:'gpt-4o-mini',endpoint:'',monthlyBudget:null,chapterBudget:null,privacyMode:'local-first',sendDraftOnly:true,exportFormat:'DOCX',platform:'番茄小说',theme:'light',providerId:'openai-compatible',modelId:'gpt-4o-mini',enabled:false,timeoutMs:120000,qualityPolicy:'strict'})
 type PricingEntry = NonNullable<SettingsProjection['modelPricing']>['entries'][number]
 const pricingEntries=ref<PricingEntry[]>([])
 const pricingVersion=ref(0)
 const apiKey=ref('')
+// Default export folder: the backend owns the resolved full path, and the
+// settings page shows it verbatim after the author has chosen one.
+const exportDirectoryInfo=ref<{defaultDirectory:string;source:'SAVED'|'SYSTEM_DEFAULT'}|null>(null)
+const exportDirectoryError=ref('')
+const exportDirectoryBusy=ref(false)
+async function loadExportDirectory(){
+  try {
+    exportDirectoryInfo.value=await projectStore.queryExportDirectory()
+    if(exportDirectoryInfo.value) form.exportDirectory=exportDirectoryInfo.value.defaultDirectory
+  } catch {
+    exportDirectoryError.value='暂时读不到默认导出位置，请稍后重试。'
+  }
+}
+async function changeExportDirectory(){
+  if(exportDirectoryBusy.value) return
+  exportDirectoryError.value=''
+  exportDirectoryBusy.value=true
+  try {
+    const picked=await projectStore.pickExportDirectory(exportDirectoryInfo.value?.defaultDirectory || undefined)
+    if(picked.cancelled || !picked.directory) return
+    const saved=await projectStore.setExportDirectory(picked.directory)
+    exportDirectoryInfo.value=saved
+    form.exportDirectory=saved.defaultDirectory
+  } catch {
+    exportDirectoryError.value='没能保存默认导出位置，请重试。'
+  } finally {
+    exportDirectoryBusy.value=false
+  }
+}
+void loadExportDirectory()
 // P4: the provider's model list for the three model fields, typed by hand
 // when the list cannot be read.
 const models=ref<string[]>([])
@@ -37,6 +67,9 @@ watch(() => form.endpoint, () => {
   modelsMessage.value=''
   modelsRequest++
 }, { flush:'sync' })
+function toggleAdvanced(event: Event) {
+  projectStore.setAdvancedMode((event.target as HTMLInputElement).checked)
+}
 function choosePreset(event:Event){
   presetId.value=(event.target as HTMLSelectElement).value
   models.value=[]
@@ -75,7 +108,11 @@ function thinkingSettings(){
 const corrections=ref<OwnerCorrection[]>([])
 const newRule=ref('')
 const ruleState=computed(()=>projectStore.commandState('writing-rule'))
-async function loadCorrections(){ corrections.value=await projectStore.loadCorrections() }
+async function loadCorrections(){
+  const projectId=projectStore.currentProjectId
+  const items=await projectStore.loadCorrections()
+  if(isProjectSettings.value && projectStore.currentProjectId===projectId) corrections.value=items
+}
 const revokeState=computed(()=>projectStore.commandState('writing-rule-revoke'))
 async function addRule(){
   if(!newRule.value.trim()) return
@@ -90,7 +127,6 @@ async function revoke(correctionId:string){
   } finally { await loadCorrections() }
 }
 
-onMounted(()=>{ if(isProjectSettings.value) { void projectStore.loadSettings(); void loadBackups(); void loadCorrections() } else void libraryStore.loadGlobalSettings() })
 watchEffect(()=>{
   if(!isProjectSettings.value && !libraryStore.globalSettings) void libraryStore.loadGlobalSettings()
   const source=isProjectSettings.value ? projectStore.settings : libraryStore.globalSettings
@@ -140,17 +176,44 @@ async function backup(){ await projectStore.runCommand('project-backup',{type:'b
 const backups=ref<BackupEntry[]>([])
 const restoreTarget=ref<BackupEntry|null>(null)
 const restoreState=computed(()=>projectStore.commandState('project-restore'))
-async function loadBackups(){ if(isProjectSettings.value) backups.value=restorableBackups((await projectStore.loadBackups()).backups) }
+async function loadBackups(){
+  const projectId=projectStore.currentProjectId
+  if(!isProjectSettings.value || !projectId) return
+  const result=await projectStore.loadBackups()
+  if(isProjectSettings.value && projectStore.currentProjectId===projectId) backups.value=restorableBackups(result.backups)
+}
+watch([isProjectSettings,()=>projectStore.currentProjectId],([enabled,projectId])=>{
+  restoreTarget.value=null
+  backups.value=[]
+  corrections.value=[]
+  if(enabled && projectId) {
+    void projectStore.loadSettings()
+    void loadBackups()
+    void loadCorrections()
+  }
+},{immediate:true})
+
 async function confirmRestore(){
   const target=restoreTarget.value
-  if(!target) return
+  const projectId=projectStore.currentProjectId
+  if(!target || !projectId) return
   restoreTarget.value=null
   const [safety,restore]=backupRestoreRequests(target)
   try {
-    await projectStore.runCommand('project-backup',safety)
-    await projectStore.runCommand('project-restore',restore)
-    if(projectStore.currentProjectId) await projectStore.openProject(projectStore.currentProjectId)
-  } finally { await loadBackups() }
+    const saved=await projectStore.runCommand('project-backup',{...safety,projectId})
+    if(saved.finalStatus!=='committed' || projectStore.currentProjectId!==projectId) return
+    const receipt=await projectStore.runCommand('project-restore',{...restore,projectId})
+    if(receipt.finalStatus==='committed' && projectStore.currentProjectId===projectId) await loadCorrections()
+  } finally {
+    if(projectStore.currentProjectId===projectId) await loadBackups()
+  }
+}
+async function confirmRestoreResult(){
+  const projectId=projectStore.currentProjectId
+  await projectStore.confirmCommandResult('project-restore')
+  if(projectStore.currentProjectId===projectId && restoreState.value.confirmation==='confirmed') {
+    await Promise.all([loadCorrections(),loadBackups()])
+  }
 }
 async function integrity(){ await projectStore.runCommand('project-integrity',{type:'integrity_check_run',payload:{mode:'quick_check'}}) }
 function applyTheme(){ document.documentElement.dataset.theme=form.theme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):form.theme }
@@ -166,7 +229,7 @@ function resetForm(){ const source=isProjectSettings.value ? projectStore.settin
     <CommandFeedback :state="saveState" />
 
     <div class="settings-layout section">
-      <aside class="settings-nav"><button :class="{active:section==='model'}" @click="scrollTo('model')">模型配置</button><button :class="{active:section==='cost'}" @click="scrollTo('cost')">成本控制</button><button v-if="isProjectSettings" :class="{active:section==='length'}" @click="scrollTo('length')">章节字数</button><button v-if="isProjectSettings" :class="{active:section==='rules'}" @click="scrollTo('rules')">写作规矩</button><button :class="{active:section==='privacy'}" @click="scrollTo('privacy')">隐私</button><button :class="{active:section==='export'}" @click="scrollTo('export')">导出</button><button v-if="isProjectSettings" :class="{active:section==='reliability'}" @click="scrollTo('reliability')">数据可靠性</button><button :class="{active:section==='platform'}" @click="scrollTo('platform')">平台偏好</button><button :class="{active:section==='appearance'}" @click="scrollTo('appearance')">外观</button></aside>
+      <aside class="settings-nav"><button :class="{active:section==='model'}" @click="scrollTo('model')">模型配置</button><button :class="{active:section==='cost'}" @click="scrollTo('cost')">成本控制</button><button v-if="isProjectSettings" :class="{active:section==='length'}" @click="scrollTo('length')">章节字数</button><button v-if="isProjectSettings" :class="{active:section==='quality'}" @click="scrollTo('quality')">质量策略</button><button v-if="isProjectSettings" :class="{active:section==='rules'}" @click="scrollTo('rules')">写作规矩</button><button :class="{active:section==='privacy'}" @click="scrollTo('privacy')">隐私</button><button :class="{active:section==='export'}" @click="scrollTo('export')">导出</button><button v-if="isProjectSettings" :class="{active:section==='reliability'}" @click="scrollTo('reliability')">数据可靠性</button><button :class="{active:section==='platform'}" @click="scrollTo('platform')">平台偏好</button><button :class="{active:section==='appearance'}" @click="scrollTo('appearance')">外观</button></aside>
 
       <main>
         <section id="setting-model" class="setting-section">
@@ -208,13 +271,13 @@ function resetForm(){ const source=isProjectSettings.value ? projectStore.settin
             <h3>预算修改记录</h3>
             <div v-for="(item,index) in form.budgetHistory.slice().reverse()" :key="`${item.commandId}:${index}`" class="task-row">
               <span>{{ item.setting === 'monthlyBudget' ? '项目总预算' : '单章预算' }} · {{ item.oldValue == null ? '未设上限' : `¥${item.oldValue}` }} → {{ item.newValue == null ? '未设上限' : `¥${item.newValue}` }}</span>
-              <time class="muted">{{ item.changedAt }}</time>
+              <time class="muted">{{ productTimeLabel(item.changedAt) }}</time>
             </div>
           </div>
           <div v-if="!isProjectSettings" class="section-subgroup" data-model-pricing>
-            <div class="card-head"><div><h3 class="card-title">模型价格表 · v{{ pricingVersion }}</h3><p class="card-subtitle">单位：元 / 百万 tokens。价格只由你维护，不从网络抓取。</p></div><button class="btn" @click="addPricingEntry">添加模型</button></div>
+            <div class="card-head"><div><h3 class="card-title">模型价格表 · {{ pricingVersion ? `第 ${pricingVersion} 版` : '尚未保存' }}</h3><p class="card-subtitle">单位：元 / 百万计费单位。价格只由你维护，不从网络抓取。</p></div><button class="btn" @click="addPricingEntry">添加模型</button></div>
             <div v-for="(entry,index) in pricingEntries" :key="`${entry.providerId}:${entry.modelId}:${index}`" class="setting-grid pricing-entry">
-              <label class="field"><span class="field-label">服务商标识</span><input v-model.trim="entry.providerId" class="input" /></label>
+              <label class="field"><span class="field-label">服务商代号</span><input v-model.trim="entry.providerId" class="input" /></label>
               <label class="field"><span class="field-label">模型名</span><input v-model.trim="entry.modelId" class="input" /></label>
               <label class="field"><span class="field-label">输入单价</span><input v-model.number="entry.inputPricePerMillionTokens" type="number" min="0" step=".01" class="input" /></label>
               <label class="field"><span class="field-label">输出单价</span><input v-model.number="entry.outputPricePerMillionTokens" type="number" min="0" step=".01" class="input" /></label>
@@ -227,7 +290,7 @@ function resetForm(){ const source=isProjectSettings.value ? projectStore.settin
             <div v-if="pricingHistory.length" class="section-subgroup" data-pricing-history>
               <h4>历史版本</h4>
               <div v-for="version in pricingHistory" :key="version.version" class="task-row">
-                <span>v{{ version.version }} · {{ version.entries.length }} 个模型</span><time class="muted">{{ version.updatedAt }}</time>
+                <span>第 {{ version.version }} 版 · {{ version.entries.length }} 个模型</span><time class="muted">{{ productTimeLabel(version.updatedAt) }}</time>
               </div>
             </div>
           </div>
@@ -238,6 +301,19 @@ function resetForm(){ const source=isProjectSettings.value ? projectStore.settin
           <ChapterLengthPicker v-model="form.chapterLengthRange" />
         </section>
 
+        <section v-if="isProjectSettings" id="setting-quality" class="setting-section" data-quality-policy-setting>
+          <div class="card-head"><div><h2 class="card-title">质量策略</h2><p class="card-subtitle">决定每一章写完后，哪些没有达标的地方只做记录、哪些会扣下这一章等你确认。</p></div></div>
+          <div class="setting-grid">
+            <label class="field"><span class="field-label">本作品的质量策略</span>
+              <select v-model="form.qualityPolicy" class="select">
+                <option value="strict">严格（默认）</option>
+                <option value="balanced">平衡</option>
+              </select>
+            </label>
+          </div>
+          <p class="help" style="margin-top:8px">两种策略都会扣下：可证伪的硬伤、已确认的连续性问题、字数或质量评分不达标、照抄前文和残篇。严格策略还会扣下：解释不通的时间线倒退、偏弱的结尾钩子。人味提示和计划落点只做记录，不单独扣章。</p>
+        </section>
+
         <section id="setting-privacy" class="setting-section">
           <div class="card-head"><div><h2 class="card-title">隐私设置</h2><p class="card-subtitle">请求内容按当前任务的正式上下文组装。</p></div></div>
           <p class="banner info" role="status">隐私模式和“仅发送草稿”选项暂不可用。</p>
@@ -246,6 +322,16 @@ function resetForm(){ const source=isProjectSettings.value ? projectStore.settin
         <section id="setting-export" class="setting-section">
           <div class="card-head"><div><h2 class="card-title">导出设置</h2><p class="card-subtitle">默认只导出已经正式提交的正文。</p></div></div>
           <label class="field"><span class="field-label">默认格式</span><select v-model="form.exportFormat" class="select"><option>DOCX</option><option>Markdown</option><option>TXT</option><option>EPUB</option></select></label>
+          <div v-if="!isProjectSettings" class="field" data-export-directory>
+            <span class="field-label">默认导出位置</span>
+            <div class="task-row">
+              <span data-export-directory-path style="white-space:normal;overflow-wrap:anywhere;font-size:13px">{{ exportDirectoryInfo?.defaultDirectory || '正在读取…' }}</span>
+              <button class="btn" :disabled="exportDirectoryBusy" @click="changeExportDirectory">{{ exportDirectoryBusy ? '正在选择…' : '更改默认导出位置…' }}</button>
+            </div>
+            <p class="muted" style="font-size:11px;margin-top:6px">每次导出都会先询问使用默认位置还是另选文件夹；第一次导出必须先确认文件夹，确认后的完整路径会显示在这里。</p>
+            <p v-if="exportDirectoryError" class="banner warning" role="alert">{{ exportDirectoryError }}</p>
+          </div>
+          <p v-else class="muted" style="font-size:12px">默认导出位置在「应用设置 → 导出」里统一查看和更改。</p>
           <div class="banner info" style="margin-top:14px"><div><div class="banner-title">发布前人工确认</div><div class="banner-copy">系统负责完成作品生产、审核与正式成稿，但不会自动发布到外部平台；真正发布前由用户最终确认。</div></div></div>
         </section>
 
@@ -260,7 +346,7 @@ function resetForm(){ const source=isProjectSettings.value ? projectStore.settin
               <button class="btn" @click="restoreTarget=item">从此备份恢复</button>
             </div>
             <p v-if="!backups.length" class="muted">还没有可用的备份。先创建一个里程碑备份。</p>
-            <CommandFeedback :state="restoreState" />
+            <CommandFeedback :state="restoreState" @confirm="confirmRestoreResult" />
           </div>
           <div class="banner info" style="margin-top:12px"><div><div class="banner-title">已包含的保障</div><div class="banner-copy">写作过程中会自动保存，意外中断后可以恢复；备份在恢复前会先检查是否完整。</div></div></div>
         </section>
@@ -273,6 +359,11 @@ function resetForm(){ const source=isProjectSettings.value ? projectStore.settin
         <section id="setting-appearance" class="setting-section">
           <div class="card-head"><div><h2 class="card-title">外观</h2><p class="card-subtitle">保持安静、编辑部式的阅读与制作体验。</p></div></div>
           <div class="segmented"><button :class="{active:form.theme==='light'}" @click="form.theme='light';applyTheme()">浅色</button><button :class="{active:form.theme==='system'}" @click="form.theme='system';applyTheme()">跟随系统</button><button :class="{active:form.theme==='dark'}" @click="form.theme='dark';applyTheme()">深色</button></div>
+        </section>
+
+        <section id="setting-advanced" class="setting-section">
+          <div class="card-head"><div><h2 class="card-title">技术详情</h2><p class="card-subtitle">仅用于排查问题时查看技术信息。日常写作不需要开启；开启后个别页面会多出核对用的技术细节。</p></div></div>
+          <label class="field"><span><input type="checkbox" :checked="projectStore.advancedMode" @change="toggleAdvanced" /> 显示技术详情</span></label>
         </section>
 
         <BaseModal :open="!!restoreTarget" title="确认从备份恢复" subtitle="恢复前会先自动备份当前状态，以便需要时再找回。" @close="restoreTarget=null">

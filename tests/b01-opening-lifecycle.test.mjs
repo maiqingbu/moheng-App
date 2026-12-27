@@ -33,7 +33,7 @@ test('B01 UI exposes authoritative progress and a runtime phase animation withou
   assert.match(production, /production\.timeline/)
   assert.doesNotMatch(opening, /:disabled=/)
   assert.match(production, /COMMIT: '正式提交'/)
-  assert.match(production, /RECONCILE: '状态回写与后续判断'/)
+  assert.doesNotMatch(production, /RECONCILE/)
   assert.match(styles, /opening-phase-pulse/)
   assert.doesNotMatch(`${opening}\n${production}`, /pointer-events\s*:\s*none/i)
   assert.doesNotMatch(`${opening}\n${production}`, /cursor\s*:\s*(?:wait|progress)/i)

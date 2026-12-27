@@ -21,3 +21,30 @@ test('B02 capability coverage has no exposed backend-only aliases', () => {
   assert.equal((production.match(/type:\s*'opening_evaluate'/g) ?? []).length, 1)
   assert.equal((production.match(/type:\s*'book_plan_revise'/g) ?? []).length, 1)
 })
+
+test('B02 every product command has a payload contract', () => {
+  const contracts = read('src/application/contracts.ts')
+  const schema = JSON.parse(read('contracts/schemas/command/command-payloads-r1.schema.json'))
+  const productCommands = contracts.match(/export type CommandType =([\s\S]*?)\n\nexport interface CommandRequest/)?.[1] ?? ''
+  const listed = [...productCommands.matchAll(/'([a-z0-9_]+)'/g)].map(match => match[1])
+  const declared = new Set(schema.properties.commandType.enum)
+  assert.deepEqual(listed.filter(command => !declared.has(command)), [])
+  assert.equal(listed.length, 67)
+  assert.equal(declared.size, 69)
+  assert.ok(declared.has('planning_finalize_book_plan'))
+  assert.ok(declared.has('signing_retry'))
+  assert.ok(declared.has('autopilot_run'))
+})
+
+test('B02 every product command has a backend handler', () => {
+  const contracts = read('src/application/contracts.ts')
+  const commands = read('src-tauri/src/commands.rs')
+  const productCommands = contracts.match(/export type CommandType =([\s\S]*?)\n\nexport interface CommandRequest/)?.[1] ?? ''
+  const listed = [...productCommands.matchAll(/'([a-z0-9_]+)'/g)].map(match => match[1])
+  const missing = listed.filter(command => !commands.includes(`"${command}"`))
+  assert.deepEqual(missing, [])
+  assert.doesNotMatch(
+    productCommands,
+    /'market_pulse_refresh'|'book_plan_create'|'volume_plan_build'|'volume_production_start'|'volume_production_pause'|'revision_request'/,
+  )
+})
