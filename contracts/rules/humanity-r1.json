@@ -1,14 +1,15 @@
 {
-  "ruleVersion": "humanity.r1",
+  "ruleVersion": "humanity.r5",
   "baseScore": 100,
   "attentionBelow": 82,
   "rewriteBelow": 62,
   "minParagraphsForStructure": 6,
   "minCharsForScore": 200,
+  "minNarrationParagraphsForStoryboard": 20,
   "limits": {
     "paragraphOpeningTopShare": 0.24,
     "sentenceLengthCvMin": 0.32,
-    "paragraphLengthCvMin": 0.20,
+    "paragraphLengthCvMin": 0.2,
     "colonPer1kMax": 3.0,
     "similePer1kMax": 1.2,
     "innerLabelPer1kMax": 2.2,
@@ -16,7 +17,16 @@
     "preciseNumberMinHits": 5,
     "templatePhraseMax": 0,
     "dialogueShareMin": 0.18,
-    "dialogueParticleMin": 2
+    "dialogueParticleMin": 2,
+    "storyboardNarrationShareMax": 0.85,
+    "storyboardNarrationAvgCharsMax": 25.0,
+    "writtenParaphraseMax": 0,
+    "shortSentenceShareMax": 0.56,
+    "sentenceOpenerTopShareMax": 0.3,
+    "fourGramRepeatShareMax": 0.06,
+    "oralDialogueParagraphShareMin": 0.4,
+    "adjacentSentenceChangeMin": 1.0,
+    "charBigramEntropyMax": 10.35
   },
   "penalties": {
     "paragraphOpeners": 14,
@@ -27,9 +37,25 @@
     "innerLabeling": 10,
     "preciseNumbers": 8,
     "templatePhrases": 15,
-    "dialogueVoice": 10
+    "dialogueVoice": 10,
+    "oralRoughnessMissing": 20,
+    "storyboardParagraphs": 12,
+    "writtenParaphrase": 10,
+    "jaggedShortSentences": 10,
+    "sentencePatternReuse": 8,
+    "phraseLoop": 8,
+    "adjacentSentenceChange": 6,
+    "bigramEntropy": 4
   },
-  "simileMarkers": ["仿佛", "似乎", "好像", "如同", "宛如", "犹如", "好似"],
+  "simileMarkers": [
+    "仿佛",
+    "似乎",
+    "好像",
+    "如同",
+    "宛如",
+    "犹如",
+    "好似"
+  ],
   "innerLabelMarkers": [
     "心想",
     "心里想",
@@ -70,7 +96,53 @@
     "紧接着",
     "与此同时"
   ],
-  "dialogueParticles": ["吧", "呢", "啊", "嘛", "呗", "咋", "啥", "甭", "嘞", "呀", "哦", "嗯"],
-  "dialogueQuoteMarkers": ["“", "「", "\""],
+  "dialogueParticles": [
+    "吧",
+    "呢",
+    "啊",
+    "嘛",
+    "呗",
+    "咋",
+    "啥",
+    "甭",
+    "嘞",
+    "呀",
+    "哦",
+    "嗯"
+  ],
+  "oralMarkers": [
+    "吧",
+    "呢",
+    "啊",
+    "嘛",
+    "呗",
+    "咋",
+    "啥",
+    "甭",
+    "嘞",
+    "呀",
+    "哦",
+    "嗯",
+    "得嘞",
+    "行吧",
+    "说白了",
+    "谁知道",
+    "反正"
+  ],
+  "writtenParaphraseMarkers": [
+    "也就是说",
+    "换句话说",
+    "这意味着",
+    "事实上",
+    "由此可见",
+    "总而言之",
+    "值得注意的是",
+    "不难看出"
+  ],
+  "dialogueQuoteMarkers": [
+    "“",
+    "「",
+    "\""
+  ],
   "precisionUnits": "秒分天年月日岁步下只个张根块枚条道层寸尺米斤回合遍声口次倍成"
 }

@@ -35,6 +35,8 @@ struct CraftGateway {
     first_confirmation_exceeds_quote_limit: bool,
     /// Every continuity check call fails.
     check_fails: bool,
+    /// RV-05: the narrative confirmation call fails after a check finding.
+    confirm_fails: bool,
     continuity_outcome_unknown: bool,
     /// Every passage rewrite call fails.
     rewrite_fails: bool,
@@ -72,6 +74,8 @@ struct CraftGateway {
     repair_grows_body: bool,
     /// Told of the repeat, the writer repeats it again; the rewrite fixes it.
     keeps_the_repeat: bool,
+    rejected_candidate_render: Option<String>,
+    revision_retry_fixture: bool,
     length_adjustments: Vec<String>,
     length_insertions: Vec<Value>,
 }
@@ -153,7 +157,21 @@ fn prose_block(chapter: usize, landmarks: bool) -> String {
         lines.insert(1, format!("林满{first}。"));
         lines.insert(2, format!("林满{second}。"));
     }
-    lines.join("\n")
+    // Keep most short paragraphs for the style card, but make every fifth
+    // paragraph carry two sentences so the fixture is not the all-storyboard
+    // shape G6 rejects.
+    let mut grouped = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if index % 5 == 4 && index + 1 < lines.len() {
+            grouped.push(format!("{}{}", lines[index], lines[index + 1]));
+            index += 2;
+        } else {
+            grouped.push(lines[index].clone());
+            index += 1;
+        }
+    }
+    grouped.join("\n")
 }
 
 /// The start of `text` holding `length` characters, line breaks not counted.
@@ -179,7 +197,8 @@ impl ProductionModelGateway for CraftGateway {
             model: "craft-fixture-model".into(),
             endpoint: "fixture://craft".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn enforces_chapter_length(&self) -> bool {
@@ -256,7 +275,10 @@ impl ProductionModelGateway for CraftGateway {
                     && input["chapterNumber"] == 2
                     && input.get("outputFeedback").is_none() =>
             {
-                json!({"body":input["recentCommittedProse"][0]["body"]})
+                // G1 no longer hands the writer the full prior chapter. A
+                // model that still returns a full committed chapter verbatim
+                // must hit the copy guard.
+                json!({"body":long_body(1).replace(TROPE_SENTENCE, "林满没吭声，转身进了面馆。")})
             }
             "RENDER_CHAPTER_CRAFT" if self.keeps_the_repeat && input["chapterNumber"] == 2 => {
                 json!({"body":format!(
@@ -279,6 +301,24 @@ impl ProductionModelGateway for CraftGateway {
                     && input.get("outputFeedback").is_none() =>
             {
                 json!({"body":format!("他拆开铁盒。林满{R69_REPEATED_PHRASE}灯忽然灭了。他{R69_REPEATED_PHRASE}窗外传来一声响。")})
+            }
+            "RENDER_CHAPTER_CRAFT" if self.rejected_candidate_render.is_some() => {
+                if input["outputFeedback"]["rejectedFor"].as_str()
+                    .is_some_and(|code| code.starts_with("B08_RENDER_LENGTH_OUT_OF_RANGE"))
+                {
+                    json!({"body":long_body(1)})
+                } else {
+                    json!({"body":self.rejected_candidate_render})
+                }
+            }
+            "RENDER_CHAPTER_CRAFT" if self.revision_retry_fixture && input["revisionDraft"].is_object() => {
+                let base = input["revisionDraft"]["previousBody"].as_str().unwrap();
+                let body = if input["outputFeedback"]["rejectedFor"] == "B08_REVISION_OLD_TEXT_RETAINED" {
+                    base.replace("老董按了第1个手印", "老董在纸边落下第1个手印")
+                } else {
+                    base.to_owned()
+                };
+                json!({"body":body})
             }
             "RENDER_CHAPTER_CRAFT" => {
                 // Each chapter's text differs: an identical body would be a
@@ -435,6 +475,9 @@ impl ProductionModelGateway for CraftGateway {
             }
             // QC-1.5: with `contradiction_always`, the sugar sentence
             // contradicts chapter 1's first detail however it is rewritten.
+            "CONFIRM_NARRATIVE_CONTINUITY" if self.confirm_fails => {
+                return Err("P01_PROVIDER_HTTP_STATUS:503".into());
+            }
             "CHECK_CONTINUITY" if self.check_fails => {
                 return Err("P01_PROVIDER_HTTP_STATUS:503".into());
             }
@@ -1026,6 +1069,52 @@ fn check_opening_expansion_does_not_add_a_copy(original_uses: usize) {
 }
 
 #[test]
+fn final_length_failure_regenerates_the_same_chapter_and_commits_on_retry() {
+    use ai_novel_production_system_core::chapter_length::character_count;
+    let duplicate = "柜门忽然往里侧轻轻一晃。";
+    let initial = counted(&long_body(1), 1788 - character_count(duplicate) as usize);
+    let body = format!("{initial}\n\n{duplicate}\n\n{duplicate}");
+    assert_eq!(character_count(&body), 1800);
+    let (_temp, state, gateway, project_id) = project_ready_to_write_with(
+        "final-range-retry",
+        CraftGateway { rejected_candidate_render: Some(body), ..CraftGateway::default() },
+    );
+    let center = query_production_center_impl(&state, json!({"projectId":project_id,"scope":"PROJECT"})).unwrap();
+    let chapter_id = center["nextChapter"]["id"].as_str().unwrap();
+    let produce = |command_id: &str, previous: Option<&str>| execute_command_impl(&state, json!({
+        "type":"production_start","commandId":command_id,"idempotencyKey":format!("{command_id}:key"),
+        "projectId":project_id,"expectedRevision":state.manager.project_revision(&project_id).unwrap(),
+        "requestedAt":NOW,"payload":{"chapterId":chapter_id,"executionMode":"OPENING_BOOTSTRAP","retryOfJobId":previous}
+    }));
+    let error = produce("final-range-retry:produce", None).unwrap_err();
+    assert_eq!(error, "B08_RENDER_LENGTH_OUT_OF_RANGE:1788:1800-2200");
+    assert!(inputs(&gateway.calls.lock().unwrap(), "AUDIT_EXTRACT").is_empty());
+    let conn = state.manager.open(&project_id, "", NOW).unwrap();
+    let job: String = conn.query_row(
+        "SELECT job_id FROM jobs WHERE chapter_id=?1 AND status='FAILED' AND current_stage='CANDIDATE'",
+        [chapter_id], |row| row.get(0),
+    ).unwrap();
+    drop(conn);
+
+    assert_eq!(produce("final-range-retry:retry", Some(&job)).unwrap()["finalStatus"], "committed");
+    let calls = gateway.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|(capability, _)| capability == "PLAN_CHAPTER_CRAFT").count(), 1);
+    assert!(calls.iter().any(|(capability, input)|
+        capability == "RENDER_CHAPTER_CRAFT" && input["outputFeedback"]["rejectedFor"] == error
+    ));
+    assert!(!inputs(&calls, "AUDIT_EXTRACT").is_empty());
+    drop(calls);
+
+    let conn = state.manager.open(&project_id, "", NOW).unwrap();
+    let (status, words): (String, i64) = conn.query_row(
+        "SELECT status,word_count FROM chapters WHERE chapter_id=?1", [chapter_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(status, "COMMITTED");
+    assert!((1800..=2420).contains(&words));
+}
+
+#[test]
 fn an_opening_retry_chain_reuses_the_plan_and_inserts_only_the_missing_prose() {
     let draft_chars = 1743;
     let draft = counted(&long_body(1), draft_chars).trim_end().to_owned();
@@ -1245,6 +1334,13 @@ fn an_r2_chapter_is_written_whole_with_bible_and_style_card_then_sized_and_edite
         )
         .unwrap();
     let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    let final_digest = ai_novel_production_system_core::hash::sha256_canonical(&json!(body)).unwrap();
+    let skill_audit = &receipt["craftSkills"]["skillAudit"];
+    assert_eq!(skill_audit["bodyDigest"], final_digest);
+    for stage in ["render", "lengthAdjustment", "rewrite"] {
+        assert_eq!(skill_audit["stages"][stage]["audit"]["bodyDigest"], final_digest);
+        assert_eq!(skill_audit["stages"][stage]["audit"]["scope"], "PROSE_PROXY_ONLY");
+    }
     let final_check = &receipt["craftSkills"]["continuity"]["finalCheck"];
     assert_eq!(
         final_check["bodyDigest"],
@@ -1371,10 +1467,15 @@ fn a_replayed_event_is_repaired_against_the_committed_previous_chapter() {
             .unwrap();
         assert!(input["recentActualEvents"].as_array().unwrap().is_empty());
         assert_eq!(input["recentCommittedProse"][0]["chapterNo"], 1);
-        assert!(input["recentCommittedProse"][0]["body"]
+        let excerpt = input["recentCommittedProse"][0]["body"]
             .as_str()
-            .unwrap()
-            .contains(COMPLETED_EVENT));
+            .unwrap();
+        assert!(excerpt.chars().count() <= 600, "G1 feeds only a closing excerpt");
+        assert_eq!(input["priorNarrativeBrief"][0]["chapterNo"], 1);
+        assert!(input["priorNarrativeBrief"][0]["chapterGoal"].is_string());
+        assert!(input["priorNarrativeBrief"][0]["lastParagraphExcerpt"]
+            .as_str()
+            .is_some());
     }
     let checks = inputs(&calls, "CHECK_CONTINUITY")
         .into_iter()
@@ -1824,7 +1925,10 @@ fn round56_a_replan_does_not_discard_valid_new_progress_when_the_last_goal_repea
 }
 
 #[test]
-fn a_review_that_only_repeats_the_suspicion_leaves_a_reminder_without_holding_the_chapter() {
+fn rv05_an_unconfirmed_suspicion_holds_for_review_instead_of_committing() {
+    // RV-05: when the confirmation reply cannot ground the suspicion, the
+    // chapter is held with the pending item instead of committing with only a
+    // reminder (the old "unproven means harmless" path).
     let (_temp, state, _gateway, project_id) = project_ready_to_write_with(
         "unsupported-review",
         CraftGateway {
@@ -1835,13 +1939,38 @@ fn a_review_that_only_repeats_the_suspicion_leaves_a_reminder_without_holding_th
         },
     );
     write_next_chapter(&state, &project_id, "unsupported-review:production:1");
-    write_next_chapter(&state, &project_id, "unsupported-review:production:2");
+    let center = query_production_center_impl(
+        &state,
+        json!({"projectId":project_id,"scope":"PROJECT","pageSize":20}),
+    )
+    .unwrap();
+    let error = execute_command_impl(
+        &state,
+        json!({
+            "type":"production_start","commandId":"unsupported-review:production:2",
+            "idempotencyKey":"unsupported-review:production:2:key","projectId":project_id,
+            "expectedRevision":state.manager.project_revision(&project_id).unwrap(),"requestedAt":NOW,
+            "payload":{
+                "chapterId":center["nextChapter"]["id"],"volumeId":center["nextChapter"]["volumeId"],
+                "executionMode":"OPENING_BOOTSTRAP","entityIds":[],"references":[],"skillsEnabled":false
+            }
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        error.starts_with("B08_NARRATIVE_REVIEW_REQUIRED"),
+        "unexpected error: {error}"
+    );
     let connection = state.manager.open(&project_id, "", NOW).unwrap();
-    let unresolved: String = connection.query_row(
-        "SELECT p.payload_json FROM canonical_heads h JOIN chapters c ON c.chapter_id=json_extract(h.scope_key,'$.chapterId') JOIN artifact_payloads p ON p.artifact_id=h.artifact_id AND p.version=h.version WHERE h.project_id=?1 AND h.artifact_type='ProductionReceipt' AND c.chapter_no=2",
-        [&project_id], |row| row.get(0),
-    ).unwrap();
-    assert!(unresolved.contains("QC1_NARRATIVE_CONTINUITY"));
+    let payload: String = connection
+        .query_row(
+            "SELECT p.payload_json FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND json_extract(p.payload_json,'$.continuityReview.unverified')=1 ORDER BY a.rowid DESC LIMIT 1",
+            [&project_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(payload.contains("连续性确认未完成"), "{payload}");
+    assert!(payload.contains("QC1_NARRATIVE_CONTINUITY"), "{payload}");
 }
 
 #[test]
@@ -1879,9 +2008,15 @@ fn round68_a_full_copy_is_regenerated_before_chapter_two_reaches_audit() {
     );
     assert_eq!(renders[1]["chapterPlan"], renders[2]["chapterPlan"]);
     let audits = inputs(&calls, "AUDIT_EXTRACT");
-    let prior = renders[1]["recentCommittedProse"][0]["body"]
-        .as_str()
-        .unwrap();
+    assert!(
+        renders[1]["recentCommittedProse"][0]["body"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= 600
+    );
+    let prior = long_body(1).replace(TROPE_SENTENCE, "林满没吭声，转身进了面馆。");
     let second_chapter_audits = audits
         .iter()
         .filter(|audit| audit["chapterId"] == renders[1]["chapterId"])
@@ -1889,7 +2024,7 @@ fn round68_a_full_copy_is_regenerated_before_chapter_two_reaches_audit() {
     assert!(!second_chapter_audits.is_empty());
     assert!(second_chapter_audits
         .iter()
-        .all(|audit| audit["body"] != prior));
+        .all(|audit| audit["body"] != prior.as_str()));
 }
 
 #[test]
@@ -2399,8 +2534,10 @@ fn a_place_s_following_text_is_not_memory_after_one_chapter() {
 }
 
 #[test]
-fn qc1_a_failed_continuity_check_never_stops_the_chapter() {
-    // The check only advises: its failure is recorded, the chapter commits.
+fn rv05_a_failed_continuity_check_holds_the_chapter_for_review() {
+    // RV-05: a non-budget failure of the continuity check no longer lets the
+    // chapter commit as if nothing were found; the draft is held with the
+    // pending review payload.
     let (_temp, state, _gateway, project_id) = project_ready_to_write_with(
         "qcfail",
         CraftGateway {
@@ -2408,17 +2545,82 @@ fn qc1_a_failed_continuity_check_never_stops_the_chapter() {
             ..CraftGateway::default()
         },
     );
-    write_next_chapter(&state, &project_id, "qcfail:production:1");
-    write_next_chapter(&state, &project_id, "qcfail:production:2");
+    let center = query_production_center_impl(
+        &state,
+        json!({"projectId":project_id,"scope":"PROJECT","pageSize":20}),
+    )
+    .unwrap();
+    let error = execute_command_impl(
+        &state,
+        json!({
+            "type":"production_start","commandId":"qcfail:production:1",
+            "idempotencyKey":"qcfail:production:1:key","projectId":project_id,
+            "expectedRevision":state.manager.project_revision(&project_id).unwrap(),"requestedAt":NOW,
+            "payload":{
+                "chapterId":center["nextChapter"]["id"],"volumeId":center["nextChapter"]["volumeId"],
+                "executionMode":"OPENING_BOOTSTRAP","entityIds":[],"references":[],"skillsEnabled":false
+            }
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        error.starts_with("B08_NARRATIVE_REVIEW_REQUIRED"),
+        "unexpected error: {error}"
+    );
     let connection = state.manager.open(&project_id, "", NOW).unwrap();
-    let errors: String = connection
+    let job: (String, Option<String>) = connection
         .query_row(
-            "SELECT json_extract(p.payload_json,'$.craftSkills.continuity.errors') FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.artifact_type='ProductionReceipt' AND json_array_length(json_extract(p.payload_json,'$.craftSkills.continuity.errors'))>0",
+            "SELECT status,error_code FROM jobs WHERE project_id=?1 ORDER BY rowid DESC LIMIT 1",
+            [&project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(job.0, "BLOCKED");
+    assert_eq!(job.1.as_deref(), Some("B08_NARRATIVE_REVIEW_REQUIRED"));
+    let unverified: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM artifacts a JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND json_extract(p.payload_json,'$.continuityReview.unverified')=1",
             [&project_id],
             |row| row.get(0),
         )
         .unwrap();
-    assert!(errors.contains("unavailable"), "{errors}");
+    assert_eq!(unverified, 1);
+}
+
+#[test]
+fn rv05_a_failed_narrative_confirmation_holds_the_chapter_for_review() {
+    let (_temp, state, _gateway, project_id) = project_ready_to_write_with(
+        "conffail",
+        CraftGateway {
+            repeated_event: true,
+            keep_replayed_event: AtomicBool::new(true),
+            confirm_fails: true,
+            ..CraftGateway::default()
+        },
+    );
+    write_next_chapter(&state, &project_id, "conffail:production:1");
+    let center = query_production_center_impl(
+        &state,
+        json!({"projectId":project_id,"scope":"PROJECT","pageSize":20}),
+    )
+    .unwrap();
+    let error = execute_command_impl(
+        &state,
+        json!({
+            "type":"production_start","commandId":"conffail:production:2",
+            "idempotencyKey":"conffail:production:2:key","projectId":project_id,
+            "expectedRevision":state.manager.project_revision(&project_id).unwrap(),"requestedAt":NOW,
+            "payload":{
+                "chapterId":center["nextChapter"]["id"],"volumeId":center["nextChapter"]["volumeId"],
+                "executionMode":"OPENING_BOOTSTRAP","entityIds":[],"references":[],"skillsEnabled":false
+            }
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        error.starts_with("B08_NARRATIVE_REVIEW_REQUIRED"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
@@ -2736,4 +2938,66 @@ fn wm2d_the_next_plan_carries_the_recorded_event_timeline() {
         "story order: {chapters:?}"
     );
     assert!(chapters.iter().all(|chapter| *chapter < 3));
+}
+
+#[test]
+fn rejected_revision_retries_the_original_chapter_with_feedback_and_one_commit() {
+    let (_temp, state, gateway, project_id) = project_ready_to_write_with(
+        "revision-retry-gate",
+        CraftGateway { revision_retry_fixture: true, ..CraftGateway::default() },
+    );
+    write_next_chapter(&state, &project_id, "revision-retry-gate:initial");
+    let current = || {
+        let db = state.manager.open(&project_id, "", NOW).unwrap();
+        db.query_row("SELECT chapter_id,final_artifact_id,final_version FROM chapters WHERE project_id=?1 AND chapter_no=1",
+            [&project_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).unwrap()
+    };
+    let (chapter, before, version)=current();
+    let request = json!({
+        "type":"production_start","projectId":project_id,"commandId":"revision-retry-gate:reject",
+        "idempotencyKey":"revision-retry-gate:reject:key","requestedAt":NOW,
+        "payload":{"chapterId":chapter,"revision":{"instruction":"不要沿用「老董按了第1个手印」。"}}
+    });
+    let error = execute_command_impl(&state,request).unwrap_err();
+    assert!(error.starts_with("B08_REVISION_OLD_TEXT_RETAINED"),"{error}");
+    assert_eq!(current(), (chapter.clone(), before.clone(), version));
+    let center = query_production_center_impl(&state,json!({"projectId":project_id,"scope":"PROJECT","pageSize":20})).unwrap();
+    assert_eq!(center["activeRevision"]["ofFinalRef"]["artifactId"], before);
+    let job = {
+        let db = state.manager.open(&project_id, "", NOW).unwrap();
+        db.query_row("SELECT job_id FROM jobs WHERE chapter_id=?1 AND error_code LIKE 'B08_REVISION_OLD_TEXT_RETAINED%'",
+            [&chapter],|r| r.get::<_,String>(0)).unwrap()
+    };
+    // Three jobs share one chapter budget. Exercise the explicit operator
+    // reset on the local fixture so the test measures retries, not the cap.
+    let reset = execute_command_impl(&state, json!({
+        "type":"production_reset_chapter_quota","projectId":project_id,
+        "commandId":"revision-retry-gate:quota","idempotencyKey":"revision-retry-gate:quota:key",
+        "requestedAt":NOW,"payload":{"chapterId":chapter},
+    })).unwrap();
+    assert_eq!(reset["result"]["chapterQuota"]["allowance"],16);
+    let retry = json!({
+        "type":"production_start","projectId":project_id,"commandId":"revision-retry-gate:retry",
+        "idempotencyKey":"revision-retry-gate:retry:key","requestedAt":NOW,
+        "payload":{"chapterId":chapter,"retryOfJobId":job}
+    });
+    let result=execute_command_impl(&state,retry.clone()).unwrap();
+    assert_eq!(result["finalStatus"],"committed");
+    assert_eq!(execute_command_impl(&state,retry).unwrap()["replayed"],true);
+    let (actual_chapter, after, _)=current();
+    assert_eq!(actual_chapter, chapter);
+    assert_ne!(after,before);
+    let calls=gateway.calls.lock().unwrap();
+    let retry_render=inputs(&calls,"RENDER_CHAPTER_CRAFT").into_iter()
+        .find(|input|input["outputFeedback"]["rejectedFor"]=="B08_REVISION_OLD_TEXT_RETAINED").unwrap();
+    assert_eq!(retry_render["revisionDraft"]["basedOn"]["artifactId"],before);
+    assert!(retry_render["outputFeedback"]["findings"].as_array().unwrap().iter()
+        .any(|f|f["quote"].as_str().unwrap_or_default().contains("老董按了第1个手印")));
+    let db=state.manager.open(&project_id,"",NOW).unwrap();
+    let versions:i64=db.query_row("SELECT count(*) FROM artifacts WHERE project_id=?1 AND artifact_type='FinalChapter'",
+        [&project_id],|r|r.get(0)).unwrap();
+    assert_eq!(versions,2);
+    let body:String=db.query_row("SELECT json_extract(payload_json,'$.body') FROM artifact_payloads WHERE artifact_id=?1",
+        [&after],|r|r.get(0)).unwrap();
+    assert!(!body.contains("老董按了第1个手印"));
 }

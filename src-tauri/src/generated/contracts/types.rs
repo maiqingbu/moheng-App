@@ -753,7 +753,7 @@ pub struct ProductionStartPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of_job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<serde_json::Value>,
+    pub revision: Option<ProductionStartPayloadRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_length_range: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -768,6 +768,13 @@ pub struct ProductionStartPayload {
     pub acquired_fact_ids: Option<Vec<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub satisfied_task_ids: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProductionStartPayloadRevision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_drafts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1078,6 +1085,70 @@ pub struct BackupRestorePayload {
     pub backup_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ZhuqueResultRecordPayload {
+    pub chapter_id: String,
+    pub final_chapter_ref: ZhuqueResultRecordPayloadFinalChapterRef,
+    pub body_sha256: String,
+    pub outcome: serde_json::Value,
+    pub reported_verdict: String,
+    pub evidence: String,
+    pub rates: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ZhuqueResultRecordPayloadFinalChapterRef {
+    pub artifact_id: String,
+    pub version: i64,
+    pub payload_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunAutopilotQueuePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_project_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_project_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_projects: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportSubmissionBatchPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueryWorkRunReportPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportWorkRunReportPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1707,6 +1778,7 @@ pub struct ChapterPlanR2CraftConflictSignature {
 pub struct ChapterPlanR2CraftLandmarksItem {
     pub scene: i64,
     pub action: String,
+    pub new_consequence: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

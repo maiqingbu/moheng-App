@@ -2,7 +2,7 @@ use ai_novel_production_system_core::chapter_length::ChapterLengthRange;
 use ai_novel_production_system_core::chapter_quality::{
     chapter_passes, work_acceptance, ChapterPassInputs,
 };
-use ai_novel_production_system_core::repositories::ui_projection::chapter_versions;
+use ai_novel_production_system_core::repositories::ui_projection::{chapter_version_detail, chapter_versions};
 use libsql_rusqlite::Connection;
 use serde_json::json;
 
@@ -146,4 +146,40 @@ fn chapter_version_list_contains_only_official_final_texts_with_revision_labels(
     assert_eq!(items[1]["label"], "v2");
     assert_eq!(items[1]["reason"], "REVISION");
     assert_eq!(items[1]["current"], true);
+}
+
+
+#[test]
+fn same_timestamp_versions_follow_their_revision_links_and_keep_the_previous_body() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch(
+        "CREATE TABLE artifacts(project_id TEXT,artifact_id TEXT,version INTEGER,scope_level TEXT,scope_key TEXT,artifact_type TEXT,created_at TEXT);
+         CREATE TABLE artifact_payloads(artifact_id TEXT,version INTEGER,payload_json TEXT,payload_hash TEXT);
+         CREATE TABLE canonical_heads(project_id TEXT,scope_level TEXT,scope_key TEXT,artifact_type TEXT,artifact_id TEXT,version INTEGER,payload_hash TEXT);
+         CREATE TABLE chapters(project_id TEXT,chapter_id TEXT,chapter_no INTEGER,title TEXT,status TEXT,final_artifact_id TEXT,final_version INTEGER);
+         CREATE TABLE production_events(project_id TEXT,event_type TEXT,payload_json TEXT);
+         INSERT INTO chapters VALUES('p','c1',1,'同刻修订','COMMITTED','final-a',1);",
+    ).unwrap();
+    let scope = json!({"level":"CHAPTER","chapterId":"c1"}).to_string();
+    for (id, body) in [
+        ("final-a", json!({"body":"修订正文","revision":{"basedOn":{"artifactId":"final-z","version":1}}})),
+        ("final-z", json!({"body":"原稿正文"})),
+    ] {
+        connection.execute(
+            "INSERT INTO artifacts VALUES('p',?1,1,'CHAPTER',?2,'FinalChapter','2026-12-22T00:00:00Z')",
+            [id, &scope],
+        ).unwrap();
+        connection.execute("INSERT INTO artifact_payloads VALUES(?1,1,?2,?3)", [id, &body.to_string(), &format!("hash-{id}")]).unwrap();
+    }
+    connection.execute(
+        "INSERT INTO canonical_heads VALUES('p','CHAPTER',?1,'FinalChapter','final-a',1,'hash-final-a')", [&scope],
+    ).unwrap();
+    let version_one = chapter_versions(&connection, "p", "c1", None, 1).unwrap();
+    assert_eq!(version_one["items"][0]["id"], "final-z:v1");
+    let version_two = chapter_versions(&connection, "p", "c1", version_one["nextCursor"].as_str(), 1).unwrap();
+    assert_eq!(version_two["items"][0]["id"], "final-a:v1");
+    assert_eq!(version_two["items"][0]["label"], "v2");
+    let detail = chapter_version_detail(&connection, "p", "c1", "final-a:v1").unwrap();
+    assert_eq!(detail["label"], "v2");
+    assert_eq!(detail["previous"]["body"], "原稿正文");
 }

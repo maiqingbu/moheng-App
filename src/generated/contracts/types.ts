@@ -236,7 +236,7 @@ export interface ChapterPlanR2 {
   "knowledgeBoundaries": Array<string>
   "reservationRefs": Array<string>
   "horizonPreview": Array<HorizonSlot>
-  "craft": { "bigTurn"?: string; "smallDiscovery"?: string; "protagonistWin"?: string; "device"?: { "name": string; "status": "NEW" | "ESCALATED"; "howUsed": string }; "warmth"?: string; "emotionalBeat"?: string; "situationChange": { "before": string; "after": string }; "scenes": Array<{ "place": string; "sceneType"?: string; "people": Array<{ "name": string; "wants": string; "hides": string; "whyHere": string }>; "conflict": string; "events": Array<string>; "readerQuestion": string; "estimatedCharacters"?: number }>; "newLosses"?: Array<string>; "endHook": string; "spine"?: { "goal": string; "change": string; "cost": string }; "openLoops"?: Array<{ "id": string; "question": string; "openedChapter": number; "dueChapter": number }>; "closedLoopIds"?: Array<string>; "conflictSignature"?: { "place": string; "people": Array<string>; "action": string }; "landmarks"?: Array<{ "scene": number; "action": string }> }
+  "craft": { "bigTurn"?: string; "smallDiscovery"?: string; "protagonistWin"?: string; "device"?: { "name": string; "status": "NEW" | "ESCALATED"; "howUsed": string }; "warmth"?: string; "emotionalBeat"?: string; "situationChange": { "before": string; "after": string }; "scenes": Array<{ "place": string; "sceneType"?: string; "people": Array<{ "name": string; "wants": string; "hides": string; "whyHere": string }>; "conflict": string; "events": Array<string>; "readerQuestion": string; "estimatedCharacters"?: number }>; "newLosses"?: Array<string>; "endHook": string; "spine"?: { "goal": string; "change": string; "cost": string }; "openLoops"?: Array<{ "id": string; "question": string; "openedChapter": number; "dueChapter": number }>; "closedLoopIds"?: Array<string>; "conflictSignature"?: { "place": string; "people": Array<string>; "action": string }; "landmarks"?: Array<{ "scene": number; "action": string; "newConsequence": string }> }
 }
 
 export interface StoryBibleR1 {
@@ -550,7 +550,7 @@ export interface ProductionStartPayload {
   "entityIds"?: Array<unknown> | null
   "references"?: Array<unknown> | null
   "retryOfJobId"?: string | null
-  "revision"?: {  } | null
+  "revision"?: { "sceneDrafts"?: boolean } | null
   "chapterLengthRange"?: {  } | null
   "chapterGoalHint"?: string | null
   "workerId"?: string | null
@@ -727,8 +727,42 @@ export interface BackupRestorePayload {
   "checksumSha256": string | null
 }
 
+export interface ZhuqueResultRecordPayload {
+  "chapterId": string
+  "finalChapterRef": { "artifactId": string; "version": number; "payloadHash": string }
+  "bodySha256": string
+  "outcome": "COMPLETED" | "ERROR"
+  "reportedVerdict": string
+  "evidence": string
+  "rates": unknown
+}
+
+export interface RunAutopilotQueuePayload {
+  "items"?: Array<{ "projectId": string; "priority"?: number | null; "targetChapters"?: number | null; "maxChapterAttempts"?: number | null; "autoHandoff"?: boolean | null }> | null
+  "requestedAt"?: string | null
+  "pausedProjectIds"?: Array<string> | null
+  "cancelledProjectIds"?: Array<string> | null
+  "maxProjects"?: number | null
+}
+
+export interface ExportSubmissionBatchPayload {
+  "requestId"?: string | null
+  "projectIds"?: Array<string> | null
+  "outputDir"?: string | null
+  "requestedAt"?: string | null
+}
+
+export interface QueryWorkRunReportPayload {
+  "projectId"?: string | null
+}
+
+export interface ExportWorkRunReportPayload {
+  "projectId"?: string | null
+  "outputDir"?: string | null
+}
+
 export interface CommandPayloadsR1 {
-  "commandType": "settings_save" | "global_settings_save" | "model_pricing_save" | "production_reset_chapter_quota" | "decision_submit" | "thread_responsibility_adjust" | "thread_withdraw_decide" | "gate_policy_update" | "story_directions_generate" | "pitch_regenerate" | "pitch_select" | "story_setup_save" | "story_bible_generate" | "story_bible_confirm" | "style_card_generate" | "style_card_confirm" | "style_sample_save" | "opening_ready" | "opening_start_creating" | "writing_rule_add" | "memory_correction_add" | "memory_correction_revoke" | "market_refresh" | "market_opportunity_select" | "opening_evaluate" | "autopilot_run" | "signing_retry" | "signing_confirm" | "planning_confirm_interrupted" | "planning_finalize_book_plan" | "book_plan_revise" | "planning_create_volume_intent" | "planning_create_volume_plan" | "planning_compile_chapter_plan" | "planning_prepare_next_chapter" | "chapter_revision_confirm" | "production_start" | "production_pause" | "production_resume" | "production_cancel" | "repair_plan_create" | "repair_authorize" | "repair_execute" | "change_request_create" | "impact_preflight" | "impact_expand" | "impact_resume" | "impact_cancel" | "change_request_decide" | "change_request_apply" | "retcon_plan_create" | "retcon_apply" | "dependency_summary_bootstrap" | "volume_retry_direction" | "volume_replan_route" | "volume_close" | "volume_handoff" | "endgame_contract_create" | "complete_book" | "project_create_from_idea" | "project_create_from_market" | "project_rename" | "project_archive" | "project_restore" | "project_duplicate" | "project_delete" | "integrity_check_run" | "backup_create" | "backup_restore"
+  "commandType": "settings_save" | "global_settings_save" | "model_pricing_save" | "production_reset_chapter_quota" | "decision_submit" | "thread_responsibility_adjust" | "thread_withdraw_decide" | "gate_policy_update" | "story_directions_generate" | "pitch_regenerate" | "pitch_select" | "story_setup_save" | "story_bible_generate" | "story_bible_confirm" | "style_card_generate" | "style_card_confirm" | "style_sample_save" | "opening_ready" | "opening_start_creating" | "writing_rule_add" | "memory_correction_add" | "memory_correction_revoke" | "market_refresh" | "market_opportunity_select" | "opening_evaluate" | "autopilot_run" | "signing_retry" | "signing_confirm" | "planning_confirm_interrupted" | "planning_finalize_book_plan" | "book_plan_revise" | "planning_create_volume_intent" | "planning_create_volume_plan" | "planning_compile_chapter_plan" | "planning_prepare_next_chapter" | "chapter_revision_confirm" | "zhuque_result_record" | "production_start" | "production_pause" | "production_resume" | "production_cancel" | "repair_plan_create" | "repair_authorize" | "repair_execute" | "change_request_create" | "impact_preflight" | "impact_expand" | "impact_resume" | "impact_cancel" | "change_request_decide" | "change_request_apply" | "retcon_plan_create" | "retcon_apply" | "dependency_summary_bootstrap" | "volume_retry_direction" | "volume_replan_route" | "volume_close" | "volume_handoff" | "endgame_contract_create" | "complete_book" | "project_create_from_idea" | "project_create_from_market" | "project_rename" | "project_archive" | "project_restore" | "project_duplicate" | "project_delete" | "integrity_check_run" | "backup_create" | "backup_restore" | "run_autopilot_queue" | "export_submission_batch" | "query_work_run_report" | "export_work_run_report"
   "payload": {  }
 }
 

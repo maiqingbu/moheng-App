@@ -9,11 +9,13 @@ pub mod flow;
 pub mod gateway;
 pub mod kernel;
 pub mod policy;
+pub mod queue;
 
 pub use gateway::{
     AutoPilotGateway, EVENT_ACTION, EVENT_COMPLETED, EVENT_FAILURE, EVENT_STOPPED,
 };
 pub use kernel::{query_autopilot_status_impl, run_autopilot_command_impl};
+pub use queue::run_autopilot_queue_impl;
 pub use policy::{
     classify_failure, AutoPilotOptions, FailureClassification, FAILURE_AUTHOR_DECISION,
     FAILURE_AUTO_REGENERATE, FAILURE_AUTO_REPLAN, FAILURE_AUTO_RETRY, FAILURE_BUDGET_OR_QUOTA,

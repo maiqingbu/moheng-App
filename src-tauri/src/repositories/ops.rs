@@ -2040,18 +2040,60 @@ impl ChapterHistory {
     }
 
     pub(crate) fn extend_continuation_input(&self, input: &mut serde_json::Value) {
-        const MAX_BODY_CHARS: usize = 2_500;
+        // G1 (S2-4): the writer no longer receives three full prior chapters
+        // as raw prose. The structured brief carries each chapter's contract
+        // and recorded events; recentCommittedProse keeps only the closing
+        // excerpt so continuation voice and copy detection still have a
+        // short anchor.
+        const MAX_EXCERPT_CHARS: usize = 600;
+        let ending_excerpt = |body: &str| {
+            let total = body.chars().count();
+            let start = total.saturating_sub(MAX_EXCERPT_CHARS);
+            let mut excerpt = body.chars().skip(start).collect::<String>();
+            if start > 0 {
+                if let Some(line_end) = excerpt.find('\n') {
+                    if line_end + 1 < excerpt.len() {
+                        excerpt = excerpt[line_end + 1..].to_owned();
+                    }
+                }
+            }
+            (excerpt.trim().to_owned(), start > 0)
+        };
+        let chapters = self
+            .recent
+            .iter()
+            .zip(&self.bodies)
+            .map(|(chapter, body)| {
+                let (excerpt, truncated) = ending_excerpt(body);
+                let chapter_no = chapter["chapterNo"].clone();
+                let events = self
+                    .actual_events
+                    .iter()
+                    .filter(|event| event["chapterNo"] == chapter_no)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                json!({
+                    "chapterNo":chapter_no,
+                    "chapterGoal":chapter["chapterGoal"],
+                    "chapterRole":chapter["chapterRole"],
+                    "sceneTypes":chapter["sceneTypes"],
+                    "ending":chapter["ending"],
+                    "lastParagraphExcerpt":excerpt,
+                    "truncated":truncated,
+                    "actualEvents":events,
+                })
+            })
+            .collect::<Vec<_>>();
+        input["priorNarrativeBrief"] = json!(chapters);
         input["recentActualEvents"] = json!(self.actual_events);
         input["recentCommittedProse"] = json!(self
             .recent
             .iter()
             .zip(&self.bodies)
             .map(|(chapter, body)| {
-                // The end is what the next chapter continues from.
-                let dropped = body.chars().count().saturating_sub(MAX_BODY_CHARS);
-                let excerpt = body.chars().skip(dropped).collect::<String>();
+                let (excerpt, truncated) = ending_excerpt(body);
                 json!({"chapterNo":chapter["chapterNo"],"body":excerpt,
-                       "truncated":excerpt.len() < body.len()})
+                       "truncated":truncated})
             })
             .collect::<Vec<_>>());
     }

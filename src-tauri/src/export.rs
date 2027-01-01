@@ -706,6 +706,33 @@ pub fn write_chapter_version_text(
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// S3-5: export the read-only work run report as machine-readable JSON in the
+/// exports directory (or a caller-supplied directory), using the same atomic
+/// write convention as chapter version files.
+pub fn write_work_run_report_json(
+    project_dir: &Path,
+    report: &serde_json::Value,
+    output_dir: Option<&Path>,
+) -> Result<(String, String), String> {
+    let dir = match output_dir {
+        Some(dir) => validate_output_dir(dir)?,
+        None => ensure_exports_dir(project_dir)?,
+    };
+    fs::create_dir_all(&dir).map_err(|_| "EXPORT_IO_ERROR".to_string())?;
+    let file_name = "work-run-report.json";
+    let path = dir.join(file_name);
+    let staging = dir.join("work-run-report.json.writing");
+    let mut bytes = serde_json::to_vec_pretty(report)
+        .map_err(|_| "EXPORT_SERIALIZE_FAILED".to_string())?;
+    bytes.push(b'\n');
+    fs::write(&staging, bytes).map_err(|_| "EXPORT_IO_ERROR".to_string())?;
+    if fs::rename(&staging, &path).is_err() {
+        let _ = fs::remove_file(&staging);
+        return Err("EXPORT_FINALIZE_FAILED".into());
+    }
+    Ok((file_name.to_owned(), path.to_string_lossy().into_owned()))
+}
+
 fn ensure_exports_dir(project_dir: &Path) -> Result<PathBuf, String> {
     let path = project_dir.join("exports");
     fs::create_dir_all(&path).map_err(|_| "EXPORT_IO_ERROR".to_string())?;

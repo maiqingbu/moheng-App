@@ -713,7 +713,10 @@ impl DurableJobService {
             libsql_rusqlite::params![now, project_id, job_id],
         )?;
         Self::release_lease(connection, project_id, job_id, now)?;
-        Self::set_runtime_state(connection, project_id, "PAUSED", Some("PLAN_STALE"), now)?;
+        // RV-06: PLAN_STALE is a system block, not an author pause. Keep it
+        // distinguishable so autopilot/queue can auto-recompile instead of
+        // treating the book as manually paused and removing it.
+        Self::set_runtime_state(connection, project_id, "BLOCKED", Some("PLAN_STALE"), now)?;
         Ok(())
     }
 
@@ -806,6 +809,47 @@ impl DurableJobService {
             return Err(RuntimeError::RetryJobInvalid);
         }
         Ok(())
+    }
+
+    pub(crate) fn failed_candidate_error(
+        connection: &Connection,
+        project_id: &str,
+        job_id: &str,
+    ) -> Result<Option<String>, RuntimeError> {
+        Ok(connection.query_row(
+            "SELECT (SELECT error_code FROM jobs WHERE project_id=?1 AND job_id=?2 AND status='FAILED' AND current_stage='CANDIDATE')",
+            [project_id, job_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn record_revision_event(
+        connection: &Connection,
+        project_id: &str,
+        job_id: &str,
+        event_type: &str,
+        payload: &Value,
+        now: &str,
+    ) -> Result<(), RuntimeError> {
+        connection.execute(
+            "INSERT INTO production_events(event_id,project_id,job_id,event_type,payload_json,created_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(event_id) DO NOTHING",
+            libsql_rusqlite::params![format!("event:{event_type}:{job_id}"), project_id, job_id, event_type, payload.to_string(), now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn revision_event(
+        connection: &Connection,
+        project_id: &str,
+        job_id: &str,
+        event_type: &str,
+    ) -> Result<Option<Value>, RuntimeError> {
+        let raw: Option<String> = connection.query_row(
+            "SELECT payload_json FROM production_events WHERE project_id=?1 AND job_id=?2 AND event_type=?3",
+            libsql_rusqlite::params![project_id,job_id,event_type],
+            |row| row.get(0),
+        ).optional()?;
+        raw.map(|payload| serde_json::from_str(&payload).map_err(RuntimeError::from)).transpose()
     }
 
     pub fn record_retry_lineage(
@@ -1577,6 +1621,22 @@ impl DurableModelRunner {
 
     pub fn project_budget_id(project_id: &str) -> String {
         format!("budget:project:{project_id}")
+    }
+
+    /// RV-10: actual spend already booked against the chapter's budget line,
+    /// used to fall back to the default model before a quality-mode call
+    /// would cross the configured chapter cost limit.
+    pub fn budget_actual_cost_cents(
+        connection: &Connection,
+        budget_id: &str,
+    ) -> Result<i64, RuntimeError> {
+        connection
+            .query_row(
+                "SELECT COALESCE(SUM(cost_cents), 0) FROM model_cost_ledger WHERE budget_id=?1 AND cost_type='ACTUAL'",
+                [budget_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 
     pub fn has_unknown_remote_run(
@@ -2688,6 +2748,19 @@ fn enforce_budget(
         }
     }
     Ok(())
+}
+
+pub(crate) fn exhausted_monthly_budget(
+    connection: &Connection,
+    project_id: &str,
+    now: &str,
+) -> Result<Option<(i64, i64)>, RuntimeError> {
+    let Some(limit) = project_budget_cents(connection, project_id, "monthlyBudget")? else {
+        return Ok(None);
+    };
+    let (spent, reserved) = monthly_cost_totals(connection, project_id, now)?;
+    let used = spent + reserved;
+    Ok((used >= limit).then_some((used, limit)))
 }
 
 fn project_budget_cents(

@@ -1006,7 +1006,7 @@ pub(crate) fn landmark_problems(plan: &Value) -> Vec<String> {
         .unwrap_or(&[]);
     if landmarks.is_empty() {
         return vec![structural(
-            "缺少 landmarks：每一场写一条读者能在正文里看到的具体动作（动作或结果），按场景给出 scene 和 action".to_string(),
+            "缺少 landmarks：每一场写一条新增后果（newConsequence）和读者能在正文里看到的落地动作（action），按场景给出 scene、newConsequence 和 action".to_string(),
         )];
     }
     let mut problems = Vec::new();
@@ -1014,6 +1014,7 @@ pub(crate) fn landmark_problems(plan: &Value) -> Vec<String> {
     for item in landmarks {
         let scene = item["scene"].as_i64().unwrap_or_default();
         let action = text(&item["action"]);
+        let new_consequence = text(&item["newConsequence"]);
         if scene < 1 || scene as usize > scene_count {
             problems.push(structural(format!(
                 "landmarks 里的 scene 是 {scene}，本章只有 {scene_count} 场"
@@ -1025,7 +1026,12 @@ pub(crate) fn landmark_problems(plan: &Value) -> Vec<String> {
         }
         if action.is_empty() {
             problems.push(structural(format!(
-                "第 {scene} 场的 landmark 是空的：写一条具体动作"
+                "第 {scene} 场的 landmark 缺 action：写一条读者能在纸上看到的落地动作"
+            )));
+        }
+        if new_consequence.is_empty() {
+            problems.push(structural(format!(
+                "第 {scene} 场的 landmark 缺 newConsequence：写清这一场让故事新增了什么后果"
             )));
         }
         // Owner decision 2026-12-14: length and quotation are no longer plan
@@ -1196,6 +1202,7 @@ pub fn plan_problems(plan: &Value, chapter: i64, bible: &Value, ledger: &Value) 
     // The plan shape, checked here rather than only by the contract so the
     // planner gets these back with the other problems.
     problems.extend(missing_plan_fields(plan));
+    problems.extend(crate::chapter_craft::plan_placeholder_name_problems(plan));
     // Batch 46: the chapter contract (PRODUCTION_RULES §2) derives its five
     // items from these decisions; a chapter that names no change hands the
     // writer and auditor nothing to verify.
@@ -2612,8 +2619,8 @@ mod tests {
                     {"place":"姑妈的面馆","people":[{"name":"林满"}],"events":["林满在门板上发现一张借据"]}
                 ],
                 "landmarks":[
-                    {"scene":1,"action":"把货单拍在老董面前的秤台上"},
-                    {"scene":2,"action":"揭下门板上的借据折进袖口"}
+                    {"scene":1,"action":"把货单拍在老董面前的秤台上","newConsequence":"老董被当众揭开调包"},
+                    {"scene":2,"action":"揭下门板上的借据折进袖口","newConsequence":"面馆被贴上借据，林满必须筹钱"}
                 ]
             }
         });
@@ -2623,7 +2630,7 @@ mod tests {
             "{problems:?}"
         );
         // A missing scene landmark is reported by scene number.
-        plan["craft"]["landmarks"] = json!([{"scene":1,"action":"把货单拍在老董面前的秤台上"}]);
+        plan["craft"]["landmarks"] = json!([{"scene":1,"action":"把货单拍在老董面前的秤台上","newConsequence":"老董被当众揭开调包"}]);
         let problems = plan_problems(&plan, 4, &json!({}), &json!({}));
         assert!(
             problems
@@ -2631,12 +2638,37 @@ mod tests {
                 .any(|problem| problem.contains("landmarks 缺少第 2 场")),
             "{problems:?}"
         );
+        // S2-4 G3: every scene states what permanently changes, not only the
+        // on-page action; a missing consequence is a plan-shape error.
+        plan["craft"]["landmarks"] = json!([
+            {"scene":1,"action":"把货单拍在老董面前的秤台上"},
+            {"scene":2,"action":"揭下门板上的借据折进袖口","newConsequence":"面馆被贴上借据"}
+        ]);
+        let problems = plan_problems(&plan, 4, &json!({}), &json!({}));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("newConsequence")),
+            "{problems:?}"
+        );
+        // S2-4 G7: placeholder names are rejected at plan time.
+        plan["craft"]["landmarks"] = json!([
+            {"scene":1,"action":"把货单拍在老董面前的秤台上","newConsequence":"老董被当众揭开调包"},
+            {"scene":2,"action":"揭下门板上的借据折进袖口","newConsequence":"面馆被贴上借据"}
+        ]);
+        plan["craft"]["scenes"][0]["people"] = json!([{"name":"保安甲"}]);
+        let problems = plan_problems(&plan, 4, &json!({}), &json!({}));
+        assert!(
+            problems.iter().any(|problem| problem.contains("占位人名")),
+            "{problems:?}"
+        );
+        plan["craft"]["scenes"][0]["people"] = json!([{"name":"林满"}]);
         // Owner decision 2026-12-14: a vague or script-like action is judged
         // by the model on the finished prose, not rejected by character
         // count here, so it stays a plan problem only in shape.
         plan["craft"]["landmarks"] = json!([
-            {"scene":1,"action":"他感到不对"},
-            {"scene":2,"action":"林满先把货单折好塞进内袋，再绕到后巷看清身后有没有人跟着，最后回到面馆才把借据揭下来"}
+            {"scene":1,"action":"他感到不对","newConsequence":"林满意识到货单被人动过"},
+            {"scene":2,"action":"林满先把货单折好塞进内袋，再绕到后巷看清身后有没有人跟着，最后回到面馆才把借据揭下来","newConsequence":"面馆被贴上借据，林满必须筹钱保店"}
         ]);
         let problems = plan_problems(&plan, 4, &json!({}), &json!({}));
         assert!(

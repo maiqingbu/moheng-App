@@ -143,7 +143,8 @@ impl ProductionModelGateway for B02Gateway {
             model: "b02-deterministic-model".into(),
             endpoint: "fixture://b02".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn invoke(&self, capability: &str, input: &Value) -> Result<ProductionModelResponse, String> {

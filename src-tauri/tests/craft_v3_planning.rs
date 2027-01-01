@@ -43,7 +43,8 @@ impl ProductionModelGateway for CraftGateway {
             model: "craft-fixture-model".into(),
             endpoint: "fixture://craft".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn resolve_step_profile(&self, capability: &str) -> Result<ResolvedProviderProfile, String> {
@@ -110,11 +111,15 @@ impl ProductionModelGateway for CraftGateway {
                         landmarks[0]["action"].clone(),
                         landmarks[1]["action"].clone(),
                     );
+                    let (first_change, second_change) = (
+                        landmarks[0]["newConsequence"].clone(),
+                        landmarks[1]["newConsequence"].clone(),
+                    );
                     plan["craft"]["landmarks"] = json!([
-                        {"scene":1,"action":first.clone()},
-                        {"scene":2,"action":second.clone()},
-                        {"scene":3,"action":first},
-                        {"scene":4,"action":second}
+                        {"scene":1,"action":first.clone(),"newConsequence":first_change.clone()},
+                        {"scene":2,"action":second.clone(),"newConsequence":second_change.clone()},
+                        {"scene":3,"action":first,"newConsequence":first_change},
+                        {"scene":4,"action":second,"newConsequence":second_change}
                     ]);
                 }
                 plan

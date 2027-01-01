@@ -5,6 +5,8 @@ import PageHeader from '../components/PageHeader.vue'
 import MetricCard from '../components/MetricCard.vue'
 import BaseModal from '../components/BaseModal.vue'
 import CommandFeedback from '../components/CommandFeedback.vue'
+import AutoPilotQueuePanel from '../components/AutoPilotQueuePanel.vue'
+import SubmissionBatchPanel from '../components/SubmissionBatchPanel.vue'
 import { useProjectLibraryStore } from '../stores/projectLibraryStore'
 import { blockReasonLabels, phaseLabel, projectModeLabel, runStateLabel, signingLabels } from '../presentation/projectLabels'
 import { productErrorMessage, productTimeLabel } from '../presentation/productLanguage'
@@ -146,6 +148,9 @@ async function deleteProject() {
         <MetricCard label="等待决定" :value="store.projection.totals.waitingDecision" note="需要你处理后才能继续" />
         <MetricCard label="累计成本" :value="`¥${store.projection.totals.totalCost.toFixed(2)}`" note="全部作品合计" />
       </div>
+
+      <AutoPilotQueuePanel />
+      <SubmissionBatchPanel />
 
       <section class="library-toolbar card">
         <div class="library-search"><span>⌕</span><input v-model="query" placeholder="搜索作品名称、题材或平台…" /></div>

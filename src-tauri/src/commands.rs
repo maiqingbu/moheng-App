@@ -478,12 +478,8 @@ pub fn query_project_library_impl(state: &KernelState) -> Result<Value, String> 
             runtime.progress,
             runtime.generated_revision,
         );
-        // The card badge shows this project's pending decisions (falling back to
-        // its run state), so the library total must count the same project once.
-        // The library top metric uses the same unit as each card badge:
-        // sum pending decisions, while still counting a WAITING_DECISION run
-        // that has no persisted decision row as one waiting item.
-        waiting_decision += pending_decisions.max(i64::from(run_state == "WAITING_DECISION"));
+        // Library and Jarvis count works; the card keeps the number of items.
+        waiting_decision += i64::from(row.lifecycle == "ACTIVE" && pending_decisions > 0);
         match run_state.as_str() {
             "ACTIVE" => producing += 1,
             "COMPLETED" => completed += 1,
@@ -1070,6 +1066,24 @@ pub fn query_production_center_impl(state: &KernelState, request: Value) -> Resu
             if !current.unwrap_or(false) {
                 projection["signing"]["status"] = json!("STALE");
                 projection["signing"]["verdict"] = json!("签约规则已更新，请重新评估");
+                if let Some(checklist) = projection.pointer_mut("/signing/submissionChecklist") {
+                    checklist["note"] = json!("开篇评估依据已变化，请重新评估后核对投稿清单。");
+                }
+                if let Some(platforms) = projection.pointer_mut("/signing/submissionChecklist/platforms")
+                    .and_then(Value::as_array_mut)
+                {
+                    for platform in platforms {
+                        platform["ready"] = json!(false);
+                        if let Some(items) = platform["items"].as_array_mut() {
+                            for item in items.iter_mut().filter(|item| matches!(
+                                item["id"].as_str(), Some("signing-core" | "platform-fit")
+                            )) {
+                                item["status"] = json!("PENDING");
+                                item["detail"] = json!("开篇评估依据已变化，请先重新评估。");
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1175,6 +1189,46 @@ pub fn query_volume_detail_impl(state: &KernelState, request: Value) -> Result<V
 
 pub fn query_autopilot_status_impl(state: &KernelState, request: Value) -> Result<Value, String> {
     crate::autopilot::query_autopilot_status_impl(state, request)
+}
+
+pub fn run_autopilot_queue_impl(state: &KernelState, request: Value) -> Result<Value, String> {
+    crate::autopilot::run_autopilot_queue_impl(state, &request)
+}
+
+pub fn export_submission_batch_impl(state: &KernelState, request: Value) -> Result<Value, String> {
+    crate::submission_batch::export_submission_batch_impl(state, &request)
+}
+
+pub fn query_work_run_report_impl(state: &KernelState, request: Value) -> Result<Value, String> {
+    let project_id = required_string(&request, "projectId")?;
+    state
+        .manager
+        .with_read_connection(project_id, "1970-01-01T00:00:00Z", |connection| {
+            crate::repositories::work_report::work_run_report(connection, project_id)
+                .map_err(|error| ManagerError::ProjectCommand(error.to_string()))
+        })
+        .map_err(|error| error.to_string())
+}
+
+pub fn export_work_run_report_impl(state: &KernelState, request: Value) -> Result<Value, String> {
+    let project_id = required_string(&request, "projectId")?;
+    let project_dir = state
+        .paths
+        .project_dir(project_id)
+        .map_err(|_| "EXPORT_PROJECT_NOT_FOUND".to_string())?;
+    let output_dir = optional_export_output_dir(&request)?;
+    let report = query_work_run_report_impl(state, json!({"projectId": project_id}))?;
+    let (file_name, final_path) = crate::export::write_work_run_report_json(
+        &project_dir,
+        &report,
+        output_dir.as_deref(),
+    )?;
+    Ok(json!({
+        "fileName":file_name,
+        "finalPath":final_path,
+        "schema":report["schema"],
+        "projectId":project_id,
+    }))
 }
 
 pub fn query_decisions_impl(state: &KernelState, request: Value) -> Result<Value, String> {
@@ -8367,6 +8421,9 @@ fn compile_current_chapter_plan(
         .collect::<Vec<_>>();
     let accept = |raw: Value, lenient: bool| -> Result<(Value, Vec<String>), String> {
         let mut problems = Vec::new();
+        let planner_omitted_tasks = raw.get("activeTaskRefs").and_then(Value::as_array).is_none();
+        let planner_omitted_reservations =
+            raw.get("reservationRefs").and_then(Value::as_array).is_none();
         let mut plan = crate::planning::normalize_chapter_plan_model_output(
             raw,
             &triggered_threads,
@@ -8376,13 +8433,25 @@ fn compile_current_chapter_plan(
         plan["compiledFromStateDigest"] = json!(state_digest);
         plan["contextManifestRef"] =
             serde_json::to_value(&context_ref).map_err(|error| error.to_string())?;
-        plan["activeTaskRefs"] = hard_scope["taskRefs"].clone();
-        plan["entityRefs"] = hard_scope["entityRefs"].clone();
-        plan["reservationRefs"] = hard_scope["reservationRefs"].clone();
-        plan["hardScope"] = hard_scope.clone();
-        if !explicit_scope {
+        if explicit_scope {
+            // RV-11: an explicit owner/planner scope is kept and checked as a
+            // subset of what the context authority allows.
+            crate::planning::bind_planner_scope_choices(
+                &mut plan,
+                &hard_scope,
+                planner_omitted_tasks,
+                planner_omitted_reservations,
+            )?;
+        } else {
             // Without a chosen scope the chapter works only on the tasks it
-            // can work on now; later tasks wait for their dependencies.
+            // can work on now; later tasks wait for their dependencies. The
+            // planner's reservation choices are still preserved.
+            crate::planning::bind_planner_scope_choices(
+                &mut plan,
+                &hard_scope,
+                true,
+                planner_omitted_reservations,
+            )?;
             let ready = json!(hard_scope["taskRefs"]
                 .as_array()
                 .into_iter()
@@ -10030,6 +10099,24 @@ pub fn execute_command_impl(state: &KernelState, request: Value) -> Result<Value
             requested_at,
             &digest,
         ),
+        "zhuque_result_record" => {
+            let id = project_id.ok_or_else(|| "IPC_INVALID:projectId".to_string())?;
+            let spec = project_command_spec(
+                id, id, command_id, idempotency_key, command_type, &digest,
+                expected_revision, requested_at, false,
+            );
+            let outcome = state.manager.commit_project_command(spec, |connection| {
+                crate::repositories::zhuque::record(connection, id, command_id, requested_at, &request["payload"])
+                    .map_err(ManagerError::ProjectCommand)
+            }).map_err(|error| error.to_string())?;
+            let (receipt, replayed) = match outcome {
+                ProjectCommandOutcome::Committed { receipt, .. } => (receipt, false),
+                ProjectCommandOutcome::Replayed(receipt) => (receipt, true),
+            };
+            let mut response = project_command_response(&receipt);
+            response["replayed"] = json!(replayed);
+            Ok(response)
+        }
         "production_reset_chapter_quota" => {
             let id = project_id.ok_or_else(|| "IPC_INVALID:projectId".to_string())?;
             let chapter_id = request
@@ -11123,6 +11210,47 @@ pub fn query_autopilot_status(
 }
 
 #[tauri::command]
+pub async fn run_autopilot_queue(
+    state: State<'_, KernelState>,
+    request: Value,
+) -> Result<Value, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || run_autopilot_queue_impl(&state, request))
+        .await
+        .map_err(|_| "AUTOPILOT_QUEUE_WORKER_FAILED".to_string())?
+}
+
+#[tauri::command]
+pub async fn export_submission_batch(
+    state: State<'_, KernelState>,
+    request: Value,
+) -> Result<Value, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || export_submission_batch_impl(&state, request))
+        .await
+        .map_err(|_| "SUBMISSION_BATCH_WORKER_FAILED".to_string())?
+}
+
+#[tauri::command]
+pub fn query_work_run_report(
+    state: State<'_, KernelState>,
+    request: Value,
+) -> Result<Value, String> {
+    query_work_run_report_impl(&state, request)
+}
+
+#[tauri::command]
+pub async fn export_work_run_report(
+    state: State<'_, KernelState>,
+    request: Value,
+) -> Result<Value, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || export_work_run_report_impl(&state, request))
+        .await
+        .map_err(|_| "EXPORT_WORKER_FAILED".to_string())?
+}
+
+#[tauri::command]
 pub fn query_chapter_versions(
     state: State<'_, KernelState>,
     request: Value,
@@ -11794,6 +11922,10 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool {
         query_volume_detail,
         query_decisions,
         query_autopilot_status,
+        run_autopilot_queue,
+        export_submission_batch,
+        query_work_run_report,
+        export_work_run_report,
         query_chapter_versions,
         query_chapter_version,
         export_chapter_version,

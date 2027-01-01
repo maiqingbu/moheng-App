@@ -19,7 +19,7 @@
 | 编号 | 任务 | 状态 | 代码落点 | 证据/测试与缺口 |
 | --- | --- | --- | --- | --- |
 | R2-01 | 作品库查看、筛选、搜索、章节/成本/状态摘要 | 已实现 | `ProjectLibrary.vue`、`projectLibraryStore.ts`、`commands.rs::query_project_library`、`repositories/ui_projection.rs` | 前端查询与后端投影对应；`b01_library_revision.rs` |
-| R2-02 | 顶部"等待决定"与作品卡"待决定 N"同口径 | 已实现 | `commands.rs`、`catalog/mod.rs`、`ProjectLibrary.vue` | **2026-12-22 P1-04 已解决**：顶部 `waiting_decision` 改为各作品实际 `pending_decisions` 求和（不再按项目计 1 次）；`b01_library_revision` 覆盖单项目 2 条待决定、`fx3-library-progress` 覆盖卡片 2+1=3 同口径断言 |
+| R2-02 | 顶部「等待决定」按作品计数，卡片「待决定 N」按事项计数 | 已实现 | `commands.rs::query_project_library_impl`、`ProjectLibrary.vue`、`jarvis.ts` | 2026-12-30 A14。单作品两项决定时顶部计一部，卡片显示两项；`b01_library_revision`、`fx3-library-progress`。 |
 | R2-03 | 从作者创意或市场机会创建作品，市场机会须来源可用可选 | 已实现 | `CreationLaunch.vue`、`project_entry.rs`、`market_source.rs`、`project_entry_semantic.rs` | `b_r2_04a_market.rs`、`b11_project_entry.rs`；来源不可用/过期有错误码 |
 | R2-04 | 作品重命名、归档、恢复、复制、移至回收范围；复制为独立项目/数据库，不继承运行任务 | 已实现 | `commands.rs`、`project_db/mod.rs`、`projectLibraryStore.ts` | `project_lifecycle.rs`、`project_copy.rs`、`project_hardening.rs` |
 | R2-05 | 首页按当前记录给一个下一步，列已写章节、待决定、快捷入口 | 已实现 | `ProjectOverview.vue`、`homeNextStep.ts`、`query_project_overview`、`ui_projection.rs` | 投影读取权威卷章记录；`P0-02` 记录与回归 |
@@ -210,3 +210,7 @@
 **2026-12-24 P11 JARVIS-02 补记（APP 内真实验证与修复）**：在 Tauri 桌面 APP 中通过 WebDriver 对隔离库副本执行 32 项真实操作全部通过，发现并修复 4 个缺陷（旧阶段值显示 undefined、作品概览未加载月预算、概览/作品设置页面指南与标签缺失、设置预算/健康导航意图被通用分支拦截），并补充对应测试。验证：`npm run typecheck`、`npm test` Node 406（405 通过/1 跳过/0 失败）+ Vitest 64 文件 377 项、`npm run verify`（89/81）、`npm run verify:product-ux`（Node 49 + Vitest 41）、`cargo test --lib` 691 项全部通过；原隔离数据 SHA-256 未变，副本零模型调用/费用/修订变化；P1-05 与 P2-01 状态不变。
 
 **2026-12-27 真模跨章人味/朱雀复测补记（R4-27、R9-08 回退为部分完成）**：隔离副本真模新写 3 章 + 续写 3 章共 6 章（12,069 字，COMMITTED v1，94 次调用实际 139 分）后朱雀检测：第 1 章人工 13.14%/疑似AI 86.86%（人工创作特征较弱），第 2、4、5、6 章人工 0%/疑似AI 100%，第 3 章人工 0%/疑似AI 87.02%/AI特征 12.98%（其余 5 章未发现明显的人工创作特征）；内部 humanity 规则分 77/82/82/92/92/92 判 ok 但未转化为朱雀人工特征。R4-27、R9-08 由“已完成”改回“部分完成”，待后续继续改提示词/渲染模型路由后复测；证据 [REPAIR_PLAN.md](REPAIR_PLAN.md) 2026-12-27 节与 `verification/2026-12-27-real6-zhuque.json`。全库只读审查问题 A-01~A-08 已登记在 REPAIR_PLAN（本轮未改源码）。
+
+**2026-12-30 LIVE-CH01-03（R4-27、R9-08）**。隔离作品第 1 章 v3 朱雀人工特征 0%、疑似 AI 0%、AI 特征 100%。状态继续为部分完成。已复现定向改写超出定位范围、超出字数余量和对白取样误选。最新修复待真模和朱雀复验，第 2 章未启动。
+
+**2026-12-31 独立审查整改（R4-21、R4-23、R4-26、R4-27、R9-08）**。修订默认回到完整旧稿，原章失败的实际基线与反馈可重试。分镜体与明确关键事实覆盖编辑前后，当前正式稿可以登记和读回版本绑定的朱雀结果。新实现的真模、朱雀和第 2 章保持待验，R4-27 与 R9-08 继续部分完成。

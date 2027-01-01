@@ -27,7 +27,7 @@ const manifestPath = path.join(contractRoot, 'manifests/schema-manifest.json')
 const errors = []
 
 const frozenDocuments = {
-  'docs/architecture/Narrative_Runtime_Architecture_Amendment_R1_FROZEN.md': 'fc42abef88629baccb611d57af16e34d2c3ce4e8e13d61f339f2f351d884b5b3',
+  'docs/architecture/Narrative_Runtime_Architecture_Amendment_R1_FROZEN.md': 'd3caf358cb6ae4117b95f783fc3cf0cf67e09a4831372af56d99dcb79bc44918',
   'docs/product/Narrative_Runtime_PRD_R1_FROZEN.md': '5cfc22ac950b799982302989695b026931b8eb2d54e1db86b0897ce37a71ab44',
   'docs/development/Narrative_Runtime_Batch_Master_Plan_R1_FROZEN.md': '71e07de16c609c381c3fe27dd75b574d1a973488792e9d910af9958fff0fa206',
 }

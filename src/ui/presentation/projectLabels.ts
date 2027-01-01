@@ -60,7 +60,8 @@ export const blockReasonLabels: Record<Exclude<BlockReason, null>, string> = {
   RETRY_EXHAUSTED: '自动修复次数已用尽',
   PERSISTENCE_FAILURE: '本机数据写入失败',
   UNKNOWN_REMOTE_OUTCOME: '远端请求结果未知，等待处理决定',
-  NARRATIVE_REVIEW_REQUIRED: '这一章被扣下，等你核对'
+  NARRATIVE_REVIEW_REQUIRED: '这一章被扣下，等你核对',
+  PLAN_STALE: '当前规划已过期，需要重新确认章纲'
 }
 
 // 旧作品库里还保留着分卷规划完成时的阶段值；它们不在前端新合同枚举里，

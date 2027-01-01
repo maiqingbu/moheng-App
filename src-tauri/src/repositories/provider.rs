@@ -100,6 +100,46 @@ impl ProviderSettingsRepository {
         if !thinking.is_empty() {
             result["thinking"] = Value::Object(thinking);
         }
+        if let Some(quality) = source.get("qualityMode").filter(|value| value.is_object()) {
+            let mut kept = serde_json::Map::new();
+            kept.insert(
+                "enabled".into(),
+                json!(quality
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)),
+            );
+            if let Some(model) = quality
+                .get("modelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                kept.insert("modelId".into(), json!(model));
+            }
+            if let Some(temperature) = quality
+                .get("temperature")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && (0.0..=1.5).contains(value))
+            {
+                kept.insert("temperature".into(), json!(temperature));
+            }
+            if let Some(limit) = quality
+                .get("chapterCostLimitCents")
+                .and_then(Value::as_i64)
+                .filter(|value| *value >= 0)
+            {
+                kept.insert("chapterCostLimitCents".into(), json!(limit));
+            }
+            kept.insert(
+                "fallbackToDefault".into(),
+                json!(quality
+                    .get("fallbackToDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)),
+            );
+            result["qualityMode"] = Value::Object(kept);
+        }
         // 2026-12-27 S0-B (O-01): secretStatus/capabilityStatus are derived
         // from the keychain and model configuration when queried. Persisted
         // copies went stale; never expose them from the stored projection.

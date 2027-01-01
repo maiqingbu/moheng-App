@@ -70,11 +70,55 @@ const versionTitle = computed(() => {
   const state = detail.current ? '当前正文' : '历史版本，非当前正文'
   return `第 ${detail.chapterNumber} 章 · ${displayChapterTitle(detail.chapterTitle)} · ${detail.label}（${state}）`
 })
+const zhuqueStatusLabels = {
+  PENDING: '待检测', PASS: '已通过', FAIL: '未通过', ERROR: '检测异常', STALE: '旧结果已失效',
+} as const
+const zhuqueOutcome = ref<'COMPLETED' | 'ERROR'>('COMPLETED')
+const zhuqueDigest = ref('')
+const zhuqueVerdict = ref('')
+const zhuqueEvidence = ref('')
+const zhuqueRates = ref({ human: '', suspectedAI: '', ai: '' })
+const zhuqueError = ref('')
+const zhuqueSaving = ref(false)
+
+async function recordZhuque() {
+  const detail = versionDetail.value
+  if (!detail?.current || !detail.zhuque || zhuqueSaving.value) return
+  zhuqueSaving.value = true
+  zhuqueError.value = ''
+  try {
+    const { human, suspectedAI, ai } = zhuqueRates.value
+    const rates = zhuqueOutcome.value === 'ERROR' ? null
+      : { human: Number(human), suspectedAI: Number(suspectedAI), ai: Number(ai) }
+    await store.runCommand('record-zhuque', {
+      type: 'zhuque_result_record',
+      payload: {
+        chapterId: detail.chapterId, finalChapterRef: detail.zhuque.finalChapterRef,
+        bodySha256: zhuqueDigest.value.trim().toLowerCase(), outcome: zhuqueOutcome.value,
+        reportedVerdict: zhuqueVerdict.value.trim(), evidence: zhuqueEvidence.value.trim(), rates,
+      },
+    })
+    if (versionOpen.value && versionDetail.value?.id === detail.id) {
+      await store.loadChapterVersion(detail.chapterId, detail.id)
+    }
+  } catch (error) {
+    zhuqueError.value = productErrorMessage(error, '朱雀结果未保存，请核对正文版本和报告。')
+  } finally {
+    zhuqueSaving.value = false
+  }
+}
+
 async function openVersion(version: { id: string; label: string }) {
   versionOpen.value = true
   versionLoading.value = true
   versionError.value = ''
   versionExportError.value = ''
+  zhuqueError.value = ''
+  zhuqueOutcome.value = 'COMPLETED'
+  zhuqueDigest.value = ''
+  zhuqueVerdict.value = ''
+  zhuqueEvidence.value = ''
+  zhuqueRates.value = { human: '', suspectedAI: '', ai: '' }
   versionMode.value = 'READ'
   try {
     await store.loadChapterVersion(chapterId.value, version.id)
@@ -625,6 +669,36 @@ onUnmounted(() => {
           >{{ segment.text }}</span>
         </template>
       </div>
+      <details v-if="versionDetail.zhuque" class="card pad">
+        <summary>朱雀验收 · {{ zhuqueStatusLabels[versionDetail.zhuque.status] }}</summary>
+        <p v-if="versionDetail.zhuque.evidence && versionDetail.zhuque.status !== 'STALE'">
+          {{ versionDetail.zhuque.evidence.reportedVerdict }}
+          <span v-if="versionDetail.zhuque.evidence.rates">
+            人工 {{ versionDetail.zhuque.evidence.rates.human }}%
+            · 疑似 AI {{ versionDetail.zhuque.evidence.rates.suspectedAI }}%
+            · AI 特征 {{ versionDetail.zhuque.evidence.rates.ai }}%
+          </span>
+        </p>
+        <p class="muted">当前正式稿校验码 <code class="export-path">{{ versionDetail.zhuque.bodySha256 }}</code></p>
+        <form class="zhuque-form" @submit.prevent="recordZhuque">
+          <label>送检正文校验码 <input v-model="zhuqueDigest" required maxlength="64" pattern="[a-fA-F0-9]{64}"></label>
+          <label>检测结果
+            <select v-model="zhuqueOutcome">
+              <option value="COMPLETED">有正式结果</option>
+              <option value="ERROR">检测异常</option>
+            </select>
+          </label>
+          <template v-if="zhuqueOutcome === 'COMPLETED'">
+            <label>人工特征百分比 <input v-model="zhuqueRates.human" required type="number" min="0" max="100" step="0.01"></label>
+            <label>疑似 AI 百分比 <input v-model="zhuqueRates.suspectedAI" required type="number" min="0" max="100" step="0.01"></label>
+            <label>AI 特征百分比 <input v-model="zhuqueRates.ai" required type="number" min="0" max="100" step="0.01"></label>
+          </template>
+          <label>报告判词或异常说明 <input v-model="zhuqueVerdict" required maxlength="160"></label>
+          <label>报告编号或截图位置 <input v-model="zhuqueEvidence" required maxlength="1024"></label>
+          <button class="btn" type="submit" :disabled="zhuqueSaving">{{ zhuqueSaving ? '正在登记…' : '登记朱雀结果' }}</button>
+        </form>
+        <p v-if="zhuqueError" class="banner warning" role="alert">{{ zhuqueError }}</p>
+      </details>
       <div v-if="store.chapterVersionExport" class="banner success">
         已导出：{{ store.chapterVersionExport.fileName }}
         <div class="export-path">{{ store.chapterVersionExport.finalPath }}</div>
@@ -655,6 +729,11 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.zhuque-form { display: grid; gap: 8px; margin-top: 8px; }
+.zhuque-form label { display: grid; gap: 4px; }
+.zhuque-form input, .zhuque-form select { min-width: 0; }
+.zhuque-form button { justify-self: start; }
+
 .export-progress { display: grid; gap: 7px; margin: 10px 0; font-size: 12px; }
 .export-progress progress { width: 100%; }
 .export-path { margin-top: 5px; font-size: 11px; overflow-wrap: anywhere; }

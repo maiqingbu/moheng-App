@@ -52,6 +52,24 @@ pub fn classify_failure(raw: &str) -> FailureClassification {
     let text = raw.trim();
     let upper = text.to_uppercase();
 
+    if matches!(upper.split(':').next(),
+        Some("B08_RENDER_LENGTH_OUT_OF_RANGE" | "B08_RENDER_DUPLICATE_SPAN" | "B08_PRIOR_COPY_SPAN")
+    ) {
+        return auto(
+            FAILURE_AUTO_REGENERATE,
+            "REGENERATE_CHAPTER",
+            "正文未通过字数或重复检查，自动驾驶将保留章纲并重新生成本章。",
+        );
+    }
+    if upper.starts_with("B08_REVISION_OLD_TEXT_RETAINED")
+        || upper.starts_with("B08_REVISION_KEY_FACT_MISSING")
+    {
+        return stop(
+            FAILURE_AUTHOR_DECISION,
+            "STOP_FOR_AUTHOR",
+            "本章修订未通过验收，请按原意见继续修订这一章。",
+        );
+    }
     if upper.contains("UNKNOWN_REMOTE_OUTCOME") || upper.contains("REMOTE_OUTCOME_UNKNOWN") {
         return stop(
             FAILURE_UNKNOWN_REMOTE,
@@ -105,6 +123,8 @@ pub fn classify_failure(raw: &str) -> FailureClassification {
         || upper.contains("CONTINUITY")
         || upper.contains("HELD_DRAFT")
         || upper.contains("REVIEW_DRAFT")
+        || upper.contains("TEXT_INTEGRITY")
+        || upper.contains("BODY_INTEGRITY")
     {
         return auto(
             FAILURE_AUTO_REGENERATE,
@@ -162,9 +182,11 @@ pub fn is_routine_auto_decision(decision: &Value) -> bool {
     !(title.contains("章纲")
         || title.contains("计划")
         || title.contains("连续性")
+        || title.contains("本章目标")
         || summary.contains("章纲")
         || summary.contains("计划需要")
-        || summary.contains("连续性"))
+        || summary.contains("连续性")
+        || summary.contains("本章目标"))
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +272,10 @@ mod tests {
             ("PROVIDER_TIMEOUT", FAILURE_AUTO_RETRY, false),
             ("B08_QUALITY_NOT_PASS:weak", FAILURE_AUTO_REGENERATE, false),
             ("NARRATIVE_REVIEW_REQUIRED", FAILURE_AUTO_REGENERATE, false),
+            ("B08_TEXT_INTEGRITY", FAILURE_AUTO_REGENERATE, false),
+            ("B08_RENDER_LENGTH_OUT_OF_RANGE:1788:1800-2200", FAILURE_AUTO_REGENERATE, false),
+            ("B08_RENDER_DUPLICATE_SPAN:过长重复段", FAILURE_AUTO_REGENERATE, false),
+            ("B08_BODY_INTEGRITY", FAILURE_AUTO_REGENERATE, false),
             ("PLAN_STALE", FAILURE_AUTO_REPLAN, false),
             ("SOMETHING_ELSE", FAILURE_AUTHOR_DECISION, true),
         ] {

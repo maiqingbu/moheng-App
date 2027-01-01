@@ -1,7 +1,12 @@
 import type {
   AutopilotRunInput,
   AutopilotRunReport,
+  AutopilotQueueReport,
+  AutopilotQueueRequest,
+  SubmissionBatchReport,
   AutopilotStatusProjection,
+  WorkRunReport,
+  WorkRunReportExport,
   BookHealthProjection,
   HealthSourcePage,
   CanonProjection,
@@ -158,6 +163,7 @@ export class TauriFrontendPort implements FrontendPort {
   pickExportDirectory(request?: { startDirectory?: string }) { return invokeQuery<{ cancelled: boolean; directory: string | null }>(this.ipc, 'pick_export_directory', { request }) }
   queryExportCapability(request: ProjectQueryRequest) { return invokeQuery<ExportCapabilityProjection>(this.ipc, 'query_export_capability', { request }) }
   createExport(request: { projectId: string; requestId: string; format: 'TXT'; volumeId?: string; outputDir?: string }) { return invokeQuery<ExportReceiptProjection>(this.ipc, 'create_export', { request }) }
+  exportSubmissionBatch(request: { requestId: string; projectIds: string[]; outputDir: string }) { return invokeQuery<SubmissionBatchReport>(this.ipc, 'export_submission_batch', { request }) }
   queryExportReceipt(request: { projectId: string; requestId: string }) { return invokeQuery<ExportQueryProjection>(this.ipc, 'query_export_receipt', { request }) }
   queryLatestExportReceipt(request: ProjectQueryRequest) { return invokeQuery<ExportQueryProjection>(this.ipc, 'query_latest_export_receipt', { request }) }
   queryCanon(request: ProjectQueryRequest) { return invokeQuery<CanonProjection>(this.ipc, 'query_canon', { request }) }
@@ -167,6 +173,9 @@ export class TauriFrontendPort implements FrontendPort {
   queryBookHealthFactorSources(request: ProjectQueryRequest & { factorCode: string }) { return invokeQuery<HealthSourcePage>(this.ipc, 'query_book_health_factor_sources', { request }) }
   queryHistory(request: Parameters<FrontendPort['queryHistory']>[0]) { return invokeQuery<HistoryProjection>(this.ipc, 'query_history', { request }) }
   queryAutopilotStatus(request: ProjectQueryRequest) { return invokeQuery<AutopilotStatusProjection>(this.ipc, 'query_autopilot_status', { request }) }
+  queryWorkRunReport(request: ProjectQueryRequest) { return invokeQuery<WorkRunReport>(this.ipc, 'query_work_run_report', { request }) }
+  runAutopilotQueue(request: AutopilotQueueRequest) { return invokeQuery<AutopilotQueueReport>(this.ipc, 'run_autopilot_queue', { request }) }
+  exportWorkRunReport(request: { projectId: string; outputDir?: string }) { return invokeQuery<WorkRunReportExport>(this.ipc, 'export_work_run_report', { request }) }
   runAutopilot(request: AutopilotRunInput): Promise<AutopilotRunReport> {
     const requestedAt = request.requestedAt ?? new Date().toISOString()
     const random = typeof globalThis.crypto?.randomUUID === 'function'

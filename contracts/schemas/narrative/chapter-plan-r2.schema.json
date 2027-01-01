@@ -414,11 +414,16 @@
        "action": {
         "type": "string",
         "minLength": 1
+       },
+       "newConsequence": {
+        "type": "string",
+        "minLength": 1
        }
       },
       "required": [
        "scene",
-       "action"
+       "action",
+       "newConsequence"
       ],
       "additionalProperties": false
      }

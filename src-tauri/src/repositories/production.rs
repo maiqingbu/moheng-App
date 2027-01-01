@@ -220,9 +220,29 @@ fn b02_phase_steps_with_labels(phases: &[&str], current: Option<&str>, status: &
 /// Normal chapter: 1 plan call + 6–10 production calls; 16 leaves room for one
 /// real retry. Cancellation/failure is topped up by hand instead of raising
 /// the default for every chapter. The monthly cost guard still caps spend.
+/// RV-11 (owner decision 2026-12-31): keep 16 as the hard per-chapter ceiling;
+/// the architecture's NORMAL 3 calls is a soft design target only and the
+/// existing repair/retry chain is not rewritten around it.
 pub const CHAPTER_RUN_ALLOWANCE: i64 = 16;
 
 impl ProductionRepository {
+    /// RV-06: a retry request that still points at a cancelled job starts a
+    /// fresh task instead of trying to retry the cancelled one.
+    pub(crate) fn job_status(
+        connection: &Connection,
+        project_id: &str,
+        job_id: &str,
+    ) -> Result<Option<String>, ProductionRepositoryError> {
+        connection
+            .query_row(
+                "SELECT status FROM jobs WHERE project_id=?1 AND job_id=?2",
+                libsql_rusqlite::params![project_id, job_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub(crate) fn expects_first_volume_direction(
         connection: &Connection,
         project_id: &str,
@@ -314,7 +334,10 @@ impl ProductionRepository {
             )
             .map_err(|error| ProductionRepositoryError::Narrative(error.to_string()))?;
             let changed = connection.execute(
-                "UPDATE jobs SET status='BLOCKED',current_stage='CANDIDATE',error_code=?1,updated_at=?2 WHERE project_id=?3 AND job_id=?4 AND status IN ('RUNNING','WAITING_MODEL')",
+                // RV-05: a failed continuity call can mark the job FAILED before
+                // the candidate stage decides to HOLD it; the hold still owns
+                // the final state and replaces the provider failure code.
+                "UPDATE jobs SET status='BLOCKED',current_stage='CANDIDATE',error_code=?1,updated_at=?2 WHERE project_id=?3 AND job_id=?4 AND status IN ('RUNNING','WAITING_MODEL','FAILED')",
                 libsql_rusqlite::params![NARRATIVE_REVIEW_REQUIRED, now, project_id, job_id],
             )?;
             if changed != 1 {
@@ -345,6 +368,28 @@ impl ProductionRepository {
                 Err(error)
             }
         }
+    }
+
+    /// The held candidate of a previous job ("2026-12-29 retry feedback"),
+    /// read back so the next render is told exactly which gate failed
+    /// (quality report, text integrity or body integrity) instead of
+    /// blind-regenerating the same chapter.
+    pub(crate) fn held_candidate_payload(
+        connection: &Connection,
+        project_id: &str,
+        held_job: &str,
+    ) -> Result<Option<Value>, ProductionRepositoryError> {
+        let raw: Option<String> = connection
+            .query_row(
+                "SELECT p.payload_json FROM artifacts a JOIN artifact_payloads p USING(artifact_id,version) WHERE a.project_id=?1 AND a.artifact_type='ChapterCandidate' AND a.artifact_status='CANDIDATE' AND json_extract(a.provenance_json,'$.jobId')=?2 ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1",
+                libsql_rusqlite::params![project_id, held_job],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|error| ProductionRepositoryError::Serialization(error.to_string()))
     }
 
     pub(crate) fn active_continuity_hold(
@@ -1134,16 +1179,22 @@ impl ProductionRepository {
         // A revision is started from the reading page with the author's note.
         // The note lives on the change request, so the production page can
         // retry the same revision instead of writing the next chapter.
-        let active_revision: Option<(String, String)> = match active_chapter_id.as_deref() {
-            Some(chapter_id) => connection
-                .query_row(
+        let mut active_revision = if let Some((id, _, _, _, _)) = job.as_ref() {
+            super::runtime::DurableJobService::revision_event(
+                connection, project_id, id, crate::production::REVISION_BOUND_EVENT,
+            ).map_err(|error| ProductionRepositoryError::Narrative(error.to_string()))?
+        } else {
+            None
+        };
+        if active_revision.is_none() {
+            if let Some(chapter_id) = active_chapter_id.as_deref() {
+                active_revision = connection.query_row(
                     "SELECT change_request_id,COALESCE(json_extract(impact_seed_json,'$.requestedChange.description'),'') FROM change_requests WHERE project_id=?1 AND json_extract(impact_seed_json,'$.requestedChange.source')=?2 AND json_extract(impact_seed_json,'$.requestedChange.targetChapter.chapterId')=?3 ORDER BY created_at DESC,rowid DESC LIMIT 1",
                     libsql_rusqlite::params![project_id, REVISION_CHANGE_SOURCE, chapter_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?,
-            None => None,
-        };
+                    |row| Ok(json!({"changeRequestId":row.get::<_,String>(0)?,"instruction":row.get::<_,String>(1)?})),
+                ).optional()?;
+            }
+        }
         let job_error = job
             .as_ref()
             .and_then(|(_, _, _, _, error_code)| error_code.clone());
@@ -1195,7 +1246,7 @@ impl ProductionRepository {
             "timeline":timeline,"tasks":task,"artifacts":{"items":artifact_items,"nextCursor":null,"total":artifact_items.len()},
             "signing":signing,"bookPlan":book_plan,"gatePolicy":gate_policy,"projectPhase":runtime.5,"activeWork":{"label":if job_status.as_deref()==Some("FAILED") { "FAILED" } else { &current_stage },"detail":active_detail},
             "runtimeOperation":b02_operation.as_ref().map(|(job_id,kind,phase,status,error_code)| json!({"jobId":job_id,"kind":kind,"phase":phase,"status":status,"errorCode":error_code,"active":matches!(status.as_str(),"RUNNING"|"WAITING_MODEL")})),
-            "productionStage":current_stage,"jobStatus":job_status,"jobError":job_error,"isActive":is_active,"canRetry":can_retry,"lastStage":current_stage,"activeChapterId":active_chapter_id,"activeChapterNumber":active_chapter_number,"activeChapterTitle":active_chapter_title,"activeChapterQuota":active_chapter_quota,"activeRevision":active_revision.as_ref().map(|(change_request_id,instruction)| json!({"changeRequestId":change_request_id,"instruction":instruction})),"nextChapter":next_chapter_projection,"chapterPlan":plan_projection,
+            "productionStage":current_stage,"jobStatus":job_status,"jobError":job_error,"isActive":is_active,"canRetry":can_retry,"lastStage":current_stage,"activeChapterId":active_chapter_id,"activeChapterNumber":active_chapter_number,"activeChapterTitle":active_chapter_title,"activeChapterQuota":active_chapter_quota,"activeRevision":active_revision,"nextChapter":next_chapter_projection,"chapterPlan":plan_projection,
             "triggeredContinuity":plan_projection.as_ref().and_then(|plan| plan.get("continuityActions")).cloned().unwrap_or_else(|| json!([])),
             "newResponsibilities":new_responsibilities,
             "openForeshadows":open_foreshadows,

@@ -45,8 +45,8 @@ fn plan() -> Value {
         "closedLoopIds":[],
         "conflictSignature":{"place":"江边码头","people":["林满","老董"],"action":"为少了两箱货争起来"},
         "landmarks":[
-            {"scene":1,"action":"把调包的货单拍在老董面前的船板上"},
-            {"scene":2,"action":"把借据从门板上揭下来折进袖口"}
+            {"scene":1,"action":"把调包的货单拍在老董面前的船板上","newConsequence":"老董被当众揭开调包，林满从此被彭三的人盯上"},
+            {"scene":2,"action":"把借据从门板上揭下来折进袖口","newConsequence":"姑妈的面馆被贴上借据，林满必须筹钱保店"}
         ]
     }});
     // QC-1.2: a first chapter carries its imminent threat.
@@ -201,7 +201,7 @@ fn a_walk_on_outside_the_story_bible_may_appear_and_counts_toward_the_scene() {
     // Real run 2026-10-24: twelve chapter-1 plans were rejected, seven of
     // them for a colleague, a guard or a neighbour the bible never names.
     let mut crowded = plan();
-    crowded["craft"]["scenes"][1]["people"] = json!([person("林满"), person("保安乙")]);
+    crowded["craft"]["scenes"][1]["people"] = json!([person("林满"), person("码头保安")]);
     assert!(plan_problems(&crowded, 1, &bible(), &creation_ledger(&[], &bible())).is_empty());
     let ledger = creation_ledger(&[(1, crowded["craft"].clone())], &bible());
     assert_eq!(ledger["introducedPeople"], json!(["林满", "老董"]));
@@ -920,8 +920,8 @@ fn batch31_a_relationship_chapter_passes_without_mystery_material() {
         "closedLoopIds":[],
         "conflictSignature":{"place":"巷口便利店","people":["许知遥","周叔"],"action":"为一张旧照片推来推去"},
         "landmarks":[
-            {"scene":1,"action":"把旧照片推回周叔手边"},
-            {"scene":2,"action":"把照片压进抽屉又拿出来"}
+            {"scene":1,"action":"把旧照片推回周叔手边","newConsequence":"周叔被逼着说出照片的来历"},
+            {"scene":2,"action":"把照片压进抽屉又拿出来","newConsequence":"许知遥决定当面问清母亲留下的字"}
         ]
     }});
     let problems = plan_problems(&plan, 8, &bible, &creation_ledger(&[], &bible));
@@ -957,8 +957,8 @@ fn batch31_a_cultivation_chapter_passes_without_a_mystery_case() {
         "closedLoopIds":[],
         "conflictSignature":{"place":"铁叔的剑庐","people":["顾长宁","铁叔"],"action":"为能不能在剑庐拔剑争执"},
         "landmarks":[
-            {"scene":1,"action":"握住剑柄听铁里的回声"},
-            {"scene":2,"action":"在石阶上看见剑庐方向的火光"}
+            {"scene":1,"action":"握住剑柄听铁里的回声","newConsequence":"顾长宁确认剑骨里有旧封印"},
+            {"scene":2,"action":"在石阶上看见剑庐方向的火光","newConsequence":"顾长宁和小满发现有人夜闯剑庐"}
         ]
     }});
     let problems = plan_problems(&plan, 8, &bible, &creation_ledger(&[], &bible));

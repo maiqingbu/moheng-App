@@ -156,7 +156,8 @@ impl ProductionModelGateway for BehaviorGateway {
             model: "b2-red-behavior-model".into(),
             endpoint: "fixture://b2-red-behavior".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn plans_book_direction(&self) -> bool {
@@ -2581,10 +2582,14 @@ fn vd2_uses_the_previous_volumes_completed_steps_and_official_prose() {
     let previous = &requests.last().unwrap()["previousVolume"];
     assert_eq!(previous["stages"][0]["completedInChapter"], 3);
     assert_eq!(previous["stages"][1]["completedInChapter"], Value::Null);
+    assert_eq!(previous["priorNarrativeBrief"][0]["chapterNo"], 3);
+    assert!(previous["priorNarrativeBrief"][0]["chapterGoal"].is_string());
     assert!(previous["recentCommittedProse"][0]["body"]
         .as_str()
         .unwrap()
-        .contains("决定追问账本缺页的去向"));
+        .chars()
+        .count()
+        <= 600);
 }
 
 #[test]

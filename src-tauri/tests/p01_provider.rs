@@ -1661,6 +1661,141 @@ fn craft_step_model_settings_are_saved_and_used_only_for_their_step() {
 }
 
 #[test]
+fn rv10_quality_mode_settings_are_saved_with_bounded_values_and_off_by_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(temp.path());
+    let saved = ProviderSettingsRepository::write_global(
+        &paths,
+        &json!({
+            "providerId":"fixture","provider":"OpenAI Compatible","modelId":"flash-base",
+            "endpoint":"http://127.0.0.1:1","enabled":true
+        }),
+    )
+    .unwrap();
+    // Default off: qualityMode is absent until someone opts in.
+    assert!(saved.get("qualityMode").is_none());
+    let saved = ProviderSettingsRepository::write_global(
+        &paths,
+        &json!({
+            "providerId":"fixture","provider":"OpenAI Compatible","modelId":"flash-base",
+            "endpoint":"http://127.0.0.1:1","enabled":true,
+            "qualityMode":{
+                "enabled":true,"modelId":"  quality-pro  ","temperature":0.35,
+                "chapterCostLimitCents":1200,"fallbackToDefault":false,"injected":true
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        saved["qualityMode"],
+        json!({
+            "enabled":true,"modelId":"quality-pro","temperature":0.35,
+            "chapterCostLimitCents":1200,"fallbackToDefault":false
+        })
+    );
+    let invalid = ProviderSettingsRepository::write_global(
+        &paths,
+        &json!({
+            "providerId":"fixture","provider":"OpenAI Compatible","modelId":"flash-base",
+            "endpoint":"http://127.0.0.1:1","enabled":true,
+            "qualityMode":{
+                "enabled":"yes","modelId":"   ","temperature":9,
+                "chapterCostLimitCents":-1
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        invalid["qualityMode"],
+        json!({"enabled":false,"fallbackToDefault":true})
+    );
+}
+
+#[test]
+fn rv10_quality_mode_only_alters_render_and_falls_back_to_the_base_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(temp.path());
+    let settings = |quality: serde_json::Value| {
+        json!({
+            "providerId":"fixture","provider":"OpenAI Compatible",
+            "modelId":"flash-base","renderModelId":"writer-model","auditModelId":"audit-model",
+            "endpoint":"http://127.0.0.1:1","enabled":true,
+            "qualityMode":quality
+        })
+    };
+    ProviderSettingsRepository::write_global(
+        &paths,
+        &settings(json!({
+            "enabled":true,"modelId":"quality-pro","temperature":0.35,
+            "chapterCostLimitCents":500,"fallbackToDefault":true
+        })),
+    )
+    .unwrap();
+    let gateway = ConfiguredProductionGateway::for_desktop(paths.clone());
+    let render = gateway.resolve_step_profile("RENDER_CHAPTER").unwrap();
+    assert_eq!(render.model, "quality-pro");
+    assert_eq!(render.temperature, Some(0.35));
+    let audit = gateway.resolve_step_profile("AUDIT_EXTRACT").unwrap();
+    assert_eq!(audit.model, "audit-model");
+    assert_eq!(audit.temperature, None);
+    assert_eq!(gateway.quality_chapter_cost_limit_cents(), Some(500));
+    // Below the limit the quality model stays.
+    assert!(gateway
+        .quality_budget_fallback_profile("RENDER_CHAPTER", &render, 499)
+        .is_none());
+    let budget_fallback = gateway
+        .quality_budget_fallback_profile("RENDER_CHAPTER", &render, 500)
+        .unwrap();
+    assert_eq!(budget_fallback.model, "flash-base");
+    assert_eq!(budget_fallback.temperature, None);
+    assert!(gateway
+        .quality_budget_fallback_profile("AUDIT_EXTRACT", &render, 500)
+        .is_none());
+    let failure_fallback = gateway
+        .quality_failure_fallback_profile("RENDER_CHAPTER", &render)
+        .unwrap();
+    assert_eq!(failure_fallback.model, "flash-base");
+    assert!(gateway
+        .quality_failure_fallback_profile("AUDIT_EXTRACT", &render)
+        .is_none());
+    // Turning off automatic failure fallback keeps the quality model failures
+    // visible without disabling the budget threshold.
+    ProviderSettingsRepository::write_global(
+        &paths,
+        &settings(json!({
+            "enabled":true,"modelId":"quality-pro","temperature":0.35,
+            "chapterCostLimitCents":500,"fallbackToDefault":false
+        })),
+    )
+    .unwrap();
+    let gateway = ConfiguredProductionGateway::for_desktop(paths.clone());
+    assert!(gateway
+        .quality_failure_fallback_profile("RENDER_CHAPTER", &render)
+        .is_none());
+    assert_eq!(
+        gateway
+            .quality_budget_fallback_profile("RENDER_CHAPTER", &render, 500)
+            .unwrap()
+            .model,
+        "flash-base"
+    );
+    // Off by default: the established render model and temperature are kept.
+    ProviderSettingsRepository::write_global(
+        &paths,
+        &settings(json!({"enabled":false,"modelId":"quality-pro","temperature":0.35})),
+    )
+    .unwrap();
+    let gateway = ConfiguredProductionGateway::for_desktop(paths);
+    let render = gateway.resolve_step_profile("RENDER_CHAPTER").unwrap();
+    assert_eq!(render.model, "writer-model");
+    assert_eq!(render.temperature, None);
+    assert!(gateway.quality_chapter_cost_limit_cents().is_none());
+    assert!(gateway
+        .quality_failure_fallback_profile("RENDER_CHAPTER", &render)
+        .is_none());
+}
+
+#[test]
 fn p4_each_steps_thinking_is_saved_and_goes_with_its_model() {
     let temp = tempfile::tempdir().unwrap();
     let paths = AppPaths::new(temp.path());

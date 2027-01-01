@@ -167,7 +167,7 @@ impl ProductionModelGateway for RecordingGateway {
                 "chapterGoal":"推进实际任务",
                 "activeTaskRefs":["task:actual"],
                 "continuityActions":[],
-                "requiredStateOutcomes":[{"kind":"TASK_SATISFIED","value":"task:actual"}],
+                "requiredStateOutcomes":[{"kind":"MODEL_STATED","value":"task:actual"}],
                 "forbiddenTransitions":[],
                 "knowledgeBoundaries":[],
                 "reservationRefs":[],
@@ -233,6 +233,8 @@ impl ProductionModelGateway for RecordingGateway {
 struct TaskProgressCandidateGateway;
 struct InventedTaskGateway;
 struct TaskSatisfiedGateway;
+struct RequiredTaskUnmetGateway;
+struct PromiseWithoutAuditGateway;
 
 #[derive(Default)]
 struct CountingCapabilitiesGateway {
@@ -259,7 +261,8 @@ impl ProductionModelGateway for CatalogPricingGateway {
             model: self.model("RENDER_CHAPTER"),
             endpoint: "fixture://priced-model".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn model_pricing_catalog(
@@ -330,6 +333,29 @@ impl ProductionModelGateway for TaskSatisfiedGateway {
             {
                 candidate["status"] = json!("SATISFIED");
             }
+        }
+        Ok(response)
+    }
+}
+
+impl ProductionModelGateway for RequiredTaskUnmetGateway {
+    fn invoke(&self, capability: &str, input: &Value) -> Result<ProductionModelResponse, String> {
+        let mut response = RecordingGateway.invoke(capability, input)?;
+        if capability == "PLAN_STRATEGY" {
+            response.output["requiredStateOutcomes"] =
+                json!([{"kind":"TASK_SATISFIED","value":"task:actual"}]);
+        }
+        Ok(response)
+    }
+}
+
+impl ProductionModelGateway for PromiseWithoutAuditGateway {
+    fn invoke(&self, capability: &str, input: &Value) -> Result<ProductionModelResponse, String> {
+        let mut response = RecordingGateway.invoke(capability, input)?;
+        if capability == "PLAN_STRATEGY" {
+            response.output["continuityActions"] = json!([{
+                "threadRef":"thread:promise:old","disposition":"ADVANCE"
+            }]);
         }
         Ok(response)
     }
@@ -732,6 +758,10 @@ impl TypedRepairOwner for RecheckingOwner {
 impl ProductionModelGateway for AuditVariantGateway {
     fn invoke(&self, capability: &str, input: &Value) -> Result<ProductionModelResponse, String> {
         let mut response = RecordingGateway.invoke(capability, input)?;
+        if capability == "PLAN_STRATEGY" && self.variant == "no-action" {
+            response.output["requiredStateOutcomes"] =
+                json!([{"kind":"TASK_SATISFIED","value":"task:actual"}]);
+        }
         if capability == "PLAN_STRATEGY" && self.variant == "actual-reveal-after-foreshadow" {
             response.output["reservationRefs"] = json!(["reservation:future:1"]);
             response.output["sceneExecution"] = json!([{
@@ -3636,7 +3666,7 @@ fn b08_plan_expected_satisfied_but_actual_active_keeps_reality_active() {
         1
     );
     assert_eq!(connection.query_row::<String,_,_>("SELECT json_extract(value_json,'$.status') FROM state_deltas WHERE project_id=?1 AND state_id='task:actual'", [project_id], |row| row.get(0)).unwrap(), "ACTIVE");
-    assert_eq!(connection.query_row::<String,_,_>("SELECT json_extract(p.payload_json,'$.reality[0].plannedExpected') FROM canonical_heads h JOIN artifact_payloads p ON p.artifact_id=h.artifact_id AND p.version=h.version WHERE h.project_id=?1 AND h.artifact_type='ProductionReceipt'", [project_id], |row| row.get(0)).unwrap(), "TASK_SATISFIED");
+    assert_eq!(connection.query_row::<String,_,_>("SELECT json_extract(p.payload_json,'$.reality[0].plannedExpected') FROM canonical_heads h JOIN artifact_payloads p ON p.artifact_id=h.artifact_id AND p.version=h.version WHERE h.project_id=?1 AND h.artifact_type='ProductionReceipt'", [project_id], |row| row.get(0)).unwrap(), "MODEL_STATED");
     assert_eq!(connection.query_row::<String,_,_>("SELECT json_extract(p.payload_json,'$.reality[0].actualObserved') FROM canonical_heads h JOIN artifact_payloads p ON p.artifact_id=h.artifact_id AND p.version=h.version WHERE h.project_id=?1 AND h.artifact_type='ProductionReceipt'", [project_id], |row| row.get(0)).unwrap(), "ACTIVE");
     assert_eq!(
         gateway.capabilities.lock().unwrap().as_slice(),
@@ -3683,6 +3713,8 @@ fn seed_b08_long_form_with_legacy_signing_head(state: &KernelState, project_id: 
     let legacy_payload = json!({
         "payloadSchema":"simulated-signing-receipt.legacy",
         "status":"PASS",
+        "coreStatus":"PASS",
+        "platformMatrix":[{"platformId":"FANQIE","mainstream":true,"status":"PASS","submissionWords":{"minimum":1}}],
         "verdict":"旧规则评估通过"
     });
     let connection = state.manager.open(project_id, "", NOW).unwrap();
@@ -3746,6 +3778,14 @@ fn b08_legacy_signing_head_shows_stale_and_reassessment_prompt() {
     .unwrap();
     assert_eq!(center["signing"]["status"], "STALE");
     assert_eq!(center["signing"]["verdict"], "签约规则已更新，请重新评估");
+    assert_eq!(center["signing"]["submissionChecklist"]["platforms"][0]["ready"], false);
+    let batch = ai_novel_production_system_core::commands::export_submission_batch_impl(
+        &state,
+        json!({"requestId":"legacy-signing-export","projectIds":[project_id],
+               "outputDir":temp.path().join("batch"),"requestedAt":NOW}),
+    ).unwrap();
+    assert_eq!(batch["items"][0]["status"], "EXPORTED");
+    assert_eq!(batch["items"][0]["submission"]["platforms"][0]["readyForSubmission"], false);
 }
 
 #[test]
@@ -4793,6 +4833,103 @@ fn b08_cross_volume_promise_keeps_old_evidence_and_adds_actual_evidence() {
         2
     );
     assert_eq!(connection.query_row::<i64,_,_>("SELECT COUNT(*) FROM obligation_evidence WHERE evidence_id='obligation-evidence:old'", [], |row| row.get(0)).unwrap(), 1);
+}
+
+#[test]
+fn rv11_planned_continuity_action_without_audit_disposition_blocks_the_chapter() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_id = "p-rv11-promise-missing-audit";
+    let state = KernelState::with_production_gateway(
+        AppPaths::new(temp.path()),
+        Arc::new(PromiseWithoutAuditGateway),
+    );
+    let connection = state
+        .manager
+        .create(project_id, "RV-11 promise", NOW)
+        .unwrap();
+    let chapter_id = seed_chapter_and_gate(&connection, project_id);
+    let (policy_id, policy_version): (String, i64) = connection
+        .query_row(
+            "SELECT artifact_id,version FROM artifacts WHERE project_id=?1 AND artifact_type='GatePolicy' LIMIT 1",
+            [project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    connection.execute("INSERT INTO narrative_obligations(obligation_id,project_id,scope,obligation_type,authority_level,source_artifact_id,source_version,description,prerequisites_json,lifecycle,created_at,updated_at,source_event_id,resume_condition_json) VALUES ('promise:old',?1,'BOOK','PROMISE','A',?2,?3,'旧卷承诺','[]','PROGRESSING',?4,?4,NULL,'{\"kind\":\"ENTITY_PRESENT\",\"value\":\"entity:actual:linzhou\"}')", libsql_rusqlite::params![project_id, policy_id, policy_version, NOW]).unwrap();
+    drop(connection);
+    let error = execute_command_impl(
+        &state,
+        json!({
+            "type":"production_start","commandId":"cmd:rv11:promise-missing-audit",
+            "idempotencyKey":"key:rv11:promise-missing-audit","projectId":project_id,
+            "expectedRevision":0,"requestedAt":NOW,
+            "payload":{"chapterId":chapter_id,"executionMode":"OPENING_BOOTSTRAP",
+                "entityIds":["entity:actual:linzhou"],"presentEntityIds":["entity:actual:linzhou"],
+                "references":["promise:old"]}
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "B08_THREAD_DISPOSITION_REQUIRED:thread:promise:old"
+    );
+}
+
+#[test]
+fn rv11_deterministic_required_task_outcome_blocks_when_audit_only_reports_active() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_id = "p-rv11-required-outcome";
+    let state = KernelState::with_production_gateway(
+        AppPaths::new(temp.path()),
+        Arc::new(RequiredTaskUnmetGateway),
+    );
+    let connection = state
+        .manager
+        .create(project_id, "RV-11 required outcome", NOW)
+        .unwrap();
+    let chapter_id = seed_chapter_and_gate_long_form(&connection, project_id);
+    let volume_id =
+        StableIdentityFactory::from_command(StableIdKind::Volume, "b08-volume").unwrap();
+    connection
+        .execute(
+            "UPDATE volumes SET chapter_end=4 WHERE project_id=?1 AND volume_id=?2",
+            libsql_rusqlite::params![project_id, volume_id],
+        )
+        .unwrap();
+    drop(connection);
+    execute_command_impl(
+        &state,
+        json!({
+            "type":"planning_compile_chapter_plan","commandId":"cmd:rv11:planning",
+            "idempotencyKey":"key:rv11:planning",
+            "projectId":project_id,"expectedRevision":0,"requestedAt":NOW,
+            "payload":{"chapterId":chapter_id,"scopeSelection":{"taskRefs":["task:actual"],"responsibilityRefs":[],"reservationRefs":[],"entityRefs":["entity:actual:linzhou"]}}
+        }),
+    )
+    .unwrap();
+    let connection = state
+        .manager
+        .open(project_id, "RV-11 required outcome", NOW)
+        .unwrap();
+    let production_revision = connection
+        .query_row::<i64, _, _>(
+            "SELECT revision FROM project_meta WHERE project_id=?1",
+            [project_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(connection);
+    let error = execute_command_impl(
+        &state,
+        json!({
+            "type":"production_start","commandId":"cmd:rv11:production",
+            "idempotencyKey":"key:rv11:production",
+            "projectId":project_id,"expectedRevision":production_revision,"requestedAt":NOW,
+            "payload":{"chapterId":chapter_id,"volumeId":volume_id,"executionMode":"LONG_FORM","entityIds":["entity:actual:linzhou"],"references":[],"scopeSelection":{"taskRefs":["task:actual"],"responsibilityRefs":[],"reservationRefs":[],"entityRefs":["entity:actual:linzhou"]}}
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(error, "B08_REQUIRED_OUTCOME_UNMET:task:actual:ACTIVE");
 }
 
 #[test]
@@ -8921,6 +9058,273 @@ fn owner_20261228_autopilot_real_gateway_produces_next_chapter_through_existing_
 }
 
 #[test]
+fn s3_1_autopilot_queue_advances_two_isolated_projects_and_keeps_pause_scoped() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = KernelState::with_production_gateway(
+        AppPaths::new(temp.path()),
+        Arc::new(RecordingGateway),
+    );
+    for project_id in ["p-queue-a", "p-queue-b"] {
+        let (_chapter_id, _volume_id, _, _) = seed_b08_long_form_project(&state, project_id);
+        let handle = state
+            .manager
+            .open(project_id, "autopilot queue", NOW)
+            .unwrap();
+        ai_novel_production_system_core::repositories::provider::ProviderSettingsRepository::write_mode(
+            &handle,
+            project_id,
+            "AUTO",
+            NOW,
+        )
+        .unwrap();
+    }
+    let queue = |items: Value, paused: Value| {
+        ai_novel_production_system_core::commands::run_autopilot_queue_impl(
+            &state,
+            json!({
+                "items": items,
+                "pausedProjectIds": paused,
+                "maxProjects": 4,
+                "requestedAt": NOW,
+            }),
+        )
+        .unwrap()
+    };
+    let first = queue(
+        json!([
+            {"projectId": "p-queue-a", "priority": 10, "targetChapters": 4},
+            {"projectId": "p-queue-b", "priority": 5, "targetChapters": 4}
+        ]),
+        json!(["p-queue-b"]),
+    );
+    assert_eq!(first["schema"], "autopilot-queue.r1", "first={first}");
+    assert_eq!(first["source"], "EXISTING_PROJECTIONS");
+    assert_eq!(first["items"][0]["projectId"], "p-queue-a");
+    assert_eq!(first["items"][0]["executed"], true, "first={first}");
+    assert_eq!(first["items"][1]["projectId"], "p-queue-b");
+    assert_eq!(first["items"][1]["status"], "PAUSED");
+    assert_eq!(first["items"][1]["executed"], false);
+
+    let mut a_continue = first["items"][0]["continue"].as_bool().unwrap_or(false);
+    for _ in 0..5 {
+        if !a_continue {
+            break;
+        }
+        let next = queue(
+            json!([{"projectId": "p-queue-a", "priority": 10, "targetChapters": 4}]),
+            json!(["p-queue-b"]),
+        );
+        a_continue = next["items"][0]["continue"].as_bool().unwrap_or(false);
+    }
+    let center_a = query_production_center_impl(
+        &state,
+        json!({"projectId": "p-queue-a", "scope": "PROJECT", "pageSize": 50}),
+    )
+    .unwrap();
+    let center_b = query_production_center_impl(
+        &state,
+        json!({"projectId": "p-queue-b", "scope": "PROJECT", "pageSize": 50}),
+    )
+    .unwrap();
+    assert_eq!(center_a["committedChapters"], 4, "center_a={center_a}");
+    assert_eq!(center_b["committedChapters"], 3, "center_b={center_b}");
+    let status_b = ai_novel_production_system_core::commands::query_autopilot_status_impl(
+        &state,
+        json!({"projectId": "p-queue-b"}),
+    )
+    .unwrap();
+    assert!(
+        status_b["actions"].as_array().is_some_and(|items| items.is_empty()),
+        "paused book must not receive any autopilot action: {status_b}"
+    );
+
+    let second = queue(
+        json!([
+            {"projectId": "p-queue-a", "priority": 10, "targetChapters": 4},
+            {"projectId": "p-queue-b", "priority": 5, "targetChapters": 4}
+        ]),
+        json!([]),
+    );
+    let b_item = second["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["projectId"] == "p-queue-b")
+        .unwrap();
+    assert_eq!(b_item["executed"], true, "second={second}");
+    let mut b_continue = b_item["continue"].as_bool().unwrap_or(false);
+    for _ in 0..5 {
+        if !b_continue {
+            break;
+        }
+        let next = queue(
+            json!([{"projectId": "p-queue-b", "priority": 5, "targetChapters": 4}]),
+            json!([]),
+        );
+        b_continue = next["items"][0]["continue"].as_bool().unwrap_or(false);
+    }
+    let center_a_after = query_production_center_impl(
+        &state,
+        json!({"projectId": "p-queue-a", "scope": "PROJECT", "pageSize": 50}),
+    )
+    .unwrap();
+    let center_b_after = query_production_center_impl(
+        &state,
+        json!({"projectId": "p-queue-b", "scope": "PROJECT", "pageSize": 50}),
+    )
+    .unwrap();
+    assert_eq!(center_a_after["committedChapters"], 4, "center_a_after={center_a_after}");
+    assert_eq!(center_b_after["committedChapters"], 4, "center_b_after={center_b_after}");
+    let history_a = ai_novel_production_system_core::commands::query_history_impl(
+        &state,
+        json!({"projectId": "p-queue-a", "kind": "AUTOPILOT", "pageSize": 30}),
+    )
+    .unwrap();
+    let history_b = ai_novel_production_system_core::commands::query_history_impl(
+        &state,
+        json!({"projectId": "p-queue-b", "kind": "AUTOPILOT", "pageSize": 30}),
+    )
+    .unwrap();
+    assert!(history_a["stats"]["autopilot"].as_i64().unwrap_or(0) > 0, "history_a={history_a}");
+    assert!(history_b["stats"]["autopilot"].as_i64().unwrap_or(0) > 0, "history_b={history_b}");
+}
+
+#[test]
+fn audit_queue_checks_this_month_and_does_not_open_skipped_books() {
+    use ai_novel_production_system_core::commands::{query_project_library_impl, run_autopilot_queue_impl};
+    let temp = tempfile::tempdir().unwrap();
+    let state = KernelState::with_production_gateway(AppPaths::new(temp.path()), Arc::new(RecordingGateway));
+    let project_id = "p-queue-current-month";
+    seed_b08_long_form_project(&state, project_id);
+    let conn = state.manager.open(project_id, "", NOW).unwrap();
+    ai_novel_production_system_core::repositories::provider::ProviderSettingsRepository::write_mode(
+        &conn, project_id, "AUTO", NOW,
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO project_settings(project_id,setting_key,setting_value,updated_at) VALUES (?1,'monthlyBudget','10',?2)",
+        [project_id, NOW],
+    ).unwrap();
+    conn.execute(
+        "UPDATE project_runtime_state SET total_cost_cents=1200 WHERE project_id=?1",
+        [project_id],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO model_runs(model_run_id,project_id,provider,model,idempotency_key,capability,status,created_at,updated_at) VALUES ('audit-queue-run',?1,'fixture','fixture','audit-queue-key','PLAN_BOOK_DIRECTION','COMPLETED','2026-11-20T10:00:00Z','2026-11-20T10:00:00Z')",
+        [project_id],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO model_cost_ledger(ledger_id,project_id,model_run_id,cost_cents,token_total,cost_type,created_at) VALUES ('audit-queue-fee',?1,'audit-queue-run',1200,10,'ACTUAL','2026-11-20T10:00:00Z')",
+        [project_id],
+    ).unwrap();
+    drop(conn);
+    let run = |paused: Value| run_autopilot_queue_impl(&state, json!({
+        "items":[{"projectId":project_id,"targetChapters":3}],
+        "pausedProjectIds":paused,"requestedAt":"2026-12-30T10:00:00Z"
+    })).unwrap();
+    let before = query_project_library_impl(&state).unwrap()["projects"][0]["lastOpenedAt"].clone();
+    assert_eq!(run(json!([project_id]))["items"][0]["status"], "PAUSED");
+    assert_eq!(query_project_library_impl(&state).unwrap()["projects"][0]["lastOpenedAt"], before);
+    assert_eq!(run(json!([]))["items"][0]["status"], "TARGET_REACHED");
+
+    let conn = state.manager.open(project_id, "", NOW).unwrap();
+    conn.execute(
+        "UPDATE model_cost_ledger SET created_at='2026-12-20T10:00:00Z' WHERE ledger_id='audit-queue-fee'",
+        [],
+    ).unwrap();
+    drop(conn);
+    assert_eq!(run(json!([]))["items"][0]["status"], "STOPPED");
+}
+
+#[test]
+fn s3_4_submission_batch_exports_full_book_and_links_submission_checklist() {
+    use std::path::Path;
+    let temp = tempfile::tempdir().unwrap();
+    let state = KernelState::with_production_gateway(
+        AppPaths::new(temp.path()),
+        Arc::new(RecordingGateway),
+    );
+    seed_b08_long_form_project(&state, "p-batch-a");
+    let output_dir = temp.path().join("batch-export");
+    let result = ai_novel_production_system_core::commands::export_submission_batch_impl(
+        &state,
+        json!({
+            "requestId": "batch-s3-4",
+            "projectIds": ["p-batch-a", "p-batch-missing"],
+            "outputDir": output_dir.to_string_lossy(),
+            "requestedAt": NOW,
+        }),
+    )
+    .unwrap();
+    assert_eq!(result["schema"], "submission-batch.r1", "result={result}");
+    assert_eq!(result["status"], "PARTIAL");
+    assert_eq!(result["exportedCount"], 1);
+    assert_eq!(result["failedCount"], 1);
+    let exported = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["projectId"] == "p-batch-a")
+        .unwrap();
+    assert_eq!(exported["status"], "EXPORTED", "exported={exported}");
+    assert_eq!(exported["export"]["chapters"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        exported["export"]["sourceCharacterCount"],
+        exported["submission"]["exportedWords"]
+    );
+    assert_eq!(
+        exported["export"]["chapters"].as_array().unwrap().len(),
+        exported["submission"]["exportedChapters"].as_u64().unwrap() as usize
+    );
+    let file_path = exported["export"]["finalPath"].as_str().unwrap();
+    assert!(Path::new(file_path).is_file(), "exported book missing: {file_path}");
+    assert_eq!(exported["export"]["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(exported["submission"]["available"], true, "exported={exported}");
+    assert_eq!(exported["submission"]["chaptersMatch"], true, "exported={exported}");
+    assert_eq!(exported["submission"]["wordsMatch"], true, "exported={exported}");
+    assert_eq!(exported["submission"]["consistent"], true, "exported={exported}");
+    let failed = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["projectId"] == "p-batch-missing")
+        .unwrap();
+    assert_eq!(failed["status"], "FAILED");
+    let manifest_path = result["manifestPath"].as_str().unwrap();
+    assert!(Path::new(manifest_path).is_file(), "manifest missing: {manifest_path}");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["schema"], "submission-batch.r1");
+    assert_eq!(manifest["exportedCount"], 1);
+    assert_eq!(manifest["failedCount"], 1);
+    assert_eq!(result["manifestSha256"].as_str().unwrap().len(), 64);
+    assert!(!std::fs::read_dir(&output_dir).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().ends_with(".writing")
+    }));
+    let second = ai_novel_production_system_core::commands::export_submission_batch_impl(
+        &state,
+        json!({"requestId":"batch-next","projectIds":["p-batch-missing"],"outputDir":output_dir}),
+    ).unwrap();
+    assert_ne!(second["manifestPath"], result["manifestPath"]);
+    let second_requested_at = second["requestedAt"].as_str().unwrap();
+    assert_eq!(second_requested_at.len(), 20);
+    assert!(second_requested_at.ends_with('Z'));
+    assert_ne!(second_requested_at, "2026-12-28T00:00:00Z");
+    let second_manifest: Value = serde_json::from_slice(
+        &std::fs::read(second["manifestPath"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        second_manifest["requestedAt"].as_str(),
+        Some(second_requested_at)
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(manifest_path).unwrap()).unwrap(), manifest);
+    let replay = ai_novel_production_system_core::commands::export_submission_batch_impl(
+        &state,
+        json!({"requestId":"batch-s3-4","projectIds":["p-batch-a","p-batch-missing"],"outputDir":output_dir}),
+    ).unwrap();
+    assert_eq!(replay, result);
+}
+
+#[test]
 fn owner_20261228_autopilot_status_only_requires_author_for_non_routine_decisions() {
     let temp = tempfile::tempdir().unwrap();
     let state = KernelState::with_production_gateway(
@@ -8989,4 +9393,35 @@ fn owner_20261228_autopilot_status_only_requires_author_for_non_routine_decision
     let pending = status["pendingDecisions"].as_array().unwrap();
     assert_eq!(pending.len(), 1, "status={status}");
     assert_eq!(pending[0]["decisionType"], "CHAPTER_REVISION_FACT_REVIEW");
+}
+
+#[test]
+fn rv13_submission_batch_surfaces_library_error_without_caching_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out");
+    std::fs::create_dir_all(&output).unwrap();
+    let broken_root = temp.path().join("not-a-directory");
+    std::fs::write(&broken_root, b"file").unwrap();
+    let state = KernelState::new(AppPaths::new(broken_root.clone()));
+    let request = json!({
+        "requestId": "req:rv13:library-failure",
+        "projectIds": ["project:one"],
+        "outputDir": output.to_string_lossy(),
+    });
+    let error =
+        ai_novel_production_system_core::submission_batch::export_submission_batch_impl(
+            &state, &request,
+        )
+        .unwrap_err();
+    assert!(error.contains("提交批次无法读取作品库"), "{error}");
+    let has_manifest = std::fs::read_dir(&output)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("submission-batch-")
+        });
+    assert!(!has_manifest, "library error must not persist a cached failure manifest");
 }

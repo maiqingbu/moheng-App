@@ -238,3 +238,19 @@ fn later02_local_vector_does_not_elevate_unrelated_memory_over_exact_match() {
     let recalled = recall(&memories, &query, 1);
     assert_eq!(details(&recalled), vec!["渡轮的登记簿放在铁皮柜里"]);
 }
+
+
+#[test]
+fn recall_omits_an_oversized_first_memory_and_keeps_shorter_facts() {
+    let oversized = "旧钥匙的细节".repeat(1100);
+    let memories = vec![
+        memory(1, "钥匙", "OBJECT", "钥匙柄上刻着一只缺耳的猫"),
+        memory(2, "钥匙", "OBJECT", "钥匙柄上刻着一只缺耳的猫"),
+        memory(3, "钥匙", "OBJECT", &oversized),
+        memory(4, "钥匙", "OBJECT", &oversized),
+    ];
+    let query = RecallQuery { on_stage: &[], people: &[], text: "钥匙" };
+    let selection = ai_novel_production_system_core::work_memory::recall_within(&memories, &query, 40, 6000);
+    assert_eq!(selection.omitted, 1);
+    assert_eq!(details(&selection.items), vec!["钥匙柄上刻着一只缺耳的猫"]);
+}

@@ -1,0 +1,82 @@
+{
+  "ruleVersion": "humanity.r5",
+  "purpose": "Offline replay set for the local humanity proxy. Zhuque values are prior manual checks and are not recomputed here; the proxy never replaces the official Zhuque result.",
+  "samples": [
+    {
+      "id": "real6-ch1",
+      "file": "real6-ch1.txt",
+      "split": "real6-current-route-20261227",
+      "zhuqueHumanRate": 13.14,
+      "expected": "fail"
+    },
+    {
+      "id": "real6-ch2",
+      "file": "real6-ch2.txt",
+      "split": "real6-current-route-20261227",
+      "zhuqueHumanRate": 0.0,
+      "expected": "fail"
+    },
+    {
+      "id": "real6-ch3",
+      "file": "real6-ch3.txt",
+      "split": "real6-current-route-20261227",
+      "zhuqueHumanRate": 0.0,
+      "expected": "fail"
+    },
+    {
+      "id": "real6-ch4",
+      "file": "real6-ch4.txt",
+      "split": "real6-current-route-20261227",
+      "zhuqueHumanRate": 0.0,
+      "expected": "fail"
+    },
+    {
+      "id": "real6-ch5",
+      "file": "real6-ch5.txt",
+      "split": "real6-current-route-20261227",
+      "zhuqueHumanRate": 0.0,
+      "expected": "fail"
+    },
+    {
+      "id": "real6-ch6",
+      "file": "real6-ch6.txt",
+      "split": "real6-current-route-20261227",
+      "zhuqueHumanRate": 0.0,
+      "expected": "fail"
+    },
+    {
+      "id": "golden3-ch1",
+      "file": "golden3-ch1.txt",
+      "split": "golden3-20261224",
+      "zhuqueHumanRate": 0.0,
+      "expected": "fail"
+    },
+    {
+      "id": "golden3-ch2",
+      "file": "golden3-ch2.txt",
+      "split": "golden3-20261224",
+      "zhuqueHumanRate": 0.0,
+      "expected": "fail"
+    },
+    {
+      "id": "golden3-ch3",
+      "file": "golden3-ch3.txt",
+      "split": "golden3-20261224",
+      "zhuqueHumanRate": 31.07,
+      "expected": "fail"
+    },
+    {
+      "id": "synthetic-spoken-control",
+      "file": "synthetic-spoken-control.txt",
+      "split": "synthetic-control",
+      "zhuqueHumanRate": null,
+      "expected": "pass"
+    }
+  ],
+  "unavailable": [
+    {
+      "id": "p106-ch26-v5",
+      "reason": "2026-12-24 batch text was not persisted in the workspace; only its final digest/score is in docs/development/verification/2026-12-24-p106-zhuque.json, so it is not replayed here."
+    }
+  ]
+}

@@ -12,7 +12,7 @@ import ChapterLengthPicker from '../components/ChapterLengthPicker.vue'
 import { withChapterLengthRange, type ChapterLengthRange } from '../presentation/chapterLength'
 import { chapterQuotaResetRequest, isChapterQuotaExhausted } from '../presentation/chapterQuota'
 import { useProjectStore } from '../stores/projectStore'
-import type { ProductionCenterProjection } from '../../application/contracts'
+import type { ProductionCenterProjection, WorkRunReport, WorkRunReportExport } from '../../application/contracts'
 import { displayChapterTitle, isInFlight, isProductUxEvidenceDemoEnabled, productErrorMessage, productTimeLabel, receiptSummary, repairExecutionLabel, sanitizeProductText, scopeLabel as productScopeLabel, statusLabel as productStatusLabel } from '../presentation/productLanguage'
 import { productionRunStateForJob } from '../presentation/productionRunState'
 import { createProductionRuntimePoller, isProductionJobTerminal } from '../runtime/productionRuntimeSync'
@@ -25,6 +25,12 @@ const router = useRouter()
 const project = computed(() => store.project)
 const production = computed(() => store.production)
 const productionLoadError = ref('')
+const runReport = ref<WorkRunReport | null>(null)
+const runReportLoading = ref(false)
+const runReportError = ref('')
+const runReportExport = ref<WorkRunReportExport | null>(null)
+const runReportExporting = ref(false)
+const runReportExportError = ref('')
 const lastCommand = ref('none')
 const selectedSigningPlatform = ref('')
 const repairReverifyInFlight = ref(false)
@@ -254,6 +260,7 @@ const runtimePoller = createProductionRuntimePoller({
 
 onMounted(() => {
   void loadProductionProjection()
+  void loadWorkRunReport()
   void maybeStartAutopilotFromQuery()
 })
 
@@ -288,6 +295,66 @@ async function loadProductionProjection() {
     if (value.runtimeOperation?.active || (value.jobStatus && !isProductionJobTerminal(value.jobStatus))) runtimePoller.start()
   } catch (error) {
     productionLoadError.value = productErrorMessage(error, '暂时无法读取创作状态，请稍后重试。')
+  }
+}
+
+const FAILURE_CLASS_LABELS: Record<string, string> = {
+  AUTO_RETRY: '临时失败重试',
+  AUTO_REGENERATE: '质量或扣章重生成',
+  AUTO_REPLAN: '章纲重新编译',
+  BUDGET_OR_QUOTA_EXHAUSTED: '预算或额度耗尽',
+  FACT_OR_PLOT_CHANGE: '事实或剧情变更',
+  UNKNOWN_REMOTE_OUTCOME: '远端结果未知',
+  CONSECUTIVE_FAILURE_THRESHOLD: '连续失败达到上限',
+  AUTHOR_DECISION_REQUIRED: '需要作者决定',
+  PROVIDER_TIMEOUT: '模型响应超时',
+  PROVIDER_RATE_LIMITED: '模型限流',
+  PROVIDER_UNAVAILABLE: '模型服务不可用',
+  OUTPUT_CONTRACT: '输出格式不符',
+  QUALITY_REJECTED: '质量未通过',
+}
+const AUTOPILOT_ACTION_LABELS: Record<string, string> = {
+  PRODUCE_CHAPTER: '推进当前章',
+  PREPARE_CHAPTER: '准备当前章',
+  RETRY_CHAPTER: '重试当前章',
+  REGENERATE_CHAPTER: '重新生成当前章',
+  RESUME_CHAPTER: '续跑当前章',
+  VOLUME_HANDOFF: '卷末交接',
+  COMPLETE_BOOK: '完结整理',
+  EXPORT_BOOK: '导出作品',
+}
+function failureClassLabel(key: string) { return FAILURE_CLASS_LABELS[key] ?? '其他失败原因' }
+function autopilotActionLabel(action: string) { return AUTOPILOT_ACTION_LABELS[action] ?? '自动处理' }
+function runReportVerdictLabel(value: string | null | undefined) {
+  return ({ PASS: '通过', REVIEW: '需复核', FAIL: '未通过' } as Record<string, string>)[value ?? ''] ?? '未生成'
+}
+function humanityStatusLabel(value: string | null | undefined) {
+  return ({ ok: '达标', attention: '需关注', risk: '风险' } as Record<string, string>)[value ?? ''] ?? '暂无'
+}
+
+async function loadWorkRunReport() {
+  if (typeof store.queryWorkRunReport !== 'function') return
+  runReportLoading.value = true
+  runReportError.value = ''
+  try {
+    runReport.value = await store.queryWorkRunReport()
+  } catch (error) {
+    runReportError.value = productErrorMessage(error, '暂时无法读取运行报告，请稍后重试。')
+  } finally {
+    runReportLoading.value = false
+  }
+}
+
+async function exportRunReport() {
+  if (runReportExporting.value || typeof store.exportWorkRunReport !== 'function') return
+  runReportExporting.value = true
+  runReportExportError.value = ''
+  try {
+    runReportExport.value = await store.exportWorkRunReport()
+  } catch (error) {
+    runReportExportError.value = productErrorMessage(error, '运行报告导出失败，请稍后重试。')
+  } finally {
+    runReportExporting.value = false
   }
 }
 
@@ -470,7 +537,9 @@ async function resumeRevisionRun() {
   const retryOfJobId = ['FAILED', 'PAUSED'].includes(status)
     ? production.value?.tasks[0]?.id
     : status === 'BLOCKED'
-      ? production.value?.heldReview?.jobId ?? production.value?.tasks[0]?.id
+      // Only a chapter held for review is retried from its job; a plan-stale
+      // block starts the revision over with the same note (no retryOfJobId).
+      ? production.value?.heldReview?.jobId
       : undefined
   runtimePoller.start({ waitForActive: true })
   try {
@@ -483,6 +552,8 @@ async function resumeRevisionRun() {
         revision: {
           instruction: resume.revision.instruction,
           changeRequestId: resume.revision.changeRequestId,
+          ofFinalRef: resume.revision.ofFinalRef,
+          sceneDrafts: resume.revision.sceneDrafts,
         },
         ...(retryOfJobId ? { retryOfJobId } : {}),
       },
@@ -893,6 +964,50 @@ function costText(value: number | null | undefined) {
         <strong>成本与首次过闸</strong>
         <span>实际费用 ¥{{ (production.productionMetrics.actualCostCents / 100).toFixed(2) }} · 已提交 {{ production.productionMetrics.committedChapters }} 章 / {{ production.productionMetrics.committedWords.toLocaleString() }} 字 · 首次过闸率 {{ Math.round(production.productionMetrics.firstPassRate * 100) }}%（{{ production.productionMetrics.firstPassChapters }}/{{ production.productionMetrics.receiptChapters }} 章，{{ production.productionMetrics.firstPassDefinition }}）</span>
       </div>
+      <section class="signing-results" data-work-run-report aria-label="运行报告">
+        <div class="card-head">
+          <div>
+            <h3 class="section-title">运行报告</h3>
+            <p class="muted" style="font-size:12px">只读汇总：调用与费用、失败分类、质量与人味趋势、自愈动作、待人工处理项；数据来自既有正式记录，不另存一份。</p>
+          </div>
+          <div>
+            <button class="btn" :disabled="runReportLoading" @click="loadWorkRunReport">{{ runReportLoading ? '读取中…' : '刷新运行报告' }}</button>
+            <button class="btn" :disabled="runReportExporting" data-export-work-run-report @click="exportRunReport">{{ runReportExporting ? '导出中…' : '导出运行报告' }}</button>
+          </div>
+        </div>
+        <div v-if="runReportError" class="banner warning" role="alert">{{ runReportError }}</div>
+        <div v-if="runReportExportError" class="banner warning" role="alert">{{ runReportExportError }}</div>
+        <p v-if="runReportExport" class="muted" data-work-run-report-exported style="font-size:12px">已导出：{{ runReportExport.fileName }} · {{ runReportExport.finalPath }}</p>
+        <template v-if="runReport">
+          <div class="task-row">
+            <strong>总览</strong>
+            <span>已提交 {{ runReport.summary.committedChapters }} 章 / {{ runReport.summary.committedWords.toLocaleString() }} 字 · 调用 {{ runReport.summary.calls }} 次（失败 {{ runReport.summary.failedCalls }}） · 实际费用 ¥{{ (runReport.summary.actualCostCents / 100).toFixed(2) }} · 首次过闸率 {{ Math.round(runReport.summary.firstPassRate * 100) }}%（{{ runReport.summary.firstPassChapters }}/{{ runReport.summary.receiptChapters }} 章）</span>
+          </div>
+          <div class="task-row">
+            <strong>质量与人味趋势</strong>
+            <span>质量均分 {{ runReport.summary.qualityAverage ?? '—' }} · 需复核章 {{ runReport.summary.reviewChapters }} · 人味均分 {{ runReport.summary.humanityAverage ?? '—' }} · 人味未达标章 {{ runReport.summary.humanityNoncompliantChapters }} · 触发人味改写章 {{ runReport.summary.humanityRewriteChapters }}</span>
+          </div>
+          <div v-if="runReport.qualityTrend.length" class="signing-item-detail" data-work-run-report-trend>
+            <span v-for="item in runReport.qualityTrend" :key="item.chapterId">
+              第 {{ item.chapterNo }} 章：{{ runReportVerdictLabel(item.verdict) }} / {{ item.overall ?? '—' }} 分 · 人味 {{ item.humanityScore ?? '—' }}（{{ humanityStatusLabel(item.humanityStatus) }}）{{ item.humanityRewriteAttempted ? ' · 已定向改写' : '' }}
+            </span>
+          </div>
+          <div class="task-row">
+            <strong>失败分类与自愈</strong>
+            <span>
+              <template v-if="Object.keys(runReport.summary.failureClasses).length">{{ Object.entries(runReport.summary.failureClasses).map(([key, value]) => `${failureClassLabel(key)} ${value} 次`).join(' · ') }}</template>
+              <template v-else>暂无失败分类记录</template>
+              · 自愈动作 {{ runReport.summary.selfHealActionCount }} 次
+              <template v-if="runReport.autopilot.selfHealActions.length">（{{ runReport.autopilot.selfHealActions.slice(-3).map(action => autopilotActionLabel(action.action)).join('、') }}）</template>
+              · 暂停等人工 {{ runReport.autopilot.stops.length }} 次
+            </span>
+          </div>
+          <div class="task-row">
+            <strong>待人工处理</strong>
+            <span>待确认决定 {{ runReport.manualInterventions.pendingDecisionCount }} 项 · 变更申请 {{ runReport.manualInterventions.pendingChangeRequestCount }} / {{ runReport.manualInterventions.changeRequestTotal }} 项</span>
+          </div>
+        </template>
+      </section>
       <div v-if="signing?.itemResults?.length" class="signing-results" aria-label="逐项评估结果">
         <h3 class="section-title">逐项评估与原文依据</h3>
         <article v-for="item in signing.itemResults" :key="item.itemId" class="signing-item-detail">

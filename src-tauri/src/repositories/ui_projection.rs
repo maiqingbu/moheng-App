@@ -348,10 +348,10 @@ pub fn decisions(
                 "createdAt":row.get::<_,String>(5)?,"recommendation":payload.get("recommendation"),"evidence":payload.get("evidence"),"allowedActions":payload.get("allowedActions"),
                 "impacts":payload.get("impacts"),"impactSummary":payload.get("impactSummary")
             });
+            if let Some(chapter_id) = payload["chapterId"].as_str() {
+                item["chapterId"] = json!(chapter_id);
+            }
             if decision_type == REVISION_FACT_DECISION {
-                if let Some(chapter_id) = payload["chapterId"].as_str() {
-                    item["chapterId"] = json!(chapter_id);
-                }
                 item["supersededByRevision"] = json!(superseded);
                 if superseded {
                     item["allowedActions"] = json!([]);
@@ -364,6 +364,93 @@ pub fn decisions(
     Ok(serde_json::to_value(page(items, total, start, limit))?)
 }
 
+#[derive(Clone)]
+struct ChapterVersionRow {
+    id: String,
+    version: i64,
+    created_at: String,
+    excerpt: String,
+    revised: bool,
+    based_on: Option<(String, i64)>,
+}
+
+fn ordered_chapter_versions(
+    connection: &Connection,
+    project_id: &str,
+    scope: &str,
+) -> Result<Vec<ChapterVersionRow>, UiProjectionError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut statement = connection.prepare(
+        "SELECT a.artifact_id,a.version,a.created_at,
+                COALESCE(substr(json_extract(p.payload_json,'$.body'),1,120),''),
+                json_type(p.payload_json,'$.revision') IS NOT NULL,
+                json_extract(p.payload_json,'$.revision.basedOn.artifactId'),
+                json_extract(p.payload_json,'$.revision.basedOn.version'),
+                json_extract(p.payload_json,'$.revision.fromVersionId')
+         FROM artifacts a LEFT JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version
+         WHERE a.project_id=?1 AND a.scope_level='CHAPTER' AND a.scope_key=?2 AND a.artifact_type='FinalChapter'
+         ORDER BY a.created_at,a.rowid",
+    )?;
+    let rows = statement.query_map([project_id, scope], |row| {
+        let parent: Option<String> = row.get(5)?;
+        let parent_version: Option<i64> = row.get(6)?;
+        let legacy_parent: Option<String> = row.get(7)?;
+        let based_on = parent.zip(parent_version).or_else(|| {
+            let (id, version) = legacy_parent.as_deref()?.rsplit_once(":v")?;
+            Some((id.to_owned(), version.parse().ok()?))
+        });
+        Ok(ChapterVersionRow {
+            id: row.get(0)?, version: row.get(1)?, created_at: row.get(2)?,
+            excerpt: row.get(3)?, revised: row.get(4)?,
+            based_on,
+        })
+    })?.collect::<Result<Vec<_>, _>>()?;
+    // Tied timestamps and imported ordering are secondary to explicit
+    // revision links. Legacy rows without a link keep chronological order.
+    let indices: BTreeMap<_, _> = rows.iter().enumerate()
+        .map(|(index, version)| ((version.id.as_str(), version.version), index)).collect();
+    let mut ready = BTreeSet::new();
+    let mut children = vec![Vec::new(); rows.len()];
+    for (index, version) in rows.iter().enumerate() {
+        let parent = version.based_on.as_ref().and_then(|(id, version)| indices.get(&(id.as_str(), *version)));
+        if let Some(&parent) = parent.filter(|&&parent| parent != index) {
+            children[parent].push(index);
+        } else {
+            ready.insert(index);
+        }
+    }
+    let mut ordered = Vec::with_capacity(rows.len());
+    let mut visited = vec![false; rows.len()];
+    while let Some(index) = ready.pop_first() {
+        visited[index] = true;
+        ordered.push(rows[index].clone());
+        ready.extend(children[index].iter().copied());
+    }
+    // Keep malformed legacy history readable without following cyclic links.
+    ordered.extend(rows.into_iter().zip(visited).filter_map(|(row, seen)| (!seen).then_some(row)));
+    Ok(ordered)
+}
+
+fn current_chapter_version(
+    connection: &Connection,
+    project_id: &str,
+    scope: &str,
+) -> Result<Option<(String, i64)>, UiProjectionError> {
+    Ok(connection.query_row(
+        "SELECT artifact_id,version FROM canonical_heads WHERE project_id=?1 AND scope_level='CHAPTER' AND scope_key=?2 AND artifact_type='FinalChapter'",
+        [project_id, scope], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?)
+}
+
+fn version_label(row: &ChapterVersionRow, ordinal: i64) -> Value {
+    json!({
+        "id":format!("{}:v{}",row.id,row.version),
+        "label":format!("v{ordinal}"),
+        "version":ordinal,
+        "reason":if row.revised { "REVISION" } else { "FIRST_VERSION" },
+    })
+}
+
 pub fn chapter_versions(
     connection: &Connection,
     project_id: &str,
@@ -374,52 +461,21 @@ pub fn chapter_versions(
     let start = offset(cursor);
     let limit = bound(limit, 30);
     let scope = serde_json::to_string(&json!({"level":"CHAPTER","chapterId":chapter_id}))?;
-    // The author's version list is the chapter's official texts. Plans,
-    // candidates and review reports are how a text was made, not versions of
-    // it, so they stay out of this projection.
-    let total: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM artifacts WHERE project_id=?1 AND scope_level='CHAPTER' AND scope_key=?2 AND artifact_type='FinalChapter'",
-        libsql_rusqlite::params![project_id, scope], |row| row.get(0),
-    )?;
-    let current: Option<(String, i64)> = connection.query_row(
-        "SELECT artifact_id,version FROM canonical_heads WHERE project_id=?1 AND scope_level='CHAPTER' AND scope_key=?2 AND artifact_type='FinalChapter'",
-        libsql_rusqlite::params![project_id, scope], |row| Ok((row.get(0)?,row.get(1)?)),
-    ).optional()?;
-    // A revision commits a fresh final artifact, so its own version restarts at
-    // 1 while the chapter is on its second text. The author counts the texts
-    // this chapter has had, which is what the version list has to show.
-    let mut statement = connection.prepare("SELECT a.artifact_id,a.version,a.created_at,COALESCE(p.payload_json,'{}') FROM artifacts a LEFT JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.scope_level='CHAPTER' AND a.scope_key=?2 AND a.artifact_type='FinalChapter' ORDER BY a.created_at,a.artifact_id LIMIT ?3 OFFSET ?4")?;
-    let mut seen = 0i64;
-    let rows = statement.query_map(libsql_rusqlite::params![project_id, scope, (limit + 1) as i64, start], |row| {
-        let payload: String = row.get(3)?;
-        let payload: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
-        let id: String = row.get(0)?;
-        let version: i64 = row.get(1)?;
-        seen += 1;
-        let ordinal = start + seen;
-        let revised = payload.get("revision").is_some();
-        let excerpt = payload.get("body").and_then(Value::as_str).unwrap_or("").chars().take(120).collect::<String>();
-        Ok(json!({
-            "id":format!("{id}:v{version}"),
-            "chapterId":chapter_id,
-            "label":format!("v{ordinal}"),
-            "version":ordinal,
-            "reason":if revised { "REVISION" } else { "FIRST_VERSION" },
-            "createdAt":row.get::<_,String>(2)?,
-            "excerpt":excerpt,
-            "current":current.as_ref().is_some_and(|(current_id,current_version)| current_id == &id && *current_version == version)
-        }))
-    })?;
-    let items = rows.collect::<Result<Vec<_>, _>>()?;
-    Ok(serde_json::to_value(page(items, total, start, limit))?)
+    let rows = ordered_chapter_versions(connection, project_id, &scope)?;
+    let current = current_chapter_version(connection, project_id, &scope)?;
+    let items = rows.iter().enumerate().skip(start as usize).take(limit as usize + 1)
+        .map(|(index, row)| {
+            let mut item = version_label(row, index as i64 + 1);
+            item["chapterId"] = json!(chapter_id);
+            item["createdAt"] = json!(row.created_at);
+            item["excerpt"] = json!(row.excerpt);
+            item["current"] = json!(current.as_ref().is_some_and(|(id, version)| id == &row.id && *version == row.version));
+            item
+        }).collect();
+    Ok(serde_json::to_value(page(items, rows.len() as i64, start, limit))?)
 }
 
-/// One official text of a chapter, read only.
-///
-/// A revision commits a new final artifact instead of overwriting the old one,
-/// so the author can still read what the text looked like before. The text
-/// committed just before it comes back with it, so the page can show the
-/// difference without a second call.
+/// Load one official text and its immediate predecessor for the author's diff.
 pub fn chapter_version_detail(
     connection: &Connection,
     project_id: &str,
@@ -427,80 +483,49 @@ pub fn chapter_version_detail(
     version_id: &str,
 ) -> Result<Value, UiProjectionError> {
     let scope = serde_json::to_string(&json!({"level":"CHAPTER","chapterId":chapter_id}))?;
-    // The version list hands out `<artifactId>:v<n>`; the artifact id is what
-    // identifies the text, the suffix is only the label the author sees.
-    let artifact_id = version_id
-        .rsplit_once(':')
-        .map(|(id, _)| id)
-        .unwrap_or(version_id);
-    let mut statement = connection.prepare("SELECT a.artifact_id,a.version,a.created_at,COALESCE(p.payload_json,'{}') FROM artifacts a LEFT JOIN artifact_payloads p ON p.artifact_id=a.artifact_id AND p.version=a.version WHERE a.project_id=?1 AND a.scope_level='CHAPTER' AND a.scope_key=?2 AND a.artifact_type='FinalChapter' ORDER BY a.created_at,a.artifact_id")?;
-    let rows = statement.query_map(libsql_rusqlite::params![project_id, scope], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
-    let texts = rows.collect::<Result<Vec<_>, _>>()?;
-    let index = texts
-        .iter()
-        .position(|(id, _, _, _)| id == artifact_id)
-        .ok_or(UiProjectionError::NotFound)?;
-    let body_of = |raw: &str| -> (String, bool) {
-        let payload: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-        let body = payload
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        (body, payload.get("revision").is_some())
+    let rows = ordered_chapter_versions(connection, project_id, &scope)?;
+    let (artifact_id, wanted_version) = version_id.rsplit_once(":v")
+        .and_then(|(id, version)| version.parse::<i64>().ok().map(|version| (id, Some(version))))
+        .unwrap_or((version_id, None));
+    let index = rows.iter().position(|row|
+        row.id == artifact_id && wanted_version.is_none_or(|version| version == row.version)
+    ).ok_or(UiProjectionError::NotFound)?;
+    let row = &rows[index];
+    let body_for = |version: &ChapterVersionRow| -> Result<String, UiProjectionError> {
+        Ok(connection.query_row(
+            "SELECT COALESCE(json_extract(payload_json,'$.body'),'') FROM artifact_payloads WHERE artifact_id=?1 AND version=?2",
+            libsql_rusqlite::params![version.id, version.version],
+            |row| row.get(0),
+        ).optional()?.unwrap_or_default())
     };
-    let (body, revised) = body_of(&texts[index].3);
-    let (id, version, created_at) = (
-        texts[index].0.clone(),
-        texts[index].1,
-        texts[index].2.clone(),
-    );
-    let current: Option<(String, i64)> = connection
-        .query_row(
-            "SELECT artifact_id,version FROM canonical_heads WHERE project_id=?1 AND scope_level='CHAPTER' AND scope_key=?2 AND artifact_type='FinalChapter'",
-            libsql_rusqlite::params![project_id, scope],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let chapter: Option<(i64, String)> = connection
-        .query_row(
-            "SELECT chapter_no,title FROM chapters WHERE project_id=?1 AND chapter_id=?2",
-            libsql_rusqlite::params![project_id, chapter_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let (chapter_number, chapter_title) = chapter.unwrap_or((0, String::new()));
-    let previous = index.checked_sub(1).map(|previous| {
-        let (previous_body, previous_revised) = body_of(&texts[previous].3);
-        json!({
-            "id":format!("{}:v{}",texts[previous].0,texts[previous].1),
-            "label":format!("v{}",previous + 1),
-            "version":previous + 1,
-            "reason":if previous_revised { "REVISION" } else { "FIRST_VERSION" },
-            "body":previous_body
-        })
-    });
-    Ok(json!({
-        "id":format!("{id}:v{version}"),
-        "chapterId":chapter_id,
-        "chapterNumber":chapter_number,
-        "chapterTitle":chapter_title,
-        "label":format!("v{}",index + 1),
-        "version":index + 1,
-        "reason":if revised { "REVISION" } else { "FIRST_VERSION" },
-        "createdAt":created_at,
-        "body":body,
-        "wordCount":body.chars().filter(|ch| !ch.is_whitespace()).count(),
-        "current":current.as_ref().is_some_and(|(current_id,current_version)| current_id == &id && *current_version == version),
-        "previous":previous
-    }))
+    let body = body_for(row)?;
+    let current = current_chapter_version(connection, project_id, &scope)?;
+    let (chapter_number, chapter_title): (i64, String) = connection.query_row(
+        "SELECT chapter_no,title FROM chapters WHERE project_id=?1 AND chapter_id=?2",
+        [project_id, chapter_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?.unwrap_or_default();
+    let previous_index = row.based_on.as_ref().and_then(|(id, version)| rows[..index].iter()
+        .position(|row| &row.id == id && row.version == *version)).or_else(|| index.checked_sub(1));
+    let previous = previous_index.map(|index| -> Result<Value, UiProjectionError> {
+        let row = &rows[index];
+        let mut previous = version_label(row, index as i64 + 1);
+        previous["body"] = json!(body_for(row)?);
+        Ok(previous)
+    }).transpose()?;
+    let mut result = version_label(row, index as i64 + 1);
+    result["chapterId"] = json!(chapter_id);
+    result["chapterNumber"] = json!(chapter_number);
+    result["chapterTitle"] = json!(chapter_title);
+    result["createdAt"] = json!(row.created_at);
+    result["wordCount"] = json!(crate::chapter_length::character_count(&body));
+    result["body"] = json!(body);
+    result["current"] = json!(current.as_ref().is_some_and(|(id, version)| id == &row.id && *version == row.version));
+    result["previous"] = json!(previous);
+    if result["current"] == true {
+        result["zhuque"] = json!(super::zhuque::current_result(connection, project_id, chapter_id)
+            .map_err(UiProjectionError::Runtime)?);
+    }
+    Ok(result)
 }
 
 /// Canon rows store English type codes; the graph is read by the author.

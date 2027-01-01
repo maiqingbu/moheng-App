@@ -8,6 +8,7 @@ struct FakeProject {
     project_id: String,
     mode: String,
     run_state: String,
+    block_reason: Option<String>,
     setup_status: String,
     selected_pitch: Option<String>,
     pitches: Vec<Value>,
@@ -35,6 +36,7 @@ struct FakeProject {
     commands: Vec<Value>,
     export_calls: u32,
     fail_production: Option<String>,
+    fail_story_directions: Option<String>,
 }
 
 impl Default for FakeProject {
@@ -43,6 +45,7 @@ impl Default for FakeProject {
             project_id: "fake-project".into(),
             mode: "AUTO".into(),
             run_state: "IDLE".into(),
+            block_reason: None,
             setup_status: "NOT_SELECTED".into(),
             selected_pitch: None,
             pitches: Vec::new(),
@@ -70,6 +73,7 @@ impl Default for FakeProject {
             commands: Vec::new(),
             export_calls: 0,
             fail_production: None,
+            fail_story_directions: None,
         }
     }
 }
@@ -117,6 +121,7 @@ impl FakeProject {
                 "id": self.project_id,
                 "mode": self.mode,
                 "runState": self.run_state,
+                "blockReason": self.block_reason,
                 "phase": "WRITING",
                 "signingStatus": self.signing_status,
                 "committedChapters": self.committed,
@@ -194,6 +199,9 @@ impl AutoPilotGateway for FakeGateway {
                 Ok(json!({"projectId":"created-project","finalStatus":"committed"}))
             }
             "story_directions_generate" => {
+                if let Some(error) = project.fail_story_directions.clone() {
+                    return Err(error);
+                }
                 project.pitches = vec![
                     json!({
                         "id":"pitch-1","name":"雨夜账本",
@@ -248,6 +256,11 @@ impl AutoPilotGateway for FakeGateway {
                 }));
                 if let Some(chapter) = project.next_chapter.as_mut() {
                     chapter["planReady"] = json!(true);
+                }
+                if project.held.as_ref().and_then(|held| held["error"].as_str()) == Some("PLAN_STALE") {
+                    project.held = None;
+                    project.block_reason = None;
+                    project.run_state = "ACTIVE".into();
                 }
                 Ok(json!({"finalStatus":"committed"}))
             }
@@ -793,4 +806,164 @@ fn owner_20261228_stepwise_frontend_runs_reach_same_target_with_distinct_audit_e
         total,
         "stepwise calls must not collapse distinct audit rows"
     );
+}
+
+fn long_form_project_with_blocked_plan(run_state: &str, block_reason: Option<&str>) -> FakeProject {
+    let mut project = FakeProject::default();
+    project.run_state = run_state.into();
+    project.block_reason = block_reason.map(ToOwned::to_owned);
+    project.opening_ready = true;
+    project.opening_completed = 3;
+    project.committed = 3;
+    project.signing_status = "PASS".into();
+    project.signing_confirmed = true;
+    project.book_plan_status = "APPROVED".into();
+    project.volume_planned = 10;
+    project.volume_committed = 3;
+    project.next_chapter = Some(json!({
+        "id":"chapter-4","number":4,"volumeId":"volume-1","executionMode":"LONG_FORM"
+    }));
+    project.chapter_plan = Some(json!({"ref":{"artifactId":"plan-4"}}));
+    project.held = Some(json!({
+        "jobId":"job-stale-4",
+        "error":"PLAN_STALE",
+        "reason":"PLAN_STALE:RECOMPILE_REQUIRED",
+        "qualityReport":{"verdict":"FAIL"}
+    }));
+    project
+}
+
+#[test]
+fn rv06_plan_stale_blocked_state_recompiles_plan_instead_of_treating_as_author_pause() {
+    let project = long_form_project_with_blocked_plan("BLOCKED", Some("PLAN_STALE"));
+    let (gateway, shared) = FakeGateway::new(project);
+    let report = flow::run(&gateway, &options("fake-project", Some(4))).expect("run");
+    assert_eq!(report["status"], "TARGET_REACHED", "report={report}");
+    let project = shared.lock().unwrap();
+    assert!(project.commands.iter().any(|command| {
+        command["type"] == "planning_compile_chapter_plan"
+    }));
+    assert!(project.events.iter().any(|event| {
+        event["payload"]["action"] == "RECOMPILE_CHAPTER_PLAN"
+    }));
+}
+
+#[test]
+fn rv06_legacy_paused_plan_stale_is_a_system_block_not_an_author_pause() {
+    let project = long_form_project_with_blocked_plan("PAUSED", Some("PLAN_STALE"));
+    let (gateway, shared) = FakeGateway::new(project);
+    let report = flow::run(&gateway, &options("fake-project", Some(4))).expect("run");
+    assert_eq!(report["status"], "TARGET_REACHED", "report={report}");
+    assert!(shared.lock().unwrap().commands.iter().any(|command| {
+        command["type"] == "planning_compile_chapter_plan"
+    }));
+}
+
+#[test]
+fn rv06_retry_limit_counts_consecutive_failures_not_full_history() {
+    let mut project = FakeProject::default();
+    project.opening_ready = true;
+    project.opening_completed = 3;
+    project.committed = 3;
+    project.signing_status = "PASS".into();
+    project.signing_confirmed = true;
+    project.book_plan_status = "APPROVED".into();
+    project.volume_planned = 10;
+    project.volume_committed = 3;
+    project.next_chapter = Some(json!({
+        "id":"chapter-4","number":4,"volumeId":"volume-1","executionMode":"LONG_FORM"
+    }));
+    project.chapter_plan = Some(json!({"ref":{"artifactId":"plan-4"}}));
+    project.fail_production = Some("PROVIDER_TIMEOUT".into());
+    // Old history: two failures, then a successful commit for this chapter.
+    project.events = vec![
+        json!({"eventId":"e1","eventType":"AUTOPILOT_FAILURE","payload":{"action":"FAILURE","target":"chapter-4","failure":{"class":"AUTO_RETRY"}}}),
+        json!({"eventId":"e2","eventType":"AUTOPILOT_FAILURE","payload":{"action":"FAILURE","target":"chapter-4","failure":{"class":"AUTO_RETRY"}}}),
+        json!({"eventId":"e3","eventType":"AUTOPILOT_ACTION","payload":{"action":"PRODUCE_CHAPTER","target":"chapter-4","finalStatus":"committed"}}),
+    ];
+    let (gateway, shared) = FakeGateway::new(project);
+    let report = flow::run(&gateway, &options("fake-project", Some(4))).expect("run");
+    assert_eq!(report["status"], "STOPPED", "report={report}");
+    let production_calls = shared
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|command| command["type"] == "production_start")
+        .count();
+    assert_eq!(production_calls, 3, "consecutive failure budget must reset after a commit");
+}
+
+#[test]
+fn rv14c_project_level_failure_count_ignores_chapter_history_and_resets() {
+    let mut project = FakeProject::default();
+    project.fail_story_directions = Some("PROVIDER_TIMEOUT".into());
+    project.events = vec![
+        json!({"payload":{"action":"FAILURE","target":null,"failure":{"class":"AUTO_RETRY"}}}),
+        json!({"payload":{"action":"SAVE_STORY_SETUP","target":null,"finalStatus":"committed"}}),
+        json!({"payload":{"action":"FAILURE","target":"chapter-4","failure":{"class":"AUTO_RETRY"}}}),
+    ];
+    let (gateway, shared) = FakeGateway::new(project);
+    let report = flow::run(&gateway, &options("fake-project", None)).expect("run");
+    assert_eq!(report["status"], "STOPPED", "report={report}");
+    assert_eq!(report["failureClass"], "CONSECUTIVE_FAILURE_THRESHOLD");
+    let calls = shared
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|command| command["type"] == "story_directions_generate")
+        .count();
+    assert_eq!(
+        calls, 3,
+        "project-level failures must reset after a committed action and ignore chapter failures"
+    );
+}
+
+#[test]
+fn rv06_auto_ack_does_not_acknowledge_a_reminder_for_another_chapter() {
+    let mut project = FakeProject::default();
+    project.opening_ready = true;
+    project.opening_completed = 3;
+    project.committed = 3;
+    project.signing_status = "PASS".into();
+    project.signing_confirmed = true;
+    project.book_plan_status = "APPROVED".into();
+    project.volume_planned = 10;
+    project.volume_committed = 3;
+    project.next_chapter = Some(json!({
+        "id":"chapter-4","number":4,"volumeId":"volume-1","executionMode":"LONG_FORM"
+    }));
+    project.chapter_plan = Some(json!({"ref":{"artifactId":"plan-4"}}));
+    project.decisions = vec![json!({
+        "id":"decision-old-chapter",
+        "decisionType":"AUDIT_REMINDER",
+        "title":"第 3 章有 1 条内容需要你留意",
+        "summary":"审计提醒",
+        "category":"审计提醒",
+        "rememberable":false,
+        "chapterId":"chapter-3"
+    })];
+    let (gateway, shared) = FakeGateway::new(project);
+    let report = flow::run(&gateway, &options("fake-project", Some(4))).expect("run");
+    assert_eq!(report["status"], "STOPPED", "report={report}");
+    let project = shared.lock().unwrap();
+    assert!(
+        !project
+            .commands
+            .iter()
+            .any(|command| command["type"] == "decision_submit"),
+        "reminder for another chapter must stay for the author"
+    );
+}
+
+#[test]
+fn rv06_chapter_goal_review_reminder_is_not_routine_auto_acknowledged() {
+    let decision = json!({
+        "decisionType":"AUDIT_REMINDER",
+        "title":"第 4 章有 1 条内容需要你留意",
+        "summary":"本章目标里的「查明真相」在正文里没有出现",
+        "rememberable":false
+    });
+    assert!(!super::policy::is_routine_auto_decision(&decision));
 }

@@ -332,8 +332,8 @@ describe('R2 文档修订对应的前端行为', () => {
     const page = await render(ProductionCenter)
     expect(page.textContent).toContain('已执行，验证不完整')
     expect(page.textContent).toContain('不会再次执行正式操作')
-    // S1-B 自动创作面板在页首独立提供创作模式切换；恢复区本身仍只能有“重新核对结果”这一个动作。
-    const recoveryButtons = Array.from(page.querySelectorAll('button')).filter(button => !button.closest('[data-autopilot-panel]'))
+    // S1-B 自动创作面板在页首独立提供创作模式切换；S3-5 运行报告独立只读面板提供刷新/导出；恢复区本身仍只能有“重新核对结果”这一个动作。
+    const recoveryButtons = Array.from(page.querySelectorAll('button')).filter(button => !button.closest('[data-autopilot-panel]') && !button.closest('[data-work-run-report]'))
     expect(recoveryButtons.length).toBe(1)
     const reverify = Array.from(page.querySelectorAll('button')).find(button => button.textContent?.includes('重新核对结果'))
     expect(reverify).toBeTruthy()
@@ -602,6 +602,60 @@ describe('R2 完结操作回执与刷新', () => {
   })
 })
 
+
+describe('RV-13 助手摘要竞态', () => {
+  it('Given 切到新作品后旧项目报告迟到返回 When 询问运行报告 Then 只显示当前项目摘要', async () => {
+    const pending = new Map<string, (value: unknown) => void>()
+    const report = (chapters: number) => ({
+      summary: {
+        calls: chapters,
+        failedCalls: 0,
+        actualCostCents: 100,
+        firstPassRate: 1,
+        firstPassChapters: chapters,
+        receiptChapters: chapters,
+        qualityAverage: 80,
+        humanityAverage: 80,
+        selfHealActionCount: 0,
+        pendingDecisionCount: 0,
+        failureClasses: {},
+      },
+    })
+    harness.store = reactive({
+      currentProjectId: 'A',
+      project: { id: 'A', title: '甲书', runState: 'IDLE', blockReason: null, committedChapters: 0, revision: 1 },
+      overview: null,
+      pendingDecisionCount: 0,
+      settings: null,
+      advancedMode: false,
+      loadSettings: vi.fn(async () => null),
+      queryWorkRunReport: vi.fn(() => new Promise(resolve => {
+        pending.set(String(harness.store.currentProjectId), resolve)
+      })),
+    })
+    const page = await render(ProjectAssistantDock, { collapsed: false })
+    await nextTick()
+    harness.store.currentProjectId = 'B'
+    harness.store.project = { ...harness.store.project, id: 'B', title: '乙书' }
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+    await nextTick()
+    pending.get('B')!(report(2))
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+    await nextTick()
+    pending.get('A')!(report(1))
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+    await nextTick()
+    const input = page.querySelector('textarea')!
+    input.value = '看看运行报告'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    Array.from(page.querySelectorAll('button')).find(button => button.textContent?.includes('发送'))!.click()
+    for (let i = 0; i < 12; i++) await Promise.resolve()
+    await nextTick()
+    expect(page.textContent).toContain('模型调用 2 次')
+    expect(page.textContent).not.toContain('模型调用 1 次')
+  })
+})
 
 describe('R2 故事核心的用户边界', () => {
   it('Given 既有世界规则 When 保存故事核心 Then 不被前端固定模板覆盖', async () => {

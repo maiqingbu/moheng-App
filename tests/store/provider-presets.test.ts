@@ -34,6 +34,7 @@ describe('内置服务商预设', () => {
     expect(page).toContain('data-provider-preset')
     expect(page).toContain('@change="choosePreset"')
     expect(page).toContain('modelChoices(preset.value,models.value)')
-    expect((page.match(/list="provider-models"/g) ?? []).length).toBe(3)
+    // Three step models plus the optional RV-10 quality-mode override share the list.
+    expect((page.match(/list="provider-models"/g) ?? []).length).toBe(4)
   })
 })

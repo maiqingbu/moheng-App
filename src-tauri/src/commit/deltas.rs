@@ -3,7 +3,7 @@ use crate::generated::types::{
     KnowledgeDelta, ObligationDelta, ReaderDesireDelta, StateDelta,
 };
 use crate::hash::sha256_canonical;
-use libsql_rusqlite::Connection;
+use libsql_rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -72,6 +72,33 @@ fn is_single_valued_predicate(predicate: &str) -> bool {
     )
 }
 
+/// Chapter order used to keep late confirmations from rolling back later
+/// chapters. The chapters table is authoritative; synthetic test databases
+/// fall back to the trailing number in ids such as `chapter:3`.
+fn chapter_ordinal(
+    connection: &Connection,
+    project_id: &str,
+    chapter_id: Option<&str>,
+) -> Option<i64> {
+    let chapter_id = chapter_id?;
+    if let Ok(Some(number)) = connection
+        .query_row(
+            "SELECT chapter_no FROM chapters WHERE project_id=?1 AND chapter_id=?2",
+            libsql_rusqlite::params![project_id, chapter_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()
+    {
+        if let Some(number) = number {
+            return Some(number);
+        }
+    }
+    chapter_id
+        .rsplit(|character: char| !character.is_ascii_digit())
+        .next()
+        .and_then(|digits| digits.parse::<i64>().ok())
+}
+
 fn apply_canon(
     connection: &Connection,
     delta: &CanonDelta,
@@ -138,10 +165,39 @@ fn apply_canon(
         .flatten()
         .filter_map(Value::as_str)
         .map(ToOwned::to_owned);
+    let current_ordinal =
+        chapter_ordinal(connection, &project_id, delta.valid_from_chapter_id.as_deref());
     for previous_fact_id in payload_string(payload, "supersedesFactId")
         .into_iter()
         .chain(also_superseded)
     {
+        let previous: Option<(Option<String>, Option<String>)> = connection
+            .query_row(
+                "SELECT superseded_by, valid_from_chapter_id FROM canon_facts WHERE project_id=?1 AND fact_id=?2",
+                libsql_rusqlite::params![project_id, previous_fact_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((superseded_by, previous_chapter)) = previous else {
+            return Err(invalid(format!(
+                "retcon source fact is not a current fact: {previous_fact_id}"
+            )));
+        };
+        if superseded_by.is_some() {
+            return Err(invalid(format!(
+                "retcon source fact is not a current fact: {previous_fact_id}"
+            )));
+        }
+        // RV-04: a late revision confirmation never closes a fact that belongs
+        // to a later chapter.
+        if let (Some(current), Some(previous)) = (
+            current_ordinal,
+            chapter_ordinal(connection, &project_id, previous_chapter.as_deref()),
+        ) {
+            if previous > current {
+                continue;
+            }
+        }
         let updated = connection.execute(
             "UPDATE canon_facts SET superseded_by=?1,updated_at=?2 WHERE project_id=?3 AND fact_id=?4 AND superseded_by IS NULL",
             libsql_rusqlite::params![delta.fact_id, now, project_id, previous_fact_id],
@@ -155,16 +211,60 @@ fn apply_canon(
     // Canonical duplicates and single-valued predicates: the newest fact is
     // the current one. A restated value closes the earlier copy; a new value
     // closes every older current value of the same subject and predicate.
+    // RV-04: only facts from this chapter or earlier are closed; a late
+    // confirmation of chapter N is itself marked historical when N+1 already
+    // owns the current value.
     if let Some(chapter) = &delta.valid_from_chapter_id {
-        if is_single_valued_predicate(&predicate) {
-            connection.execute(
-                "UPDATE canon_facts SET superseded_by=?1, valid_to_chapter_id=COALESCE(valid_to_chapter_id,?2), updated_at=?3 WHERE project_id=?4 AND subject_id=?5 AND predicate=?6 AND fact_id<>?1 AND superseded_by IS NULL",
-                libsql_rusqlite::params![delta.fact_id, chapter, now, project_id, subject_id, predicate],
+        let candidates: Vec<(String, Option<String>)> = if is_single_valued_predicate(&predicate)
+        {
+            let mut statement = connection.prepare(
+                "SELECT fact_id, valid_from_chapter_id FROM canon_facts WHERE project_id=?1 AND subject_id=?2 AND predicate=?3 AND fact_id<>?4 AND superseded_by IS NULL",
             )?;
+            let rows = statement.query_map(
+                libsql_rusqlite::params![project_id, subject_id, predicate, delta.fact_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
         } else {
+            let mut statement = connection.prepare(
+                "SELECT fact_id, valid_from_chapter_id FROM canon_facts WHERE project_id=?1 AND subject_id=?2 AND predicate=?3 AND object_json=?4 AND fact_id<>?5 AND superseded_by IS NULL",
+            )?;
+            let rows = statement.query_map(
+                libsql_rusqlite::params![
+                    project_id,
+                    subject_id,
+                    predicate,
+                    object_json,
+                    delta.fact_id
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut newer_current: Option<(String, Option<String>, i64)> = None;
+        for (other_fact_id, other_chapter) in candidates {
+            let other_ordinal =
+                chapter_ordinal(connection, &project_id, other_chapter.as_deref());
+            if let (Some(current), Some(other)) = (current_ordinal, other_ordinal) {
+                if other > current {
+                    if newer_current
+                        .as_ref()
+                        .is_none_or(|(_, _, best)| other > *best)
+                    {
+                        newer_current = Some((other_fact_id, other_chapter, other));
+                    }
+                    continue;
+                }
+            }
             connection.execute(
-                "UPDATE canon_facts SET superseded_by=?1, valid_to_chapter_id=COALESCE(valid_to_chapter_id,?2), updated_at=?3 WHERE project_id=?4 AND subject_id=?5 AND predicate=?6 AND object_json=?7 AND fact_id<>?1 AND superseded_by IS NULL",
-                libsql_rusqlite::params![delta.fact_id, chapter, now, project_id, subject_id, predicate, object_json],
+                "UPDATE canon_facts SET superseded_by=?1, valid_to_chapter_id=COALESCE(valid_to_chapter_id,?2), updated_at=?3 WHERE project_id=?4 AND fact_id=?5 AND superseded_by IS NULL",
+                libsql_rusqlite::params![delta.fact_id, chapter, now, project_id, other_fact_id],
+            )?;
+        }
+        if let Some((newer_id, newer_chapter, _)) = newer_current {
+            connection.execute(
+                "UPDATE canon_facts SET superseded_by=?1, valid_to_chapter_id=COALESCE(valid_to_chapter_id,?2), updated_at=?3 WHERE project_id=?4 AND fact_id=?5 AND superseded_by IS NULL",
+                libsql_rusqlite::params![newer_id, newer_chapter, now, project_id, delta.fact_id],
             )?;
         }
     }
@@ -195,6 +295,46 @@ fn apply_canon(
         )?;
         connection.execute("INSERT INTO canon_relations(relation_id, project_id, subject_id, predicate, object_id, valid_from_chapter_id, valid_to_chapter_id, authority_level, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) ON CONFLICT(relation_id) DO UPDATE SET subject_id=excluded.subject_id, predicate=excluded.predicate, object_id=excluded.object_id, valid_from_chapter_id=excluded.valid_from_chapter_id, valid_to_chapter_id=excluded.valid_to_chapter_id, authority_level=excluded.authority_level, updated_at=excluded.updated_at", libsql_rusqlite::params![relation_id, project_id, subject_id, delta.predicate, object_id, delta.valid_from_chapter_id, delta.valid_to_chapter_id, delta.authority_level.as_ref().map(crate::repositories::artifacts::enum_string).transpose()?.unwrap_or_else(|| "C".into()), now])?;
         inserted += i64::from(!relation_existed);
+        // RV-04: a new current relation closes the previous current relation
+        // for the same directed subject/predicate/object pair, again respecting
+        // chapter order so a late confirmation never rolls back later chapters.
+        if let Some(chapter) = &delta.valid_from_chapter_id {
+            let current_ordinal = chapter_ordinal(connection, &project_id, Some(chapter));
+            let mut statement = connection.prepare(
+                "SELECT relation_id, valid_from_chapter_id FROM canon_relations WHERE project_id=?1 AND subject_id=?2 AND predicate=?3 AND object_id=?4 AND relation_id<>?5 AND superseded_by IS NULL",
+            )?;
+            let rows = statement.query_map(
+                libsql_rusqlite::params![project_id, subject_id, delta.predicate, object_id, relation_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )?;
+            let candidates = rows.collect::<Result<Vec<_>, _>>()?;
+            let mut newer_current: Option<(String, Option<String>, i64)> = None;
+            for (other_relation_id, other_chapter) in candidates {
+                let other_ordinal =
+                    chapter_ordinal(connection, &project_id, other_chapter.as_deref());
+                if let (Some(current), Some(other)) = (current_ordinal, other_ordinal) {
+                    if other > current {
+                        if newer_current
+                            .as_ref()
+                            .is_none_or(|(_, _, best)| other > *best)
+                        {
+                            newer_current = Some((other_relation_id, other_chapter, other));
+                        }
+                        continue;
+                    }
+                }
+                connection.execute(
+                    "UPDATE canon_relations SET superseded_by=?1, valid_to_chapter_id=COALESCE(valid_to_chapter_id,?2), updated_at=?3 WHERE project_id=?4 AND relation_id=?5 AND superseded_by IS NULL",
+                    libsql_rusqlite::params![relation_id, chapter, now, project_id, other_relation_id],
+                )?;
+            }
+            if let Some((newer_id, newer_chapter, _)) = newer_current {
+                connection.execute(
+                    "UPDATE canon_relations SET superseded_by=?1, valid_to_chapter_id=COALESCE(valid_to_chapter_id,?2), updated_at=?3 WHERE project_id=?4 AND relation_id=?5 AND superseded_by IS NULL",
+                    libsql_rusqlite::params![newer_id, newer_chapter, now, project_id, relation_id],
+                )?;
+            }
+        }
     }
     if let Some(event_type) = &delta.event_type {
         let chapter_id = payload_string(payload, "chapterId")
@@ -401,11 +541,27 @@ fn apply_state(
         crate::generated::validators::validate_task_progress(&value_json).map_err(invalid)?;
         crate::narrative::validate_task_progress_semantics(&value_json).map_err(invalid)?;
     }
-    let existed = row_exists(
-        connection,
-        "SELECT EXISTS(SELECT 1 FROM state_deltas WHERE project_id = ?1 AND state_id = ?2)",
-        libsql_rusqlite::params![project_id, delta.state_id],
-    )?;
+    let existing_chapter: Option<Option<String>> = connection
+        .query_row(
+            "SELECT chapter_id FROM state_deltas WHERE project_id = ?1 AND state_id = ?2",
+            libsql_rusqlite::params![project_id, delta.state_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // RV-04: a late confirmation of chapter N must not overwrite task progress
+    // already advanced by a later chapter. Only overwrite when the incoming
+    // chapter is the same or newer than the stored row.
+    if let Some(Some(existing_chapter)) = existing_chapter.as_ref() {
+        if let (Some(existing_ordinal), Some(incoming_ordinal)) = (
+            chapter_ordinal(connection, &project_id, Some(existing_chapter)),
+            chapter_ordinal(connection, &project_id, delta.chapter_id.as_deref()),
+        ) {
+            if existing_ordinal > incoming_ordinal {
+                return Ok(0);
+            }
+        }
+    }
+    let existed = existing_chapter.is_some();
     connection.execute("INSERT INTO state_deltas(state_id, project_id, state_type, value_json, chapter_id, payload_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) ON CONFLICT(state_id) DO UPDATE SET state_type=excluded.state_type, value_json=excluded.value_json, chapter_id=excluded.chapter_id, payload_json=excluded.payload_json, updated_at=excluded.updated_at", libsql_rusqlite::params![delta.state_id, project_id, delta.state_type, serde_json::to_string(&delta.value_json.clone().unwrap_or_default())?, delta.chapter_id, map_json(delta.payload_json.as_ref().map(|x| x as &BTreeMap<String, Value>))?, now])?;
     Ok(i64::from(!existed))
 }
@@ -633,9 +789,10 @@ mod relation_identity_tests {
     fn database() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE project_meta(project_id TEXT); INSERT INTO project_meta VALUES ('p');
+            CREATE TABLE chapters(chapter_id TEXT PRIMARY KEY, project_id TEXT, chapter_no INTEGER);
             CREATE TABLE canon_facts(fact_id TEXT PRIMARY KEY, project_id TEXT, subject_id TEXT, predicate TEXT, object_json TEXT, valid_from_chapter_id TEXT, valid_to_chapter_id TEXT, story_time_from TEXT, story_time_to TEXT, source_artifact_id TEXT, source_version INTEGER, source_chapter_id TEXT, evidence_range_json TEXT, authority_level TEXT, created_at TEXT, updated_at TEXT, superseded_by TEXT);
-            CREATE TABLE canon_relations(relation_id TEXT PRIMARY KEY, project_id TEXT, subject_id TEXT, predicate TEXT, object_id TEXT, valid_from_chapter_id TEXT, valid_to_chapter_id TEXT, authority_level TEXT, created_at TEXT, updated_at TEXT);
-            INSERT INTO canon_relations VALUES ('relation:one','p','陆照','relationship','柳明漪','chapter:3',NULL,'C','now','now');").unwrap();
+            CREATE TABLE canon_relations(relation_id TEXT PRIMARY KEY, project_id TEXT, subject_id TEXT, predicate TEXT, object_id TEXT, valid_from_chapter_id TEXT, valid_to_chapter_id TEXT, authority_level TEXT, created_at TEXT, updated_at TEXT, superseded_by TEXT);
+            INSERT INTO canon_relations(relation_id,project_id,subject_id,predicate,object_id,valid_from_chapter_id,valid_to_chapter_id,authority_level,created_at,updated_at) VALUES ('relation:one','p','陆照','relationship','柳明漪','chapter:3',NULL,'C','now','now');").unwrap();
         conn
     }
 
@@ -774,6 +931,170 @@ mod relation_identity_tests {
                 r#"{"itemId":"U盘"}"#.to_string()
             ]
         );
+    }
+
+    #[test]
+    fn rv04_a_late_single_value_confirmation_never_rolls_back_a_later_chapter() {
+        let conn = database();
+        apply_canon(&conn, &alive_fact("fact:later", "chapter:5"), "now", true).unwrap();
+        apply_canon(&conn, &alive_fact("fact:late", "chapter:3"), "later", true).unwrap();
+        let (superseded, valid_to): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT superseded_by,valid_to_chapter_id FROM canon_facts WHERE fact_id='fact:late'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(superseded.as_deref(), Some("fact:later"));
+        assert_eq!(valid_to.as_deref(), Some("chapter:5"));
+        let later_current: Option<String> = conn
+            .query_row(
+                "SELECT superseded_by FROM canon_facts WHERE fact_id='fact:later'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(later_current, None);
+        let current: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM canon_facts WHERE subject_id='沈砚' AND superseded_by IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(current, 1);
+    }
+
+    #[test]
+    fn rv04_explicit_supersede_cannot_close_a_later_chapter_fact() {
+        let conn = database();
+        apply_canon(&conn, &alive_fact("fact:later", "chapter:5"), "now", true).unwrap();
+        let mut late: CanonDelta = serde_json::from_value(json!({
+            "factId":"fact:late","subjectId":"沈砚","predicate":"status",
+            "objectJson":{"value":"changed"},"validFromChapterId":"chapter:3",
+            "payloadJson":{"supersedesFactId":"fact:later"}
+        })).unwrap();
+        late.payload_json
+            .as_mut()
+            .unwrap()
+            .insert("supersedesFactId".into(), json!("fact:later"));
+        apply_canon(&conn, &late, "later", true).unwrap();
+        let later: Option<String> = conn
+            .query_row(
+                "SELECT superseded_by FROM canon_facts WHERE fact_id='fact:later'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(later, None);
+    }
+
+    #[test]
+    fn rv04_a_relation_update_closes_only_the_same_directed_pair() {
+        let conn = database();
+        conn.execute_batch(
+            "INSERT INTO canon_relations(relation_id,project_id,subject_id,predicate,object_id,valid_from_chapter_id,valid_to_chapter_id,authority_level,created_at,updated_at) VALUES ('relation:two','p','陆照','relationship','柳明漪','chapter:4',NULL,'C','now','now');INSERT INTO canon_relations(relation_id,project_id,subject_id,predicate,object_id,valid_from_chapter_id,valid_to_chapter_id,authority_level,created_at,updated_at) VALUES ('relation:three','p','陆照','relationship','顾青','chapter:6',NULL,'C','now','now');INSERT INTO canon_relations(relation_id,project_id,subject_id,predicate,object_id,valid_from_chapter_id,valid_to_chapter_id,authority_level,created_at,updated_at) VALUES ('relation:older','p','陆照','relationship','顾青','chapter:3',NULL,'C','now','now');",
+        )
+        .unwrap();
+        let mut update: CanonDelta = serde_json::from_value(json!({
+            "factId":"fact:relation","subjectId":"陆照","predicate":"relationship",
+            "objectJson":{"objectId":"顾青"},"relationId":"relation:four",
+            "validFromChapterId":"chapter:5","payloadJson":{"objectId":"顾青"}
+        }))
+        .unwrap();
+        update.payload_json
+            .as_mut()
+            .unwrap()
+            .insert("objectId".into(), json!("顾青"));
+        apply_canon(&conn, &update, "now", true).unwrap();
+        let other_object: Option<String> = conn
+            .query_row(
+                "SELECT superseded_by FROM canon_relations WHERE relation_id='relation:two'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_object, None, "different object relations stay current");
+        let older_same_pair: String = conn
+            .query_row(
+                "SELECT superseded_by FROM canon_relations WHERE relation_id='relation:older'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(older_same_pair, "relation:four");
+        let newer: Option<String> = conn
+            .query_row(
+                "SELECT superseded_by FROM canon_relations WHERE relation_id='relation:three'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(newer, None);
+        let late: String = conn
+            .query_row(
+                "SELECT superseded_by FROM canon_relations WHERE relation_id='relation:four'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(late, "relation:three");
+    }
+
+    #[test]
+    fn rv04_a_late_state_delta_does_not_overwrite_later_progress() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_meta(project_id TEXT); INSERT INTO project_meta VALUES ('p');
+             CREATE TABLE chapters(chapter_id TEXT PRIMARY KEY, project_id TEXT, chapter_no INTEGER);
+             CREATE TABLE state_deltas(state_id TEXT PRIMARY KEY, project_id TEXT, state_type TEXT, value_json TEXT, chapter_id TEXT, payload_json TEXT, created_at TEXT, updated_at TEXT);",
+        )
+        .unwrap();
+        let state = |chapter: &str, status: &str| -> StateDelta {
+            serde_json::from_value(json!({
+                "stateId":"task:one","stateType":"custom","chapterId":chapter,
+                "valueJson":{"status":status},"payloadJson":{}
+            }))
+            .unwrap()
+        };
+        apply_state(&conn, &state("chapter:5", "DONE"), "now").unwrap();
+        apply_state(&conn, &state("chapter:3", "ACTIVE"), "later").unwrap();
+        let (chapter, value): (String, String) = conn
+            .query_row(
+                "SELECT chapter_id,value_json FROM state_deltas WHERE state_id='task:one'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(chapter, "chapter:5");
+        assert!(value.contains("DONE"));
+    }
+
+    #[test]
+    fn rv04_late_fact_multi_value_duplicate_keeps_later_chapter_current() {
+        let conn = database();
+        let owns = |id: &str, item: &str, chapter: &str| -> CanonDelta {
+            serde_json::from_value(
+                json!({"factId":id,"subjectId":"沈砚","predicate":"owns_item",
+                "objectJson":{"itemId":item},"validFromChapterId":chapter,"authorityLevel":"C"}),
+            )
+            .unwrap()
+        };
+        apply_canon(&conn, &owns("fact:usb-later", "U盘", "chapter:4"), "now", true).unwrap();
+        apply_canon(&conn, &owns("fact:usb-late", "U盘", "chapter:2"), "later", true).unwrap();
+        let current: Vec<String> = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT fact_id FROM canon_facts WHERE subject_id='沈砚' AND predicate='owns_item' AND superseded_by IS NULL ORDER BY fact_id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(current, vec!["fact:usb-later".to_string()]);
     }
 
     #[test]

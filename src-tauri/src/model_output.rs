@@ -562,5 +562,12 @@ mod tests {
         assert!(source.contains("keep the existing mix of fragments"));
         assert!(source.contains("confirmNarrativeIssues lists the candidates to check"));
         assert!(source.contains("no note about length"));
+        // Zhuque calibration: the mandatory short-sentence rule and its
+        // replacements must not come back, and skills must be enforced.
+        assert!(source.contains("Let sentence and paragraph length rise and fall"));
+        assert!(!source.contains("Write mostly short, jagged sentences"));
+        assert!(source.contains("craftGuidance.skills are mandatory rules, not advice"));
+        assert!(source.contains("using the methods in craftGuidance as mandatory rules"));
+        assert!(source.contains("Treat craftGuidance and its enforcement checkpoints as mandatory"));
     }
 }

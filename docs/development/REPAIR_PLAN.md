@@ -583,3 +583,363 @@ Codex 负责后台判断和正式写入。TRAE CN 负责桌面入口、提示和
 
 - Rust：`cargo test --lib` **735 通过 / 0 失败**（`autopilot::` 17 项）；全量 `cargo test --tests --no-fail-fast` **85 个测试目标、1,776 通过 / 0 失败 / 31 忽略**（含新增 `b08_h03` 1 项与 `autopilot::tests` 1 项）；`cargo check --bins` 通过（仅既有 `production.rs` 1 条 noop warning）。
 - 前端/合同/架构：`npm run typecheck`、`npm run verify`（90 源文件/82 边界文件）、`npm run verify:contracts`（23 valid / 37 invalid、26 golden、drift-check 无差异）、`npm run verify:product-ux`（Node 49 + Vitest 7 文件 41 项）、`npm test`（Node 409 项：408 通过/1 跳过/0 失败 + Vitest 65 文件 389 项）全部通过。
+
+## 2026-12-28 S2 离线质量能力交付记录（S2-1 + S2-4 G1/G2/G3/G6/G7 + S2-3）
+
+基准确认：工作区 `6930994`（S0/S1 批次已提交并推送），本轮从该提交起未提交、未推送；未新增表、迁移、Engine 或错误码，未调用真实模型、未产生费用；未触碰原始作品库，回放样本来自既有验收证据与隔离副本导出。
+
+- **S2-1 朱雀对齐代理指标与黄金回放集**：`contracts/rules/humanity-r1.json` 升版 `humanity.r2`；`humanity.rs` 新增 `oralMarkerPer1k`（下限 8/千字）、`narrationSingleSentenceShare`/`narrationAvgChars`（叙述段 ≥20、单句占比 >85%、平均 ≤25 字判分镜体）、`writtenParaphraseHits`；`tests/fixtures/humanity_replay/` 固化 2026-12-27 真实 6 章（朱雀人工 13.14/0/0/0/0/0）、golden3 三章（0/0/31.07）与合成正控共 10 个样本；`tests/humanity_replay.rs` 断言 9 个已知未达样本全部 attention/risk、正控 ok 且分数最高、重复回放 score/status/findings 稳定。p106 ch26 v5 正文未在工作区，仅在 manifest 以 `unavailable` 登记原因，未伪造样本；代理指标不替代朱雀官方人工复测。
+- **S2-4 G1 前文结构化摘要**：`ChapterHistory::extend_continuation_input` 输出 `priorNarrativeBrief`（章合同目标/角色/场次类型/结尾 + 末段摘录 + 本章实际事件），`recentCommittedProse` 从每章末尾 2500 字改为最多 600 字；`production.rs` 白名单放行新字段，`copies_prior_chapter` 统一换行与排版规范化保留整章复制兜底；更新 `craft_v3_writing`/`b2_red_behavior` 对应断言。
+- **S2-4 G3 场次后果与交付**：`chapter-plan-r2.schema.json` 的 `craft.landmarks[]` 增加必填 `newConsequence`；`planning.rs` 规范化保留并在缺失时丢弃；`craft_plan.rs` 结构检查要求 `newConsequence` 与 `action` 非空；`provider.rs` 计划/写手提示与预算测试同步；生成合同已重生成。
+- **S2-4 G6/G7 文体与占位人名**：`chapter_craft.rs` 新增 `paragraph_style_findings`、`placeholder_name_hits/findings`、`plan_placeholder_name_problems`，接入 `text_integrity_findings` 与 `craft_plan::plan_problems`；章纲/正文出现「保安甲」「路人乙」「王某」「某某」或全分镜体先改写，改写后仍在按既有 `B08_TEXT_INTEGRITY` 扣章；写手提示要求仅用故事底稿/章纲人名、禁止占位名与全分镜体。夹具覆盖：G1 摘要与 600 字摘录、G3 缺后果退回、G6 分镜体与混合叙述、G7 正文/章纲占位人名。
+- **S2-4 G2 作者纠正范围持续复核**：复核写入 `repositories/work_memory.rs::subject_known` 与 `craft_plan.rs` 规划/写手过滤。修复近名扩展子串误放行：canon 实体只按 `canonical_name` 精确匹配，不再接受 `subject` 包含实体名（如「老董生」借「老董」）；单字碎片只接受 canon 实体名或 StoryBible 结构化字段精确值，不再因出现在长文本中而放行。夹具新增：物件纠正「围裙」仅在章纲内容点名时进入写手输入，作品级规矩始终下发；撤销后新构建的规划/写作输入都移除该纠正；canon 实体存在时「老董生」「老」「围」均返回 `WM2_CORRECTION_SUBJECT_UNKNOWN`，精确实体名仍可写入。无新表/错误码。
+- **S2-3 人味自修闭环（离线部分）**：写前 RENDER 输入注入 `humanityAnchor`（由 `humanity.r2` 合同派生，含口语粗糙度下限、禁用模板句/书面转述、反分镜体、保留毛边等硬约束，并加入 `RENDER_CHAPTER_CRAFT` 白名单）；写后代理非 ok 触发一次有界定向改写（strict 对 attention/risk，balanced 仅 risk），守卫同时要求章节长度范围、不增重复/重复句、分数提高且口语标记与对话语气词不回退、受保护人名地名与数字 token 不丢，任一不满足整条拒绝；改写结果（策略/前后分数状态/应用条数/拒绝原因/守卫名）写入 `craft_skills.humanity.rewrite` 并附着质量报告 `humanity.rewrite`。`chapter_quality` 严格策略将人味非 ok 记为 `SOFT_HUMANITY` 阻断原因（`quality:humanity` `blocking=true`/`HOLD`），改写后仍非 ok 以既有 `B08_QUALITY_NOT_PASS` 扣章、不静默提交，自动驾驶沿用既有重试上限有界重新生成；balanced 仍只记录。测试：`chapter_quality` 新增 strict/balanced 人味门槛矩阵；新增 `tests/humanity_repair.rs` 夹具覆盖非达标样本定向改写后分数改善且事实/长度/专名保持、改数字/删专名被拒、锚点内容。真实 6 章人味阈值与朱雀复测仍延期。
+- **离线门禁**：`cargo test --tests --no-fail-fast` 87 个目标 1,785 通过/0 失败/31 忽略；`cargo check --all-targets` 通过；`npm run typecheck`、`npm run verify`（90 源文件/82 边界文件）、`npm run verify:contracts`（23 valid / 37 invalid、26 golden、drift-check 无差异）、`npm run verify:product-ux`（Node 49 + Vitest 7 文件 41 项）、`npm test`（Node 409 项：408 通过/1 跳过/0 失败 + Vitest 65 文件 389 项）全部通过。
+- **延期/待办**：真实模型跨章 6 章/10 章自动运行、朱雀官方页面复测人工特征阈值、桌面 WebDriver 暂停/继续、p106 ch26 正文归档回放；后续按 S3 平台化路线推进。
+
+## 2026-12-28 S3-5 每书只读运行报告与本地任务/模型网关边界（离线）
+
+### 范围与约束
+
+- 执行计划 S3-5 离线可执行部分：每书只读运行报告（调用/费用/失败分类/质量趋势/人味代理/人工干预点/自愈动作）、本地导出 JSON、生产中心与助手可查、稳定本地任务/模型网关接口边界文档化与契约测试。
+- 不重构服务端、不接真实模型、不调用朱雀、不新增表/迁移/Engine/错误码；报告只投影既有权威表，不成为第二权威；不提交、不推送。
+
+### 实现
+
+- **只读投影**：新增 `src-tauri/src/repositories/work_report.rs`（`repositories/mod.rs` 导出），`WORK_RUN_REPORT_SCHEMA="work-run-report.r1"`、来源 `LOCAL_READ_ONLY_PROJECTION`，`work_run_report(connection, project_id)` 输出：
+  - `summary`：已提交章数/字数、正式回执章数、首次过闸章数与比率、实际费用与调用/失败数、质量均分、人味均分/非达标章/定向改写章、失败分类计数、自愈动作数、待决定与待变更申请数。
+  - `chapters[]`：章号/标题/状态/字数/调用/失败/费用/token 与回执摘要；从 `ProductionReceipt` 的 `craftSkills.proseReview.editsApplied/discarded` 与 `craftSkills.continuity.unresolved` 计算首次过闸；人味取 `craftSkills.humanity` 的最终分数/状态/策略/改写记录；`qualityTrend[]` 按章给出质量与人味趋势。
+  - `autopilot`：`production_events` 中的自动动作、自愈动作（`RETRY_CHAPTER`/`REGENERATE_CHAPTER`/`RESUME_CHAPTER`）、失败与暂停；`failureClasses` 兼容 `payload.failure.class`/`payload.failureClass`/`payload.failure.failureClass`。
+  - `manualInterventions`：待处理决定（`decisions` OPEN/PENDING）与变更申请统计/待处理（`change_requests` 非终态）。
+- **导出与命令**：`export.rs::write_work_run_report_json` 原子写出 `work-run-report.json`（`.writing` 临时文件 + rename，pretty JSON）；`commands.rs` 新增 `query_work_run_report_impl`/`export_work_run_report_impl` 与 Tauri 命令 `query_work_run_report`/`export_work_run_report` 并注册，导出返回 `fileName/finalPath/schema/projectId`。
+- **生产中心**：`ProductionCenter.vue` 在写作页底部新增 `[data-work-run-report]` 只读面板：总览、质量与人味趋势、失败分类与自愈动作、待人工处理、刷新与 `[data-export-work-run-report]` 导出按钮（显示导出路径）。`contracts.ts` 增加 `WorkRunReport` 等类型与 `queryWorkRunReport`/`exportWorkRunReport`，`frontendPort.ts`/`demoPort.ts`/`projectStore.ts` 接通。
+- **助手可查**：`jarvis.ts` 的 `JarvisContext` 增加可选 `runReport` 摘要；`resolveJarvisIntent` 回答运行报告/调用统计/失败分类/自愈动作问题并指向写作页；`ProjectAssistantDock.vue` 按当前作品加载只读报告摘要（加载失败不阻断其他问答）。
+- **接口边界文档与契约测试**：新增 `docs/architecture/LOCAL_TASK_MODEL_GATEWAY_BOUNDARY.md`，记录任务入口（既有命令/`ChapterStage`/自动驾驶只走命令入口）、模型网关（`ProductionModelGateway`、`ProviderAdapter`、`ModelTransport` 职责）、只读报告（`work-run-report.r1` 与导出只读），明确不做服务端重构、不新增表；新增 `tests/s3_work_run_report.rs`（2 项：字段投影与 JSON 导出解析/无残留临时文件）与 `tests/interface-boundary.test.mjs`；`tests/store/jarvis.test.ts` 增加运行报告问答用例；`r2-document-ui-alignment.test.ts` 恢复区按钮统计排除 `[data-work-run-report]`（运行报告为独立只读面板）。
+- **活文档**：同步 `PRODUCTION_RULES.md`、`PRODUCT_REQUIREMENTS_CURRENT.md`、`REPAIR_PLAN.md`、`PROJECT_PROGRESS.md`、`CODE_MAP.md`、`CODE_MAP_DETAILED.md`。
+
+### 边界
+
+- 无新表、无迁移、无新 Engine、无新错误码、`TABLE_MAP` 无变化；报告只读不改写作品、账本或决定。
+- 未调用真实模型、未使用朱雀/模型配额、无新增费用；未提交、未推送。
+- 真实模型费用/调用样本验收、S3-3 真实验收、S3-4 Windows 签名打包与 S2 真模/朱雀/桌面 WebDriver 项继续延期。
+
+### 验证结果
+
+- Rust：`cargo check --all-targets` 通过；`cargo test --tests --no-fail-fast` **88 个测试目标、1,787 通过 / 0 失败 / 31 忽略**（新增 `s3_work_run_report` 2 项；沿用既有 1 条 `production.rs` noop warning）。
+- 前端与合同/架构：`npm run typecheck` 通过；`npm run verify`（90 源文件 / 82 边界文件）通过；`npm run verify:contracts`（23 valid / 37 invalid、26 golden、drift-check 无差异）通过；`npm run verify:product-ux`（Node 49 + Vitest 7 文件 41 项）通过；`npm test`（Node 410 项：409 通过 / 1 跳过 / 0 失败 + Vitest 65 文件 390 项）通过。
+
+## 2026-12-28 S3-1 本地多书自动队列（离线）
+
+### 范围与约束
+
+- 执行计划 S3-1 离线可执行部分：本地多作品自动任务队列，串行/受控推进，按优先级、预算、状态调度；复用既有 `autopilot_run`、作品库与自动进度投影，不新增队列表/迁移/Engine/错误码。
+- 暂停、取消、停下或失败只作用于对应作品，其他作品继续；两套独立作品库的临时项目验证隔离。不调用真实模型、不消耗朱雀/模型配额、不提交、不推送。
+
+### 实现
+
+- **调度服务**：新增 `src-tauri/src/autopilot/queue.rs`（`autopilot/mod.rs` 导出），`AUTOPILOT_QUEUE_SCHEMA="autopilot-queue.r1"`、来源 `EXISTING_PROJECTIONS`、`run_autopilot_queue_impl(state, request)`：
+  - 请求 `items[{projectId, priority?, targetChapters?, autoHandoff?, maxChapterAttempts?}]`、`pausedProjectIds`、`cancelledProjectIds`、`maxProjects`（默认 4、上限 20）、`requestedAt`；按优先级降序稳定排序并去重。
+  - 资格从 `query_project_library_impl` 与 `query_autopilot_status_impl` 读取：跳过无作品、已归档、不可读取、导演模式、待作者决定、已暂停/取消、正在执行中的章节任务、本月预算已用完（读既有 `project_settings.monthlyBudget` 对比作品库已用费用）。
+  - 每轮为合格作品各调用一次既有 `run_autopilot_command_impl(maxSteps=1)`，返回 `items[{projectId,title,priority,status,executed,continue,reason,failureClass,committedChapters,pendingDecisions,runState}]`、`hasMore`、`executed`；停下/失败的 `continue=false`，失败只停留该作品，其他作品照常推进。
+- **命令**：`commands.rs` 新增 `run_autopilot_queue_impl` 与异步 Tauri 命令 `run_autopilot_queue` 并注册。
+- **前端**：`contracts.ts` 新增队列 DTO 与 `FrontendPort.runAutopilotQueue`；`frontendPort.ts` 映射 `run_autopilot_queue`，`demoPort.ts` 演示实现；`projectLibraryStore.ts` 新增队列行/控制/错误/提示/选项与 `prepareAutopilotQueue`、`moveAutopilotQueueRow`、`startAutopilotQueue`、`pauseAutopilotQueue`、`resumeAutopilotQueue`、`cancelAutopilotQueue`、`pause/resume/cancelAutopilotQueueRow`、`clearAutopilotQueue`，每轮仅提交有效队列项并合并返回结果、刷新作品库，响应只作用于本轮请求的作品；新增 `AutoPilotQueuePanel.vue`（作品库页首：勾选全自动作品、上移/下移优先级、目标章数/每轮上限/卷末交接、开始/暂停/继续/取消队列、单项暂停/恢复/移出、中文状态与失败分类）接入 `ProjectLibrary.vue`，加入 `verify-product-ux.mjs` 活动页面清单。
+- **接口边界文档**：`docs/architecture/LOCAL_TASK_MODEL_GATEWAY_BOUNDARY.md` 补充多书队列边界（调度层只调既有单书步骤、请求作用域暂停取消、失败隔离），`tests/interface-boundary.test.mjs` 锁定 `run_autopilot_queue`、`autopilot-queue.r1` 与前端接线。
+- **活文档**：同步 `PRODUCTION_RULES.md`、`PRODUCT_REQUIREMENTS_CURRENT.md`、`REPAIR_PLAN.md`、`PROJECT_PROGRESS.md`、`CODE_MAP.md`、`CODE_MAP_DETAILED.md`。
+
+### 边界
+
+- 无新表、无迁移、无新 Engine、无新错误码、`TABLE_MAP` 无变化；队列状态不持久化，每轮从既有作品库与自动进度投影重建，重启后按最新状态继续。
+- 队列暂停/取消是队列调度控制，不替代写作页对活动章节的既有暂停/取消能力；正在执行的一步在当前调用返回后停下。
+- 未调用真实模型、未使用朱雀/模型配额、无新增费用；未提交、未推送。
+
+### 验证结果
+
+- Rust：`cargo test --tests --no-fail-fast` **88 个测试目标、1,791 通过 / 0 失败 / 31 忽略**（新增 `autopilot::queue::tests` 3 项、`b08_h03::s3_1_autopilot_queue_advances_two_isolated_projects_and_keeps_pause_scoped` 1 项）；`cargo check --all-targets` 通过（沿用既有 `production.rs` noop warning）。
+- 前端与合同/架构：`npm run typecheck` 通过；`npm run verify`（91 源文件 / 83 边界文件）通过；`npm run verify:contracts`（23 valid / 37 invalid、26 golden、drift-check 无差异）通过；`npm run verify:product-ux`（Node 49 + Vitest 7 文件 41 项）通过；`npm test`（Node 410 项：409 通过 / 1 跳过 / 0 失败 + Vitest 66 文件 396 项，新增 `tests/store/s3-multi-book-queue.test.ts` 6 项）通过。
+
+## 2026-12-28 S3-4 离线批量导出与投稿清单联动
+
+### 范围与约束
+
+- 执行计划 S3-4 的离线可执行部分：全书自动批量导出、投稿清单（字数门槛、平台清单）与导出联动，保持既有全书/分卷/版本导出与 S3-5 运行报告导出不变；Windows MSI 构建/签名/安装回归、macOS 安装包复验与真实模型链路证据仍依赖外部环境。
+- 不新增表/迁移/Engine/错误码；不修改正文、账本或投稿清单；不调用真实模型、不消耗朱雀/模型配额、不提交、不推送。
+
+### 实现
+
+- **批量导出服务**：新增 `src-tauri/src/submission_batch.rs`（`lib.rs` 导出），`SUBMISSION_BATCH_SCHEMA="submission-batch.r1"`、来源 `EXISTING_EXPORT_AND_SUBMISSION_PROJECTIONS`、`export_submission_batch_impl(state, request)`：
+  - 请求 `requestId`、`projectIds`（1..=20，去重）、`outputDir`（必须有效绝对目录）、`requestedAt`；逐书复用既有 `export::create_export` 导出全书 TXT（沿用现有导出回执、原子写、SHA 校验与既有导出目录检查）。
+  - 导出后读取既有 `query_production_center_impl` 的 `signing.submissionChecklist`，用实际导出的章节数与无空白字符数对照清单：输出 `chaptersMatch`/`wordsMatch`/`consistent`、逐平台 `minimumWords`/`missingWords`/`meetsWordGate`/`meetsChapterGate`/`checklistReady`/`readyForSubmission`；清单缺失时明确 `available=false` 与说明，不伪造。
+  - 单书失败只记该作品失败原因并继续其他作品；整体状态 `COMPLETED`/`PARTIAL`/`FAILED`；批次结果原子写入所选导出目录 `submission-batch.json`（`.writing` 临时文件 + rename，pretty JSON），返回 `manifestPath`/`manifestSha256`。
+- **命令**：`commands.rs` 新增 `export_submission_batch_impl` 与异步 Tauri 命令 `export_submission_batch` 并注册。
+- **前端**：`contracts.ts` 新增 `SubmissionPlatformReadiness`/`SubmissionChecklistLink`/`SubmissionBatchItem`/`SubmissionBatchReport` 与 `FrontendPort.exportSubmissionBatch`；`frontendPort.ts` 映射 `export_submission_batch`，`demoPort.ts` 演示实现；`projectLibraryStore.ts` 新增导出目录读取、批量导出运行/错误/结果与清理；新增 `SubmissionBatchPanel.vue` 接入作品库页首（默认导出位置、勾选有正式提交章节的作品、导出按钮、文件路径与校验值、清单一致性、逐平台门槛与还差字数/是否可投稿的中文说明），加入 `verify-product-ux.mjs` 活动页面清单。
+- **接口边界文档**：`docs/architecture/LOCAL_TASK_MODEL_GATEWAY_BOUNDARY.md` 补充批量导出与投稿清单联动边界，`tests/interface-boundary.test.mjs` 锁定 `export_submission_batch`、`submission-batch.r1`、面板与端口接线。
+- **活文档**：同步 `PRODUCTION_RULES.md`、`PRODUCT_REQUIREMENTS_CURRENT.md`、`REPAIR_PLAN.md`、`PROJECT_PROGRESS.md`、`CODE_MAP.md`、`CODE_MAP_DETAILED.md`。
+
+### 边界
+
+- 无新表、无迁移、无新 Engine、无新错误码、`TABLE_MAP` 无变化；导出沿用现有回执与目录校验，批量清单只是所选导出目录下的本地文件。
+- Windows MSI 构建/签名/安装回归、macOS 安装包复验、Apple Silicon 证据与真实模型链路证据仍延期；本轮未调用真实模型、无新增费用。
+- 未提交、未推送。
+
+### 2026-12-29 真实 10 章验收第 5 章质量门校准（离线修复）
+
+- **问题**：真实 10 章验收中第 1-4 章提交，第 5 章 12 份候选全部被质量门扣下（`SOFT_WEAK_ENDING_HOOK` 8、`DIMENSION_STYLE` 5、`SOFT_HUMANITY` 5），重试每次都是无反馈的重新生成。
+- **修复**：①结尾钩子改为只把高置信叙述性总结/顿悟判 weak，具体动作/物件/声音结尾为 moderate；②`chapter-quality-r1.json` 升 `chapter-quality.r2`，`style` 维度 `blocking=false`，`rhythm_notes` 补齐全部 8 项风格卡指标（带容差）只记录/作重写线索，`[PROSE]` 对齐 `styleCard.targets`；③`humanity-r1.json` 升 `humanity.r3`，人味代理在 strict/balanced 下都只记录并触发一次有界定向改写、不设扣章线（真实重跑第 1 章仍出现 41/47 分 risk 后复核取消）；④`production.rs` 质量扣章重试读取上一稿报告生成 `outputFeedback` 注入 RENDER，重试受既有自动驾驶上有界；同步 6 份活文档与回放清单版本。
+- **测试**：新增第 5 章真实结尾正例、style 非阻断/记录、strict 仅扣 risk 人味、重试 `outputFeedback` 注入集成测试；全量回归见 PROJECT_PROGRESS。
+- 补充（2026-12-30）：真实重跑第 1 章仍出现人味代理 41/47 分 `risk` 扣章，复核确认代理是启发式读数、按 PRODUCTION_RULES §1 编辑问题应只提醒+局部改写，故 strict/balanced 下均改为只记录并触发一次定向改写，不再因 `SOFT_HUMANITY` 扣章；新增 `chapter_craft::repair_text_integrity` 在候选评分前确定性修复多余/缺失引号、连续重复段与结尾悬空引号；`B08_TEXT_INTEGRITY`/`B08_BODY_INTEGRITY` 纳入自动重试并把候选 findings 注入 `outputFeedback`；验收脚本把“审计 `canonCandidates=0` 且事实表为空”视为事实一致可回读。真实隔离副本 10 章最终全部 COMMITTED、验收 PASS。无新表/迁移/Engine/错误码；未提交、未推送。
+- **补充（2026-12-30）去 AI 味五点改造（朱雀真测失败后，离线）**：①技能强制化：`chapter_craft::guidance` 增加 `enforcement`（MANDATORY/selfCheck/runtimeAudit/checkpoints），新增 `chapter_craft::audit_skills` 把所选技能映射为机械检查点并在渲染后审计，失败原文并入既有 `REWRITE_PASSAGES` 有界定向改写，结果写入 `craft_skills.skillAudit`，strict 下审计失败同样触发一次改写且守卫要求失败检查数不增。②删除与 S32 冲突的强制碎短句规则，改为句长/段长随场景起伏；`rhythm_notes` 移除 `shortParagraphPct` 下限提示，`styleCard` 目标改为节奏参考而非配额。③`ADJUST_CHAPTER_LENGTH` 与全部 `REWRITE_PASSAGES`（含 continuity-leftover 重试）透传 `craftGuidance`，ADJUST 白名单放行 `craftGuidance`/`humanityAnchor`。④`humanity-r1.json` 升 `humanity.r4`，新增 burstiness/perplexity/句式/重复代理指标与 `aiTrace` 输出及 `humanity_jagged_short_sentences`/`humanity_sentence_pattern_reuse`/`humanity_phrase_loop` 检查，回放清单同步 r4 并通过离线回归。⑤继续由 `renderModelId` 驱动写手/改写/调整/删减，形成写→自检→审计→定向改写→复检；无新表/迁移/Engine/错误码；未提交、未推送。
+- **2026-12-30 审查缺陷 C1-C4 修复（离线）**：①C1 无主句：`chapter_craft::subjectless_narrative_findings` 检测叙述句以动作动词开头且首从句无人名/代词，并入渲染 `leadingFindings` 与候选 `textIntegrity`（仍在则既有 `B08_TEXT_INTEGRITY` 扣章）；ADJUST 补写和全部 `REWRITE_PASSAGES` 接受守卫要求新增无主句为 0（不再把「沈砚低下头」改成「低下头」）；`provider.rs` 删去诱导省略主语的“unmarked dialogue”要求并明确改写不得删主语，`RENDER_CHAPTER_CRAFT`/`humanityAnchor` 增“每个动作句必须有主语”，`humanity.rs` 两条改写建议不再鼓励“不要每段先点人名”。②C2 整句重复：`repeated_sentence_span` 改为同章 ≥20 字完整句在相邻句位第二次出现即阻断（≤20 字整句引号对白 refrain 与隔句重复除外），同长度第三次出现仍阻断；ADJUST 补写、`retain_nonduplicating_insertions`、各改写守卫、可续写判定与候选门禁共用该规则，修复扩写把同句插入相邻两段仍提交的问题。③C3 最终字数：`run_candidate_stage` 入口按 `gateway.enforces_chapter_length()` 对最终正文硬断言 `B08_RENDER_LENGTH_OUT_OF_RANGE:<chars>:<min>-<max>`，覆盖 resumed/repair/rewrite 路径，1788 字对 1800-2420 区间不再入库。④C4 技能审计：`audit_skills` 删除 `_=>Vec::new()` 空审计，所选技能按方法映射或继承环节底线检查点，不再有空 `checks`/`recorded` 假通过；`craft_skills.skillAudit` 新增 `stages.{render,lengthAdjustment,rewrite,humanityRewrite}` 审计所有实际下发的 `craftGuidance`；按 2026-12-29 负责人决定人味代理仍只记录并触发一次有界改写、不另设扣章线。⑤提示词同步：`RENDER_CHAPTER_CRAFT` 恢复“短句口语为主+对白至少三分之一+段末停在动作/物件/对白不补解释句”，`humanityAnchor` 增主语与段末规则；render 提示仍 ≤11400 字符。新增单测覆盖二连整句阻断/短引号 refrain 放行、无主句检出与点名句放行、每个所选技能都有非空检查点。无新表/迁移/Engine/错误码；未提交、未推送。
+
+### 验证结果
+
+- Rust：`cargo test --tests --no-fail-fast` **88 个测试目标、1,794 通过 / 0 失败 / 31 忽略**（新增 `submission_batch::tests` 2 项、`b08_h03::s3_4_submission_batch_exports_full_book_and_links_submission_checklist` 1 项）；`cargo check --all-targets` 通过（沿用既有 `production.rs` noop warning）。
+- 前端与合同/架构：`npm run typecheck` 通过；`npm run verify`（92 源文件 / 84 边界文件）通过；`npm run verify:contracts`（23 valid / 37 invalid、26 golden、drift-check 无差异）通过；`npm run verify:product-ux`（Node 49 + Vitest 7 文件 41 项）通过；`npm test`（Node 410 项：409 通过 / 1 跳过 / 0 失败 + Vitest 67 文件 400 项，新增 `tests/store/s3-submission-batch.test.ts` 4 项）通过。
+
+## 2026-12-30 全项目审查修复（A01–A14）
+
+以 `6930994` 及现有工作区为基线。先修 P1，再处理 P2。复跑审查夹具，按正式命令、隔离数据或端口测试验证。真模、朱雀和原生桌面仍待单独验收。
+
+| 审查项 | 对应现行需求 | 复现及验收 |
+| --- | --- | --- |
+| A01 | §4.2 章生产与暂停 | 1800 字清理后变 1788 字，候选拒绝。原章重试消费拒绝原因并能提交合格新稿；自动驾驶按上限恢复。 |
+| A02 | §2 作品库 / §7 预算 | 上月 ¥12、本月还余 ¥10，队列仍可执行；本月余额耗尽停下。 |
+| A03 | §4.2 正文完整性 | 人名作宾语、连续重复短句和名词主语反例；改写不能用新问题替换旧问题。 |
+| A04 | §4.2 整句重复 | 扩写新造二连、改写第二组二连、完整句与子串区分，保留短对白和隔句二连口径。 |
+| A05 | §4.2 正文完整性 | 未完成揭示保持可定位问题，配对跨行引号和短对白保持原形。 |
+| A06 | §5 作品记忆 | 回执换版同时间戳，现有投影按正式回执哈希刷新并读回。 |
+| A07 | §2 投稿清单 / §3 签约 | 过期签约仍可导出，投稿清单标记需复核；当前有效结果按既有规则显示。 |
+| A08 | §2 多书队列 | 每步检查暂停、取消，有限轮次公平推进，停下可继续，跳过作品不更新最近打开。 |
+| A09 | §4.2 技能审计 | 区分通用检查和未验证技能专属目标，实际使用的阶段审计绑定最终正文。 |
+| A10 | §5 记忆召回 | 第一条和组合均遵守 6000 字预算，并记省略数。 |
+| A11 | §2 正文历史 | 相同时间戳按修订链判定版本和对照前一版。 |
+| A12 | §2 运行报告 | 包括无章调用与失败，报告自愈状态与事件一致。 |
+| A13 | §2 批量导出 | 清单按批次保存，每批旧回执路径及 SHA 可读回，重放同请求复用对应结果。 |
+| A14 | §2 作品库与助手 | 顶部与 Jarvis 以作品计数，卡片显示单书条数。 |
+
+A01–A14 已完成离线修复和验收。P1 定向回归 Rust 992 项、队列 Vitest 8 项通过。最终 Rust 88 个目标全部执行，集成用例全部通过，原全量中旧 WM-G5 断言仍允许第一条超出预算，已调整至现行要求并重跑 lib，753 项全部通过。合计 1810 项通过、31 项忽略。前端 Node 409 项通过、1 项跳过，Vitest 402 项通过。真模与朱雀仍待验收。
+
+## 第 1 章真模回放整改（LIVE-CH01）
+
+- 对应需求 §4.2 章生产、有界人味改写与正文时间衔接。隔离作品第 1 章 v1 已提交，同章朱雀人工特征 0%。已停在第 2 章前。
+- **LIVE-CH01-01 调用安排**。第 1 章 16 次调用用满，第一次失败的 3 次章纲调用计入。同章真实轨迹在普通改写后只剩 5 次，审计、主事件和连续性仍须预留 4 次，原守卫按 2 次检查人味改写，实际未尝试。验收要求为有确定性问题时的单次定向人味改写保留 1 次，普通改写返修和可选审读不得挤占该位，保留最终证据预算。额度紧张时按真实消耗检查是否允许重发。
+- **LIVE-CH01-02 倒计时衔接**。第 1 章广播设「今晚十二点前」，正文进入次日后对同一钟点继续倒数，旧规则未命中自然语言。验收保留原有数字倒计时规则，加入跨日且无新期限的改写证据；有新期限、同晚倒计时均为正例。沿用提醒和修订验收口径，在同一隔离作品的第 1 章验证修订后的全文。
+- **LIVE-CH01-02 真模追加样本**。正式修订稿删掉次日食堂的旧倒数，转场却写成「深夜两点，距离截止还有十个小时」。用修订后的正式正文回放并复现漏检。补充午夜后场景和「截止」指代，回归区分原期限已过、原期限尚未到、新期限及独立事件的倒数。
+- 同一隔离章第一次正式修订实际调用 11 次，记账 ¥0.11。定向人味改写执行一次、采纳两处。人工复核发现上述凌晨倒计时，暂停付费验收。补充规则后，首次正文的次日倒数和修订稿的凌晨倒数均可定位到原句。
+- 第二次正式修订调用 9 次，记账 ¥0.09。第 1 章 v3 正式读回 1809 字，质量 PASS 82，原截止明确已过，后续为正在执行的清查。定向人味改写执行一次，编辑未通过保留守卫，终稿本地读数 72 / attention。朱雀待用户检测，第 2 章停在 PLANNED。
+- **LIVE-CH01-03 定向改写失效（R4-27、R9-08）**。用户截图复核 v3 人工特征 0%、AI 特征 100%。真模回执只有两条人味问题，却返回 26 条编辑，其中有 11 条单独净删超过当前 9 字余量。口语问题取样落在带「待销毁」标签的旁白段。离线验收以 v3 实际输出和对白正反例回放，定向请求携带可增减字数，只处理给定问题原文，保护人名、情节数字和已写明事实。朱雀继续按外部验收，第 2 章暂停。
+- 离线复验 815 项通过。真实旧回复回放中，口语取样转到「借过一下」的对白，26 条旧编辑中 1 条在范围内，该编辑仍未通过人味守卫。定向修改范围和字数提示已验证，修复版本待真模与朱雀复验。
+
+## 2026-12-31 第 1 章真模修订输入实验与编辑守卫可观测性
+
+- **LIVE-CH01-04 编辑守卫可观测性**。v4/v5 真实回执只记聚合计数，无法判定对白改写被哪条守卫拒绝。离线修改：`production.rs` 新增 `FittedEdits.decisions`、`apply_edits_that_fit_result`、`apply_unique_edits_observed`，原 `apply_edits_that_fit`/`apply_unique_edits` 行为与签名不变；humanity 定向改写逐条原因写入 `craftSkills.humanity.rewrite.editDecisions`；不改闸门与采纳条件。离线验收：`cargo test --lib` 759 项通过；v4/v5 真实回复离线诊断确认 v4 第 0 条为 `SCORE_ROUGHNESS` + `FACT_TOKENS`、第 1 条对白改写仅被 `SCORE_ROUGHNESS`（整章分 62→62 未提升）拒绝，v5 第 0 条为 `SCORE_ROUGHNESS` + `FACT_TOKENS`。
+- **LIVE-CH01-05 定向修订输入形态真模实验（BASE/A/B/C）**。在隔离副本第 1 章 v5 上以同一 423 字方向性修订说明做单变量实验，夹具与临时网关包装脚本在 `/private/tmp/moheng-rev-ab/`，未为实验改产品源码。结果：BASE 13 次/¥0.13/质量 76 PASS/拟人 58→58 risk/旧句保留 1 处（老张句）；A（去重说明）12 次/¥0.12/82 PASS/43→43 risk/三句对白全部沿用旧句；B（删整份旧正文改场景事实）4 次/¥0.04，两次 render 仅 1,325/1,197 字、丢食堂场景，长度闸门 `B08_RENDER_LENGTH_OUT_OF_RANGE:1171:1800-2200` 失败；C（系统编译逐场景验收，保留正文）13 次/¥0.13/82 PASS/38→38 risk/4 处旧句全部替换、事实零缺失。四臂合计 42 次/276,174 tokens/¥0.42（总预算 ¥1.00 内）。humanity 改写四臂均 0 采纳：BASE 1 条范围内 `SCORE_ROUGHNESS`、A 3/3 `SCORE_ROUGHNESS`、C 3 条分别 `FITS_LENGTH`/`FACT_TOKENS`/`SCORE_ROUGHNESS`。单次样本不证明外部朱雀结果；B 触发停止条件后由负责人批准仅补跑 C。后续拟先修“整章严格提升”守卫口径，再决定 C 是否产品化及 B 是否改为保留场景级旧稿。
+
+- **LIVE-CH01-06 人味定向改写守卫口径（逐条不劣化）**。需求 §4.2 有界人味改写。复现：v4/v5 与 BASE/A/C 四臂真实回执中，合法对白改写（v4 e1“借过一下”改写）仅因 `SCORE_ROUGHNESS` 被拒（整章 62→62，篇幅/事实/重复/主语/技能均通过）；四臂人味改写 0 采纳（BASE 1 条、A 3 条、C 3 条各项原因见 LIVE-CH01-04/05）。修订：收到候选编辑后，单条（及整批）接受条件由“代理分数严格提高或同分问题数减少”改为“代理分数不降低、不新增问题条目、口语标记与对话语气词不回退”；长度、重复、正文缺陷、技能审计、事实 token 守卫与调用次数/闸门不变，规则合同阈值不变，`SCORE_ROUGHNESS` 原因码保留。**离线已完成（未 commit/push）**：`humanity.rs` 新增 `does_not_worsen`/`does_not_worsen_with_rough_edges`，`production.rs` 人味改写守卫改调新谓词；新增 `tests/humanity_guard_replay.rs` 6 项与夹具 `tests/fixtures/humanity_guard/`。回放结果：v4 e1 对白改写由被吞变为可采纳（62→62，口语 4→7、语气词 3→6）；v5 e1/e2、A 3 条、BASE 1 条、C 第 3 条均满足新谓词且事实/长度通过；v4/v5/BASE 删“两层”仍 `FACT_TOKENS` 被拒，C 第 1 条 1798 字仍 `FITS_LENGTH` 被拒、第 2 条丢“两层”仍 `FACT_TOKENS` 被拒，改“三年前”为“五年前”仍 `FACT_TOKENS` 被拒，抹平“这儿/呢”口语的编辑被新谓词拒绝。回归：`cargo test --lib` 760、`--test craft_v3_writing` 47、`--test humanity_repair` 3、`--test write01_revision_decision` 5、`--test humanity_guard_replay` 6 全部通过；回执 `editDecisions` 仍逐条记录；**真模验证（2026-12-31，guard-BASE）**：按负责人“用真模验证”，在隔离副本 v5 快照上用当前源码重建 driver 跑默认 BASE 路径（调用日志确认 13 次请求 `transformedChars == originalChars`，无实验输入改写）：13 次/71,827 入/8,944 出 tokens/¥0.13，质量 82 PASS，字数 1,869，事实零缺失，旧句 4 留 1（老张句）；人味 33→48。人味定向改写返回 3 条且全部在范围：e0 删“两层”仍 `FACT_TOKENS` 拒绝；e1“沈砚皱眉，把登记本往旁边推了推…”→“他眉头一皱，推开登记本…”采纳（33→48）；e2“同学，麻烦让让，我搁个盘子。”→“哎同学，借个地儿呗…就搁这儿，行不？”采纳（33→33，口语 7→8、语气词 6→7、无新增问题码、事实保留）——旧守卫 `improves_with_rough_edges` 对该条为 false，新守卫为 true，真模路径确认守卫口径修复生效。C 产品化/B 重设计仍待负责人决定。
+
+- **LIVE-CH01-07 修订输入 `revisionDraft.acceptance` 产品化（C 方案，离线）**。需求 §4 修订稿输入与 `PRODUCTION_RULES.md` LIVE-CH01-07。背景：四臂实验中 C 臂把作者方向性修订说明编译成逐场景验收标准写入 `revisionDraft.acceptance`，真模 13 次/¥0.13、质量 82 PASS、4 处旧句全部替换、事实零缺失，优于 BASE/A；但该编译由临时网关脚本注入，产品代码尚未实现。修订：新增 `src-tauri/src/revision_acceptance.rs` 纯函数编译验收并在 `production.rs::revision_render_input` 写入 `revisionDraft.acceptance`；只读作者 `instruction`、既有 `previousBody`、本章章纲 `craft.scenes`、`story_phrases`（与写后人味守卫同源）及 `chapterLengthRange`/`aimChars`，不调用模型、不新增事实、不改 `ownerCorrections`/`chapterPlan`、不新增表/账本/闸门/调用次数；`RENDER_CHAPTER_CRAFT` 提示词仍 ≤11,400 字符，优先级随字段 `priority` 下发。验收：单测覆盖引号提取/去重/排序、否定语境列入 `mustNotRetainOldText`、四句旧句的 `oldSentence` 上下文、分场映射（3/0/1）与全局要求、`mustKeepFacts` 与 `protected_fact_tokens` 一致、空意见/无分场边界、`chapterPlan` 不被改写；用 C 臂真实日志 `call-1-RENDER_CHAPTER_CRAFT.json` 的原始输入回放编译结果与其 `acceptance` 逐字段一致（`revision_acceptance::tests::c_arm_fixture_replays_the_experiment_acceptance`，夹具 `tests/fixtures/revision_acceptance/c-arm-input.json`）；`production.rs` 接线单测 `revision_render_payload_carries_compiled_acceptance_without_touching_the_base` 校验 `revisionDraft.acceptance` 进入 `RENDER_CHAPTER_CRAFT` 白名单且不泄露内部字段。回归：`cargo test --lib` **765 passed**（原 760 + 新单测 5）、`--test craft_v3_writing` 47、`--test humanity_repair` 3、`--test write01_revision_decision` 5、`--test humanity_guard_replay` 6 全部通过；C 臂夹具回放与新编译 `acceptance` 逐字段一致。**真模复跑与 C 臂朱雀检测（2026-12-31）**：负责人批准后，用当前源码重建临时 driver（已删除临时 bin，未 commit/push），在隔离副本 v5 快照上跑产品默认 BASE 修订路径（`/private/tmp/moheng-product-verify/arms/product-default/`）：16 次调用、87,108 入/7,211 出（94,319 tokens）、¥0.16；`logs/calls.jsonl` 全部 `variant=BASE` 且 `transformedChars==originalChars`，首个 `RENDER_CHAPTER_CRAFT` 输入确认产品自动生成 `revisionDraft.acceptance`（4 必须替换、4 不得保留、分场 3/0/1、全局 0、15 事实 token、目标字数 1800–2200/基准 1800）。终稿质量 **76 PASS**（与改前 BASE 76 持平，风格卡未达成 4 项：段落偏长/感叹偏少/问句偏少/省略偏少；C 82、guard-BASE 82 为 3 项），1,948 字符（wordCount 1,888），旧句 4 处全替换、事实零缺失，人味 **48→48 risk**，3 条人味候选全部采纳且无新增问题码。观察项：产品 acceptance 与 C 臂实验 acceptance 逐字段一致，唯一差异为 `perScene[].people` 未带 `extend_render_input` 补齐的 `gender`/`voice`（二者仍在 `chapterPlan` 中；产品在 `extend_render_input` 前编译），是否改为沿用补齐后章纲待负责人决定（已按负责人“继续完善”决定对齐：LIVE-CH01-08 把它改为从 `extend_render_input` 后的 `render_input["chapterPlan"]` 编译，见下）。C 臂正文（1,875 字符）朱雀检测经用户微信扫码授权、图片验证码“桶”经用户确认后自动提交：人工 0%/疑似 AI 85.87%/AI 特征 14.13%（按朱雀前端映射 `labels_ratio["1"]`=AI 特征/粉红切片、`["2"]`=疑似 AI/米色切片；此前误写为疑似 14.13%/AI 85.87%，见报告补充 11 更正；“未发现明显的人工创作特征”，`FAILED_HUMAN_CREATIVE_FEATURE_GATE`；旧稿/v3 均 AI 100%，v5 为 AI 71.29%/疑似 28.71%），证据 `/private/tmp/moheng-handoff-evidence/朱雀/ch01-c-result.json`、`ch01-c-result.png` 与 `/private/tmp/moheng-c-zhuque/`。
+
+- **LIVE-CH01-08 验收对齐与写前锚点一致性（2026-12-31，离线，未 commit/push）**。负责人“继续完善”选择“验收对齐 + 朱雀 AI 特征改进”。①验收对齐：`production.rs` 修订分支改为在 `extend_render_input` 之后取 `render_input["chapterPlan"]`（缺失时回退 `plan_payload`）传入 `revision_render_input`，使产品编译的 `acceptance.perScene[].people` 与写手实际收到的章纲一样携带 `gender`/`voice`，与 C 臂实验 acceptance 逐字段一致；补单测断言人物字段保留。②写前锚点：`humanity.rs::style_anchor()` 原硬规则“平均段长保持在 25 字以上”与第一章风格卡 `avgParagraphChars.max=25` 直接冲突（真模默认路径输出平均段长 60.9 字、风格卡未达成 4 项），改为按 `styleCard.targets.avgParagraphChars` 区间执行（仅风格卡未给时用 25 字下限），并把 `styleCard.targets` 的段落字数、短段占比、对话占比、问句/感叹/省略/解释/比喻密度逐项核对写入硬规则（冲突取更具体、更严的区间）；不改 RENDER 提示词预算、白名单、评分或闸门。③离线验收：新增锚点单测并跑全量离线回归；真模复跑需负责人另行批准（本批不调用真实模型）。结果：`cargo test --lib` **766 passed**（原 765 + 新单测 1）、`--test craft_v3_writing` 47、`--test humanity_repair` 3、`--test write01_revision_decision` 5、`--test humanity_guard_replay` 6 全部通过；`production.rs` 接线单测已断言 `perScene[].people` 的 `gender`/`voice` 保留。四份既有正文离线对比（风格卡区间 avgParagraphChars 21–25、问句 4–8‰、感叹 8–16‰、省略 5–8‰）：v5 69.4/2.1/2.1/2.1、C 54.9/2.2/2.2/2.2、product-default 60.9/1.6/2.1/2.1、guard-BASE 62.3/2.7/2.1/2.1，说明旧锚点与风格卡冲突下模型长期忽略全部四项口腔/节奏指标；本批仅修指令一致性和验收章纲同源，未改评分与闸门，真模复跑与朱雀复测待批准。**真模复跑与朱雀复测（2026-12-31，负责人批准）**：用当前源码重建临时 driver（验证后已删除，未 commit/push），在隔离副本 v5 快照跑产品默认 BASE 修订路径（`/private/tmp/moheng-verify-ch01-08/arms/product-anchor/`）：作业 `job:314270479b3483a1711c63a0`，14 次调用、80,345 入/5,773 出（86,118 tokens）、¥0.14、0 失败；`calls.jsonl` 14 条全部 `variant=BASE` 且 `transformedChars==originalChars`；首条 RENDER 输入中产品编译的 `acceptance` 与 `tests/fixtures/revision_acceptance/c-arm-input.json` 的 `expectedAcceptance` 逐字段一致（`perScene[].people` 带 `gender`/`voice`；第二场“食堂打饭员”不在 bible，章纲与验收均无这两个字段），`humanityAnchor` 含新段长规则与 8 个 `styleCard.targets` 键、不含旧“平均段长保持在”。终稿质量 **82 PASS**（上一版产品默认 76），风格卡未达成 3 项（平均每段 55.1 字/上限 25、感叹 2.1‰/下限 8、省略 1.1‰/下限 5；问句项不再未达成），1,938 字符（wordCount 1,872）、旧句 4 处全替换、事实零缺失、人味 **33→48 risk**（3 findings / 2 returned / 2 within scope / 1 accepted，index 0 被 `FACT_TOKENS` 拒绝，无新增问题码）；终稿产物 `art:4c2fe14f1d5886e215c1e3e7` v1（`payloadHash=aed8858dc984d9722fa2f8fca7bf6fa9bc99b7d690a250c21fb184d3383d2e6f`，`bodySha256=733cc7e465d985af9e082b0ed065d03e82ddb12dcac2cbd523f05fe92f757b58`）。朱雀：新终稿人工 0%/疑似 AI **70.23%**/AI 特征 **29.77%**，判“未发现明显的人工创作特征”，`FAILED_HUMAN_CREATIVE_FEATURE_GATE`；同账号直接对照上一版产品默认终稿（1,948 字符，`sha256=1ae9bfd8b7bdc18b227c0f10f4f60fdad98eaf7f1e6616aa084b27de7dd97cd8`）为 0%/28.23%/71.77%，AI 特征降 42.00 个百分点、疑似升 42.00 个百分点、人工特征仍 0%（本行已按补充 11 更正；原写疑似 29.77%/AI 70.23%、下降 1.54pp 系把两块切片写反）。朱雀两次提交消耗免费额度 19→17；证据 `/private/tmp/moheng-anchor-zhuque/`。结论：验收对齐已闭合、新锚点使质量+6、风格未达成 4→3、AI 特征大幅下降 42.00pp（疑似相应升至 70.23%），但人工特征仍 0%，距阈值尚远。
+
+- **LIVE-CH01-09 B 保留场景级旧稿重设计（2026-12-31，离线，待真模验证，未 commit/push）**。决策：原 B 臂直接删除整份旧正文只留 `sceneFacts` 摘要，真模两次 render 仅 1,171–1,325 字且丢失食堂场景，被长度闸门拒绝；按“保留场景级旧稿”重设计为——章纲有分场且旧稿段落足够时，`revisionDraft` 移除整段 `previousBody`，改为 `sceneDrafts[]` 按场景顺序保留全部旧稿段落（每场 `scene`/`place`/`people`/`targetCharacters`/`events`/`oldDraft`/`oldChars`），附 `sceneDraftRule` 与 `previousBodyOmitted`；`acceptance` 继续由完整旧稿编译；无法分场时回退 `previousBody`。算法：`revision_acceptance::compile_scene_drafts` 用场景语义二字组加权（跨场唯一 3/共享 1）打分，再以保序动态规划切分为非空连续段，目标长度为章纲 `estimatedCharacters` 按旧稿总字数缩放（缺失则等分），长度偏差惩罚 0.05；不调用模型、不改评分/闸门/调用次数/系统提示词预算。离线验证：新增夹具回放（fixture 旧稿 27 段切为 607/497/794 字三场，首句/尾句与场景语义吻合，全部旧稿按序保留、重新拼接与规范化旧稿逐字一致；紧凑 JSON 估算 `revisionDraft` 4,973→6,172 字符，+1,199 字符/约 +300 输入 tokens）与回退/单场景测试，更新 `production.rs` 接线单测断言 sceneDrafts 与无 previousBody，并新增真实 fixture 的 `revision_render_payload` 端到端单测（不修改章纲、`acceptance` 与 C 臂 expectedAcceptance 完全一致、三场旧稿全覆盖）。全量离线回归：`cargo test --lib` **769 passed**（原 766 + 新增 3 项）、`--test craft_v3_writing` 47、`--test humanity_repair` 3、`--test write01_revision_decision` 5、`--test humanity_guard_replay` 6 全部通过。真实模型效果（长度、质量、旧句执行、朱雀）尚未验证，须经负责人批准后用临时 driver 做 B2 vs 当前默认的隔离 A/B，再决定是否保留为默认；详见报告补充 9。**真模验证与回滚（2026-12-31，负责人批准）**：隔离 v5 快照、当前源码 B2 默认路径，临时 driver（验证后删除）跑出作业 `job:7dfb146e26fca063f5510e22`，13 次调用/75,124 入 + 6,229 出（81,353 tokens）/¥0.13/0 失败；`calls.jsonl` 13 条全部 BASE 且 identity。call-1 输入无 `previousBody`，`sceneDrafts` 3 场（607/497/794，target `[600,700,500]`），`acceptance` 与 C 臂 `expectedAcceptance` 一致，`revisionDraft` 紧凑 6,195 字符。终稿 `art:ad4ad964b23009124da63f04` v1（`payloadHash=e0439c8fb8de4a6430bef7fee238ed303951a720daf6d3764aa87a250fddac13`，正文 `sha256=56841e5ec6009a345aadaaa0094785495f4f2baa10cabb0c11c9c21111a8e5e0`，1,870 字符/1806 词）：长度达标、三场齐全、质量 82 PASS、风格未达成 3 项（平均 54.7 字/感叹 2.2‰/省略 2.2‰）、人味 48→48 risk（2/2 采纳）、事实零缺失、旧开头 token 全假。**倒退**：4 处必换旧句只替换 3 处，“老张，你回个头。我是沈砚。”原样保留（上一批默认 previousBody 为 4/4）；朱雀人工 0%/疑似 AI 27.59%/AI 72.41%，对比上一批默认 0%/70.23%/29.77%，AI 特征升 42.64pp（本行已按补充 11 更正；原写锚点 29.77%/70.23%、升 2.18pp 系把两块切片写反）。结论：B2 解决了原 B 的长度/丢场景问题，但不满足必换旧句验收且朱雀 AI 特征回到高位；负责人决定**回退默认到 `previousBody`，保留 `compile_scene_drafts` 代码与测试**供后续加替换校验再受控启用。回退后 `revision_render_payload` 不再输出 `sceneDrafts`；回退离线回归 lib 769、`craft_v3_writing` 47、`humanity_repair` 3、`write01_revision_decision` 5、`humanity_guard_replay` 6 全通过。证据 `/private/tmp/moheng-verify-b2/arms/b2-scene/`、`/private/tmp/moheng-b2-zhuque/`。
+
+- **LIVE-CH01-10 必换旧句硬校验与 sceneDrafts 重启验证（2026-12-31，已验证，未 commit/push）**。背景：B2 真模残留 1 处必换旧句且旧句替换未成为硬闸门。实现：`revision_acceptance.rs` 新增 `mandatory_old_quotes`（汇总 `mustReplaceOldText[].quote` 与 `mustNotRetainOldText`）、`retained_old_quotes`、`retained_old_quote_findings`（HIGH finding `revision_old_text_retained`，带 quote/problem/suggestion）与 `old_quote_gate_error`；`production.rs` 在 render 的 `leading_findings` 中注入残留旧句 finding（进入主 `REWRITE_PASSAGES` 优先修复），在所有改写结束后、返回 `RenderStageOutput` 前执行硬闸门，残留则返回 `B08_REVISION_OLD_TEXT_RETAINED` 拒绝候选/提交；对 previousBody 与 sceneDrafts 两条路径均生效。为重新验证 sceneDrafts，`revision_render_payload` 重新默认发送 `sceneDrafts`（无法分场回退 `previousBody`）。不调用新模型能力/表/闸门字段/系统提示词预算。离线：新增校验单测（fixture 4 处全残留→4 findings+gate error；替换后 0；唯一句引文）与 sceneDrafts 重新接线单测；回归 `cargo test --lib` **771 passed**、`--test craft_v3_writing` **47**、`--test humanity_repair` **3**、`--test write01_revision_decision` **5**、`--test humanity_guard_replay` **6** 全部通过。**真模复验（2026-12-31，负责人批准，隔离 v5 快照）**：三次作业共 29 次调用/181,896 tokens/¥0.29。①`b2-guard`（`job:8f0cd6209b298e87f397dc85`，11 次/52,388 入+9,506 出=61,894 tokens/¥0.11）被既有候选 `B08_TEXT_INTEGRITY` 的 `storyboard_paragraphs` 拦截（叙述段 89% 一句一段、平均 20 字；候选 2,077 字符/90 段）；旧句 4/4 已消失，call 5 findings 无 guard 项。②`b2-guard2`（`job:611d375086606e3d739ac38d`，7 次/38,849 入+7,547 出=46,396 tokens/¥0.07）同样被 `B08_TEXT_INTEGRITY` 拦截（97% 一句一段、平均 12 字；候选 2,163 字符/141 段）；但 call 5 实际出现 `revision_old_text_retained`（quote=`老张，你回个头。我是沈砚。`），主改写后候选 `quoteRetained` 全 false，证明 finding 注入与修复路径真模可用。③`b2-guard3`（`job:4e59cd0480e772bec31c7765`，11 次/67,977 入+5,629 出=73,606 tokens/¥0.11）成功：终稿 `art:801541281347a5fd98e0d74c` v1（`payloadHash=a8a42048accf59b3535a3b023fff39293e7ca0633bc7dc8c87aae489709f2ea3`，正文 `sha256=b831ec9dfa28afb727ef3c1d9602f2c0c5dc686c936b27d41f49e21ba8e95686`，1,856 字符/1808 词）；质量 82 PASS，风格未达成 3 项（平均每段 72.3 字/上限 25、感叹 2.2‰/下限 8、省略 2.2‰/下限 5），旧句 4/4 全替换、旧开头 token 全假；人味 33→33 risk（5 findings/4 returned/4 范围内：index0 accepted，index1 `FACT_TOKENS`，index2/3 `FITS_LENGTH`）；`keyFactsMissing=["十二点"]`（新增事实缺失观察项）；首条 RENDER 输入为 `sceneDrafts` 3 场 607/497/794、无 `previousBody`、`acceptance` 与夹具一致；该 run 在 render 后旧句已清空，硬闸门未触发。④朱雀：人工 0%/疑似 AI 71.55%/AI 特征 28.45%（16→15 次额度），对比锚点 previousBody 0%/70.23%/29.77%，AI 特征降 1.32pp；对比无校验 B2 0%/27.59%/72.41%，AI 特征降 43.96pp。结论：硬校验有效、sceneDrafts 成功稿实现旧句 4/4 与低 AI 特征（28.45%）；但 2/3 作业被既有分镜体候选闸门拦截、成功稿漏 1 个事实 token 且人味未改善，稳定性不足以直接定为长期默认；当前源码保留 sceneDrafts 验证默认与 previousBody 回退路径，去留待负责人决定。详见排查报告补充 11。
+
+## 2026-12-31 独立审查后的离线整改
+
+- **LIVE-CH01-11（R4-26、R4-27）**。默认使用 `previousBody`，场景级旧稿保留为显式实验。复现保留句误判、把目标新句纳入禁句、仅改标点，以及 RENDER 的旧句拒绝缺反馈。验收为明确替换项才进闸门，失败时保留正式稿、绑定原章/基线/指令、把证据送回重试并只提交一次。
+- **LIVE-CH01-12（R4-23、R4-27）**。回放两份正文在主改写从 31/29 段变成 90/141 段的轨迹。验收为采纳改写时禁止新引入分镜体，合法对白和有效局部编辑可保留。
+- **LIVE-CH01-13（R4-21、R4-27）**。复现首轮渲染漏掉首场清查广播与午夜期限，后续正文仍称期限早过、广播再次响起。验收为已明确且可核验的关键事件/期限从首稿检查、改写保留到终稿复核，接受等义时间，无法机械确认的语义留证据。
+- **LIVE-CH01-14（R4-27、R9-08）**。复现应用本地通过与朱雀证据缺失/换版共存。验收为手动登记结果绑定当前正式稿引用和正文摘要，按当前正文读回待验收、未通过、已通过、失效或检测异常。继续区分正文提交与外部验收，离线不调用朱雀。
+
+LIVE-CH01-11 至 14 离线验收完成。旧句范围、原章扣章后重试及幂等提交、分镜体采纳守卫、已明确关键事实留存、朱雀版本绑定与同正文换版失效均有断言。Rust 839 项通过，前端 811 项通过、1 项跳过。类型、架构、合同和产品 UX 检查通过。未跑真模、朱雀或第 2 章。
+
+---
+
+## 2026-12-31 全项目只读审查后的修复计划（RV 批次，仅登记，未改代码）
+
+> 来源：2026-12-31 全项目只读审查（6 组子代理 + 源码复核，证据与行号见 `CODE_MAP.md` 末节“2026-12-31 全项目只读审查”）。本段只登记计划与效果评估，**尚未开始任何修复**。需求口径核对：`PRODUCT_REQUIREMENTS_CURRENT.md` §4.2（章节生产/质量策略/人工创作痕迹）、§5、§9；`PRODUCTION_RULES.md` §5/§6；架构 `Narrative_Runtime_Architecture_Amendment_R1_FROZEN.md`（§21/§25/§26/§27/§30/§38A）。修复前先对齐文档自相矛盾条款（见 RV-12），再按批次改代码；每批完成且离线验证通过后再更新本文件、`PROJECT_PROGRESS.md`、`PRODUCT_REQUIREMENTS_CURRENT.md` 与地图。
+
+### 批次与编号
+
+| 编号 | 批次 | 需求 | 复现/问题（证据） | 验收条件（完成判定） |
+| --- | --- | --- | --- | --- |
+| RV-01 | P0-质量口径 | §4.2 质量门、§5 质量报告 | `chapter_quality.rs::is_repetition_code` 只认重复类码，而重复类规则均 `MEDIUM`，`production.rs` 只收 `HIGH` → 重复维恒 100；四维归一总分下界 76.92>75，`OVERALL_BELOW_PASS` 不可达；`style` 合同 `blocking=false` 却仍进总分（`chapter-quality-r1.json:23-27`、`chapter_quality.rs:390-405,476,541-548`、`production.rs:7049-7058`） | 重复维能反映真实重复问题（HIGH/MEDIUM 口径一致，或重复规则分级修正）；风格维度是否入总分与合同/需求一致（若 `blocking=false` 则不入总分或明确改文档）；构造低质夹具总分<75 被扣、正常章不被风格卡误扣；单测锁死“总分闸可达” |
+| RV-02 | P0-质量误伤 | §4.2 strict/balanced | 时辰 rank 深夜=7/凌晨=0/早上=1，`rank+2<=prev` 把正常跨夜判倒退；过渡词不含“明早/天亮了”且逐行扫描含对白（`chapter_quality.rs:251-279,302-319,595-606`）；弱结尾只看 8 个总结词（`:168,198-234`） | 深夜→凌晨/清晨、对白“明天早上”不判倒退；纯总结无动作结尾才判弱或降为观察项，并给定向改写；strict/balanced 差异文档一致；新增正反单测与真实章节回放夹具 |
+| RV-03 | P0-质量误伤 | §4.2 文本完整性、§9 人工特征 | 无主句动词表过宽（转身/低声/把/将等）且 HIGH（`chapter_craft.rs:2408-2470`）；分镜体 20 段+85%+≤25 字 HIGH（`:5079-5123`）与人味锚点“残句/单句段”（`humanity.rs:1165`）冲突；写手要求原样用 `craft.landmarks.action`，规则把计划原句判 `summary_where_scene_needed` HIGH（`chapter_craft.rs:931-941`、`provider.rs:1497-1500`） | 常见省略主语句（连续动作、对白、上下文明确）不误杀；分镜体只拦极端组合或先改写不直接扣章，阈值与人味锚点解耦；`craft.landmarks.action` 不再进 `summary_where_scene_needed`；正反夹具与回放 |
+| RV-04 | P0-数据一致性 | §4 修订、§4.2 连续性、TABLE_MAP | 修订晚确认无更大章号校验，按旧快照 supersede 后续章事实/state（`production.rs:3741-3748`、`commit/deltas.rs:158-169,390-410`）；`canon_relations` 只 upsert 不 supersede（`:171-198`）；待确认/丢弃 bundle 仍写 `canon_evidence`/主事件（`commit/mod.rs:915-932,1154-1157`、`production.rs:3763-3765,10143-10168`） | 复现“第 3 章晚确认回退第 4/5 章正史/进度”不再发生（过期或按章序合并）；supersede 只关闭 `valid_from<=本次章号`；state delta 带版本条件；关系更新关闭旧 current；未确认/丢弃不产生孤儿 evidence/事件，修订清理旧版事件/证据；提交集成测试锁死；历史坏数据给只读诊断或修复入口（不自动改库） |
+| RV-05 | P0-连续性 | §4.2 连续性确认 | CHECK/CONFIRM 非预算错误只 push error，未确认候选被当“未证实”放行（`production.rs:6947-6982,8896-8913,9622-9628`）；`same_completed_outcome` 用 contains 判重演，新后果被误伤（`chapter_craft.rs:6333`） | 确认步骤失败（非预算）保持 HOLD 或重试，不得降级为提醒；包含关系引入 telling-pairs 差异阈值（新后果不判重演）；正反回放测试 |
+| RV-06 | P1-自动驾驶 | §4.3 自动化、§4.2 暂停/取消 | `PLAN_STALE` 写成 `BLOCKED+runState=PAUSED`，`autopilot/flow.rs:766-772` 与 `queue.rs:326-327` 误判为作者暂停/取消，AUTO_REPLAN 不可达、队列永久剔除；取消后 `retryOfJobId` 必报 `B08_RETRY_JOB_INVALID`（`repositories/runtime.rs:801-807`、`projectStore.ts:643-675`）；重试上限按全历史计数；队列吞错误；`work_report` 失败双计与 pending 口径不一 | 系统阻断与作者暂停在投影/文案/队列判定上区分；PLAN_STALE 重新编译或明确停机交作者且书籍不被队列永久剔除；CANCELLED 后“继续”走新建任务成功；上限按连续失败计；队列透出错误码；失败不重复计数；集成测试（离线） |
+| RV-07 | P1-合同/UI | §4.3、UI Truthfulness | `run_autopilot_queue`/`export_submission_batch`/`query_work_run_report`/`export_work_run_report` 已在 `commands.rs` 注册但不在命令合同 70 项枚举内；`ProductionCenter.vue` PLAN_STALE 重试按钮承诺与后端校验冲突；`work_report` 逐章 calls 漏 `job_id IS NULL`；空分类文案“暂无失败调用” | 4 命令纳入 schema+manifest 并重生成生成物（合同枚举 74）；`verify:contracts`/`b02-capability-coverage` 通过；报告逐章与 summary 合计一致；前端无死按钮/假文案；store 测试 |
+| RV-08 | P1-朱雀基础 | §4.2 人工创作痕迹、§9 | 人味 15 项评分只反映禁用词表；`aiTrace`（熵/相邻句变化等）不参与判定（`humanity.rs:157-175`、`contracts/rules/humanity-r1.json:69-94`）；强制显式主语与每千字 8 个语气词、至少 1/3 快短对白；排版清洗折叠 `！！`、自动切长段（`chapter_craft.rs:579-609,710`）；`humanityNotes` 未接线；CRAFT v3 跳过 `REVIEW_CHAPTER` | `aiTrace` 纳入评分/改写触发（不扣章，只驱动改写），阈值与朱雀标注回放集方向一致（至少单调，非仅词表）；删除配额式口癖要求改为低密度分布检测；恢复标点毛边与切段阈值；`humanityNotes` 接线；离线回放（humanity_replay/guard_replay + 现有真实样本）全过，真模/朱雀复测另行批准 |
+| RV-09 | P1-朱雀改写覆盖 | §4.2 有界人味改写、§9 | 人味改写只 1 次调用、8 条候选、前 6 条唯一引文、每句 1 处编辑（`production.rs:6476,12585-12604`、`humanity.rs:1108-1115`），守卫逐条不劣化 → 改动量约 5%，无法改变整章分布 | 改写粒度提升到段落/多段、预算内允许 ≥2 轮；守卫改为段落级指标改善并保留事实/长度/专名保护；回放集采纳率与代理分提升；真模 A/B（需批准）对比旧路径与朱雀 |
+| RV-10 | P1-模型策略（需负责人决策） | §4.2、§5 成本 | RENDER 0.8/REWRITE 0.7、写手默认 flash（`provider.rs:531-535`）；同提示词不同版本朱雀结果波动大（历史 0%↔100%） | 负责人选择：保持成本优先或允许写手换更强模型/提温/多候选按分选优；若启用，记录费用上限与回退开关 |
+| RV-11 | P2-架构落地 | 架构 R1 §25/§26/§27/§30、需求 §4.2 | Planning Compiler/Continuity/Task Scope/Reservation 部分落地：`activeTaskRefs` 被覆盖为编译范围（`production.rs:7720`）、`reservationRefs` 被覆盖（`:7722`）且提交侧仅信审计自报（`:14517`）、3 次预算未实现（`CHAPTER_RUN_ALLOWANCE=16`）、`book_direction` 阶段与任务路线两套规划并存；必交 `requiredStateOutcomes` 只观察 | 明确负责人对“必交后果是否阻断/3 次预算是否保留”的决策后：任务选择与提示词一致、预留提交侧确定性校验、规划权威统一到 VolumePlan R1；每项有单测/集成测试与地图更新；不新增表/Engine |
+| RV-12 | P0-文档口径（先行） | 需求 §4/§5/§9、PRODUCTION_RULES §5/§6 | 质量“通过”存在三套口径（四条件 / 质量分 / 质量报告参考）；strict 人味扣章旧条款与只记录冲突；“计划落地只观察”与“章纲必须落地”冲突；十章验收只验流程与回执绑定 | 负责人确认单一权威口径并更新需求/规则文档；代码后续按该口径实现与验收；十章验收纳入计划交付、人味与可读性观察项 |
+
+#### 第一批执行记录（2026-12-31：RV-12 / RV-01 / RV-02 / RV-03 / RV-05）
+
+- **RV-12（文档口径对齐，先行）**：`PRODUCT_REQUIREMENTS_CURRENT.md` §4.2/§9 明确“章节入库质量门（生产闸门）”与“作品验收·质量通过（负责人四条件，唯一权威口径）”两层，`style` 非阻断且不入总分、`plan_fulfilled` 为观察项、分镜体改改写线索、计划落地统一为单一观察口径，十章验收登记计划交付/人味/可读性观察项；`PRODUCTION_RULES.md` §5 增加复核/确认失败 HOLD 与重演 telling-pairs 差异规则、§6 增加两层质量口径关系；架构文档新增 §41 说明 §40.5 `repeated_event` 提醒旧条款由 2026-12-27 S0-B 取代。
+- **RV-01（重复维与风格维）**：`chapter_quality.rs::is_repetition_code` 公开并补齐 `copied_passage/repeated_event/detail_repetition/repeated_paragraph/repeated_*`；总分只汇总合同 `blocking=true` 的维度（`style` 既不计分也不间接触发 `OVERALL_BELOW_PASS`）；`production.rs` 的 `final_finding_codes` 接收 HIGH 及非 LOW 的重复类 MEDIUM（普通风格 MEDIUM 仍只记 `proseReview`）。单测 `rv01_overall_below_pass_is_reachable_and_style_never_moves_overall`；集成 `rv01_remaining_medium_repetition_holds_through_the_quality_gate`；既有夹具仅一条重复时降为 80 分仍放行。
+- **RV-02（时间线与弱结尾）**：`chapter_quality.rs` 时间改为 24 小时近似刻度，跨夜（深夜→凌晨/清晨）与同段小幅偏差不算倒退，引号内对白不参与时间线，补充“明早/明晨/天亮了/天亮后/一早/当晚/当天夜里”过渡词，仍保留 戌时→巳时、晚上→上午 等真倒退；弱结尾仅在最后一句为纯叙述总结（无动作线索、无对白/问句）时判 weak 并附 `suggestion` 定向改写线索，strict 仍 HOLD、balanced 只记录。单测 `rv02_overnight_dialogue_and_action_closings_are_not_false_soft_findings`。
+- **RV-03（无主句/分镜体/landmark 冲突）**：`chapter_craft.rs` 无主句检查跳过引号内对白，前句有明确主语（或紧接对白）后允许最多 3 句连续省略主语的承接动作，仅无上下文的裸动作句保留 HIGH；分镜体从阻断性 `text_integrity_findings` 移出，保留 `paragraph_style_findings` 作为改写线索与极端阈值；`summary_where_scene_needed` 的 `craft` 采集排除 `landmarks[].action/newConsequence`；`provider.rs` 删除写手“逐字复用 landmark action”与禁止单句段措辞，改为语义交付并允许单句段（提示词预算内）。单测 `rv03_landmark_delivery_is_not_plan_wording_to_avoid` 与更新后的无主句/分镜体正反夹具。
+- **RV-05（连续性确认失败与重演误判）**：`production.rs` 追踪初始 CHECK/CONFIRM 的非预算失败或未确认项，候选阶段以 `continuityReview.unverified=true` 和待核对清单 HOLD 并返回 `B08_NARRATIVE_REVIEW_REQUIRED`，预算错误继续上抛；`repositories/production.rs` 持有 HOLD 时接受被失败模型调用标成 `FAILED` 的任务状态并改回 `BLOCKED`；`chapter_craft.rs::same_completed_outcome` 在当前结果扩展旧结果时须新增少于 3 个 telling pairs 才判重演，旧结果包含当前结果仍算已发生结果。替换旧“失败即放行/未证实仅提醒”用例，新增 `rv05_a_failed_continuity_check_holds_the_chapter_for_review`、`rv05_a_failed_narrative_confirmation_holds_the_chapter_for_review`、`rv05_an_unconfirmed_suspicion_holds_for_review_instead_of_committing`、`rv05_containment_needs_new_telling_pairs_for_a_new_consequence`。
+- **验证与剩余**：`cargo test --lib` 779 项全部通过；相关离线集成通过：`b08_h03`（194 项）、`qc1_continuity`（21）、`rp1_repetition`（5）、`craft_v3_prose_rules`（11）、`craft_v3_writing`、`craft_v3_planning/plan_r2/contracts/style_card`、`humanity_guard_replay/repair/replay`、`write01_revision_decision`、`b10_creative_quality/negative_matrix`、`s3_work_run_report`、`b14_endgame_integration`、`b01_opening_lifecycle`、`commit_integration`、`m0a_hard_gates`、`fx17_real_replay`。已知无关存量失败：`b08_quality_and_versions::same_timestamp_versions_follow_their_revision_links_and_keep_the_previous_body` 查询不存在的 `canonical_heads.payload_hash` 列（本轮未改该测试/schema，留待后续批次）。本批未 commit/push，未调用真实模型/朱雀。
+
+### 执行顺序与验证策略
+
+1. 先做 RV-12（文档对齐，零代码）→ RV-01/02/03/05（离线质量与误伤，最便宜、可确定性验证）。
+2. 再做 RV-04（数据一致性，含提交/修订/关系/证据/事件；先写复现测试，再改写入路径；历史数据只诊断不自动改）。
+3. 再做 RV-06/07（自动化与合同/UI 可信度）。
+4. 再做 RV-08/09（人味代理与改写覆盖），RV-10 由负责人决定是否启用。
+5. RV-11 独立大改，需负责人确认需求与架构口径后单独立项。
+6. 每批验收：先补红测（复现当前缺陷）→ 修复 → `cargo test --lib`/相关集成/`npm test`/`verify:contracts`/`verify:product-ux` 全过；涉及真模或朱雀的最终效果需负责人批准后做隔离 A/B，离线阶段不调用真模、不消耗朱雀配额、不 commit/push。
+
+### 计划执行后能否达到预期效果（评估）
+
+- **高把握（≈确定，可离线证明）**：RV-01/02/03/05/06/07。这些是确定性代码缺陷或口径错配，验收条件可直接用单测/夹具/集成测试复现与证伪；执行后“系统把正常章节反复扣下/误报作者暂停/取消后无法继续/报告数字不一致”类问题应基本消失，质量分恢复“能反映问题”的能力（但不再等于文学质量本身）。回归风险主要在旧测试夹具依赖现行宽/严行为，需同步更新夹具并保留正例。
+- **高把握但需数据治理（RV-04）**：修复代码路径后新提交/新修订不再产生倒挂/孤儿证据/旧关系常驻；但历史作品已有的错乱数据不会自动修复，需要只读诊断报告或单独授权修复入口（不在本计划默认范围），否则旧库打开仍可能看到旧矛盾。
+- **中等把握（需真模与朱雀复测，RV-08/09）**：离线能把人味代理从“词表镜像”升级为真正的分布/节奏约束，并扩大改写覆盖；但朱雀是外部闭源检测器，历史同提示词不同版本结果可在 0%↔100% 波动，单变量实验也出现 29.77%↔71.77% 的 AI 特征跳变。因此**只能提高通过概率与稳定性，不能承诺“必过朱雀/人工特征显著”**。若目标仍是朱雀稳定通过，除 RV-08/09 外还需要：用真实朱雀结果做回归校准（持续消耗配额/费用）、固定模型与采样参数、并考虑多候选生成后按代理指标/人工抽检选择（依赖 RV-10 决策与预算）。若不做后两项，预计能减少“明显 AI 腔”与改写无效，但单章仍可能落在 0% 人工特征区间。
+- **架构层（RV-11/12）**：执行后能消除“两套规划/计划与正文责任链断裂/验收口径三套”的结构性问题，提升长期可控性与可验收性；但不会直接改变单章文风，属于必要但不充分条件。
+- **总体判断**：完成 P0+P1（RV-01~09）后，**“文章总有问题”中的系统侧原因（误扣、误伤、数据错乱、自动化误停、报告失真）预计可解决八成以上**；**“文章质量上限”仍主要取决于提示词、模型能力与采样（RV-08/09/10）**；**“过朱雀”只能显著改善概率，无法仅凭离线修复保证结果**，必须预留真模与朱雀复测预算，并在复测不达标时回到 RV-08/09/10 迭代。若执行后朱雀复测仍无改善，说明单靠现有提示词+本地代理指标不足，需要把“朱雀实测结果”纳入选稿/校准闭环（新产品能力，另行立项）。
+
+**2027-01-01 RV 第二批完成记录（RV-04/06/07/08/09，离线验证；未 commit/push、未调用真实模型/朱雀）**
+
+- **RV-04 数据一致性（完成）**：`commit/deltas.rs` 新增 `chapter_ordinal`（读 `chapters.chapter_no`，测试库回退解析章节 id）；事实/关系 supersede 按章节号限制（只关闭本章及更早 current；单值/重复事实若已有更晚 current，则新确认的旧章事实自身指向更晚事实为 `superseded_by`）；关系更新关闭旧 current 并做同样时序保护；`state_deltas` 若已有更新章则返回 `Ok(0)` 不回退。`commit/mod.rs` 新增 `has_pending_revision_fact_decision`，有 PENDING 修订决定时跳过 `materialize_b08_evidence`；替换旧 final 时清理该章旧 `canon_evidence`/`canon_events`；evidence 与 `canon_events` 写入改幂等 upsert；新增 `materialize_confirmed_revision_evidence`，确认修订时在同一提交事务按确认后的 final 重新物化证据与主事件；新增只读诊断 `diagnose_canon_temporal_anomalies`（报告倒挂 supersede、多 current 关系、孤儿 evidence，不改库）。`production.rs::confirm_chapter_revision` 改走 `commit_with_post_apply` 并在 CONFIRM 时物化；缺 `auditRef` 的旧式/合成 revision final 跳过物化不报错，真实 B08 final 始终带 `auditRef`。验证：`rv04_data_consistency` 4 项、`write01_revision_decision` 6 项通过。
+- **RV-06 自动化与运行态（完成）**：`repositories/runtime.rs::block_for_plan_stale` 写 `run_state='BLOCKED'`、`block_reason='PLAN_STALE'`；`autopilot/flow.rs` 区分系统阻断 `BLOCKED` 与作者 `PAUSED`/`CANCELLED`，PLAN_STALE 仍可续跑/重编译；重试/尝试上限按连续失败计数并在 `COMMITTED` 后重置；`autopilot/queue.rs` 不把 PLAN_STALE 作品永久剔除并透出 `errorCode`；`autopilot/policy.rs` 自动确认只处理安全例行提醒且要求命中当前章（“本章目标”类不自动 ack）；`work_report.rs` 对 `AUTOPILOT_FAILURE`/`AUTOPILOT_STOPPED` 去重，pending 排除 `OUTDATED_REVISION_DECISION`，逐章 calls/cost 纳入 `job_id IS NULL` 但 `ContextManifest.scope_key.chapterId` 归属本章的独立章纲调用；`production.rs` 重试源指向 `CANCELLED` job 时清空 `retryOfJobId`，状态查询收归 `repositories/production.rs::job_status`（消除生产模块直写 SQL，架构门禁通过）。前端 `projectStore.ts` 在 CANCELLED 后继续不传 `retryOfJobId`；`ui_projection.rs` 决策项统一输出 `payload.chapterId`。验证：autopilot/queue 单测、`s3_work_run_report` 4 项（含独立章纲归集与失败不双计）、`tests/store/s1b-autopilot.test.ts` 通过。
+- **RV-07 合同与界面（完成）**：`command-payloads-r1.schema.json` 增补 `run_autopilot_queue`、`export_submission_batch`、`query_work_run_report`、`export_work_run_report`（70→74），重新生成 Rust/TS 类型与校验器；`b02-capability-coverage` 与 `command_contract` 期望同步为 74；`ProductionCenter.vue` 的 PLAN_STALE 修订重试仅在 `heldReview.jobId` 存在时作为 `retryOfJobId`，不再回退 `tasks[0].id`；失败分类空态改“暂无失败分类记录”；`contracts.ts`、`projectLabels.ts`、`RuntimeBanner.vue` 补 `PLAN_STALE` 分类与中文文案。验证：`verify:contracts`、contracts 测试、前端 `npm test` 通过。
+- **RV-08 人味代理（完成，`humanity.r5`）**：`contracts/rules/humanity-r1.json` 删除 `oralMarkerPer1kMin`，新增 `oralDialogueParagraphShareMin=0.4`、`adjacentSentenceChangeMin=1.0`、`charBigramEntropyMax=10.35` 与对应扣分 6/4；`humanity.rs` 用对白段口语分布替代每千字 8 个语气词配额，新增 `humanity_adjacent_sentence_change`、`humanity_bigram_entropy_high`，`aiTrace` 代理指标参与分数与改写触发但仍不单独扣章；`style_anchor` 去除“每句必须有显式主语”和“每千字至少 8 个语气词”硬配额，改为可承前省主语与低密度对白口气建议；`chapter_craft.rs::normalize_typography` 仅折叠重复 `。，；：`，保留 `！！`/`？？` 等标点毛边；`BROKEN_PARAGRAPH_CHARS=220`，`break_long_paragraphs` 改为句段贪心合并（行长到 220 或再加入下一句将超过 300 即断，避免 201/402 字段落无法切分）；`production.rs` 首次 humanity 改写与第二轮输入均接线 `humanityNotes`；CRAFT v3 的 `REVIEW_CHAPTER` 经核对 `CRAFT_V3_DESIGN.md §4.4` 与既有 4 项回归（锁定不审读、预算/长度/重试口径）按设计保持跳过，未启用（原暂停记录中的“不再跳过”已按设计与回归纠正）。`humanity_guard_replay` 5 个硬编码期望分按新口径更新为 52/48/33/28 并 6 项通过；`humanity_repair` 3 项、`humanity_replay` 1 项、新增 `rv08_humanity` 5 项通过。
+- **RV-09 人味改写覆盖（完成）**：`humanity.rs` 新增 `expand_quote_to_paragraph`（finding 引文唯一且所在段≤600 字才扩展为整段）与 `paragraph_edit_does_not_worsen`（仅比较被改段落均分）；新增 `evaluate_passage`（沿用同一规则但跳过整章最小字数门槛，避免 40–120 字正常段落因不足 200 字恒为 100 分使守卫空转）；`production.rs` 普通改写输入、humanity 改写输入及 findings 均扩展引文，采纳守卫增加段落级不劣化，第一轮有采纳且 `room_for_repair(reserved.humanity)` 允许时执行第二轮定向改写并记录 `humanity_rewrite.rounds=2` 与 `secondRound`；仍保留字数范围、事实 token、重复/正文缺陷与整章不劣化保护。回归夹具 `tests/b08_h03/craft_v2.rs` 的 CraftGateway 合成填充改为带口语对话段（`humanity.r5` 口语分布下限），不改变其测试目标。
+- **验证（离线）**：`node --test tests/*.test.mjs tests/contracts/*.test.mjs` 410 项（409 通过/1 跳过/0 失败）；`vitest run tests/store` 67 文件 403 项通过；`npm run typecheck`、`npm run verify`（含架构/模块边界，已同步 RV-12 §41 架构文档摘要并移除生产模块直写 SQL）、`npm run verify:contracts`、`npm run verify:product-ux` 通过；Rust `cargo test --lib` 790 项通过；`b08_h03` 194、`craft_v3_writing` 49、`craft_v3_prose_rules` 11、`craft_v3_planning` 10、`craft_v3_plan_r2` 3、`craft_v3_contracts` 4、`craft_v3_style_card`、`qc1_continuity`、`rp1_repetition`、`b10_creative_quality`、`b10_negative_matrix`、`b14_endgame_integration`、`b01_opening_lifecycle`、`commit_integration`、`m0a_hard_gates`、`fx17_real_replay`、`rv04_data_consistency` 4、`rv08_humanity` 5、`s3_work_run_report` 4、`write01_revision_decision` 6、`humanity_replay` 1、`humanity_repair` 3、`humanity_guard_replay` 6 全部通过。
+- **剩余范围**：未调用真实模型与朱雀，真实生成质量/拟人度 A/B 与朱雀复测待负责人批准预算后另跑；历史倒挂/孤儿数据仅提供只读诊断，不回写；RV-10（模型策略）与 RV-11（独立立项口径）未开始；未 commit/push。
+
+**2027-01-01 RV 第三批完成记录（RV-10/11，离线验证；未 commit/push、未调用真实模型/朱雀）**
+
+- **负责人决策（动工前确认）**：RV-10 选“可配置质量模式”（默认关闭、成本优先不变）；RV-11 必交后果选“仅确定性可判时阻断”；章节调用预算选“保留 16 硬上限”（架构 NORMAL 3 次为软目标/设计说明）；规划权威选“VolumePlan R1 为权威”（`book_direction` 降为只读兼容投影，不新增表/Engine）。
+- **RV-10 可配置质量模式（完成）**：`repositories/provider.rs` 设置清洗新增 `qualityMode`（`enabled` 默认 false、非空 `modelId`、0–1.5 有限 `temperature`、≥0 整数 `chapterCostLimitCents`、`fallbackToDefault` 默认 true）；`production.rs` 新增 `QualityModeConfig`/`quality_mode_config`，`ResolvedProviderProfile` 增加 `temperature`，`ConfiguredProductionGateway::resolve_step_profile` 仅对 `render`（写正文/改写）应用质量模型与温度覆盖，`audit`/规划保持原样；新增 trait 默认方法 `quality_chapter_cost_limit_cents`、`quality_budget_fallback_profile`、`quality_failure_fallback_profile`；`execute_production_model_with_profile_once_inner` 用 `DurableModelRunner::budget_actual_cost_cents` 读取本章 `ACTUAL` 费用并在达到上限后回退基础模型，遇到 `RuntimeError::Transport(Timeout|Unavailable)` 且允许回退时用 `follow_up_spec(...,":quality-fallback",1)` 生成新运行记录递归回退基础模型（失败运行保留）；`provider.rs` 新增 `request_payload_with_temperature`/`OpenAiCompatibleProvider::invoke_with_temperature`，未覆盖或非有限值保持原温度，Xiaomi 仍强制 1.0；`contracts.ts` 新增 `QualityModeSettings`，`SettingsPage.vue` 增加仅全局显示的 `data-quality-mode` 配置区（模型可共用模型列表），项目设置不再透传 `qualityMode`。默认关闭时基础模型与温度不变，审核/规划不生效。
+- **RV-11 规划权威与确定性阻断（完成）**：新增 `planning.rs::bind_planner_scope_choices`，`recompile_chapter_plan_owner`、`production.rs` 编译规划闭包与 `commands.rs` 显式范围路径都保留规划器 `activeTaskRefs`/`reservationRefs` 并校验为 `context_hard_scope` 子集（任务越界 `B08_TASK_SCOPE_VIOLATION:<ref>`、预留越界 `FUTURE_RESERVATION_VIOLATION:<ref>`），只有原始模型输出缺字段才回退硬范围；`production.rs` 在上下文硬范围本身没有任务权威（如 opening bootstrap 无路线任务）时采用硬范围默认值，避免把无权威依据的规划任务带入；`commands.rs` 非显式范围路径继续按就绪任务约束 `activeTaskRefs`，但保留规划器预留选择；`validate_reservation_actions_with_volume_numbers` 要求 `sceneExecution` 引用的预留已在 `reservationRefs` 声明；新增 `validate_chapter_reservation_authority` 供提交侧重载 `BookPlan`/`VolumeIntent` 预留权威并重跑校验；`production.rs::validate_actual_extraction` 新增：连续性动作必须有审计候选处置（`B08_THREAD_DISPOSITION_REQUIRED:<threadRef>`）、`requiredStateOutcomes` 中 `TASK_SATISFIED` 带明确 task id 未由审计候选或既有状态达成时阻断并附观察状态（`B08_REQUIRED_OUTCOME_UNMET:<taskId>:<observedStatus|MISSING>`），`MODEL_STATED` 等仅观察、提交侧错误映射 `B08_RESERVATION_VIOLATION:...`；`planned_stage_step` 校验阶段任务属于 `VolumePlan` 路线 `tasks[].taskId`（越界 `B08_TASK_SCOPE_VIOLATION`）；`repositories/production.rs::CHAPTER_RUN_ALLOWANCE=16` 注释记录负责人保留决定；`book_direction::for_chapter` 既有测试 `a_chapter_uses_the_current_route_objective_for_its_stage_step` 锁定 `VolumePlan` 路线 objective 为权威、`BookPlan` 仅提供卷种子/承诺的只读投影。前端 `productLanguage.ts` 新增两条阻断文案。
+- **红测/夹具调整**：`production.rs` 单测覆盖质量配置默认/非法值、失败分类仅 Timeout/Unavailable、质量回退生成新 `:quality-fallback` spec；`provider.rs` 单测覆盖温度覆盖/非有限忽略/Xiaomi 强制 1.0；`planning.rs` 单测覆盖保留规划器范围/越界拒绝/场景预留必须声明；`tests/p01_provider.rs` 覆盖 `qualityMode` 持久化清洗、仅 render 生效、预算 500 分回退基础模型、失败回退开关与默认关闭；`tests/b08_h03.rs` 默认计划 `requiredStateOutcomes` 调整为观察类 `MODEL_STATED`（默认 no-action 夹具用 `TASK_SATISFIED` 且审计 SATISFIED 验证放行），新增 `rv11_planned_continuity_action_without_audit_disposition_blocks_the_chapter`、`rv11_deterministic_required_task_outcome_blocks_when_audit_only_reports_active`；`tests/store/fx14-error-messages.test.ts` 新增阻断文案断言；两个既有设置页模型下拉测试计数 3→4（新增质量模式模型框共享同一 `provider-models` 列表）；同步补齐 `tests/b08_quality_and_versions.rs::same_timestamp_versions...` 既有轻量夹具缺失的 `payload_hash`/`status`/`production_events` 表列（仅测试夹具，不改生产 schema）。
+- **验证（离线，2027-01-01）**：
+  - Rust：`cargo test --lib` 796 通过；`cargo test --test b08_h03` 196 通过（含新增 RV-11 阻断/放行测试与调整后的规划夹具）；选定基线回归 0 失败：`b02_opening_evaluation` 28、`b08_quality_and_versions` 3（修复既有轻量夹具后）、`b11_project_entry` 35、`commit_integration` 8、`craft_v3_planning` 10、`craft_v3_writing` 49、`humanity_guard_replay` 6、`humanity_repair` 3、`humanity_replay` 1、`p01_provider` 21 通过/2 忽略（含新增 rv10 2 项）、`rv04_data_consistency` 4、`rv08_humanity` 5、`s3_work_run_report` 4、`write01_revision_decision` 6。
+  - 前端/门禁：`npm test` Node 410（409 通过/1 跳过/0 失败），Vitest 67 文件 404 通过；`npm run typecheck`、`npm run verify`、`npm run verify:contracts`、`npm run verify:product-ux` 均 exit 0。
+  - 未执行项：真实模型调用与朱雀检测未跑（待负责人批准预算）；89 个集成测试文件中未列入上批基线的规模/实验类二进制未逐一执行；未 commit/push。
+
+**2027-01-01 RV-13 审查缺陷修复登记（动工前）**
+
+- **需求编号**：RV-13a~RV-13j（对应审查报告保留的 10 项问题；审查候选 C8 经双验证为既有行为，不修）。
+- **复现/验收条件**：
+  - RV-13a 关系关闭：同主语同谓词不同对象提交后，原对象关系仍保持 current；补充 `rv04_data_consistency`/deltas 回归。
+  - RV-13b 占位人名：正文/章纲含“由于某种原因/对于某人/关于某事”不产生占位人名发现，明确“王某/某某/保安甲”仍拦截；补充单测。
+  - RV-13c 正文修复顺序：`repair_text_integrity` 后重新执行长度/摘要/发现项对应校验，不因修复删除内容而误硬失败或保留旧摘要；补充回归。
+  - RV-13d 结尾钩子阈值：平坦超长结尾落入 weak 并触发严格策略 `SOFT_WEAK_ENDING_HOOK`；补充单测。
+  - RV-13e 修订事实引文：关键事实缺失 quote 指向证据/公告相关句而非正文第一条唯一句；补充单测。
+  - RV-13f 批次导出：项目库查询失败上抛或不落幂等失败清单，恢复后同 requestId 可重试；补充测试。
+  - RV-13g 取消修订重试：仅携带 retryOfJobId 仍可解析已保存的 `CHAPTER_REVISION_BOUND`；补充回归。
+  - RV-13h 修订 DISCARD：丢弃待定事实后章节仍保留/恢复正典证据与事件；补充 `rv04_data_consistency` 回归。
+  - RV-13i 队列默认时间：缺失 requestedAt 使用当前服务端时间，不用 2026-12-28；补充单测。
+  - RV-13j 助手摘要竞态：异步响应返回后校验当前项目或请求序号，旧项目响应不覆盖；补充前端测试。
+- **边界**：不新增表/Engine/迁移，不改数据库结构；不真实模型/朱雀；不 commit/push；完成后离线回归、同步维护文档并生成单一交付包。
+
+**2027-01-01 RV-13 执行结果（离线验证通过，未 commit/push）**
+
+- **RV-13a**：`commit/deltas.rs` 关系关闭查询按 `project_id/subject_id/predicate/object_id` 匹配并排除同 relation_id；`currentRelationConflicts` 诊断按 subject/predicate/object 分组；单测 `rv04_a_relation_update_closes_only_the_same_directed_pair` 通过。
+- **RV-13b**：`chapter_craft.rs` `placeholder_name_hits` 要求姓氏+某后接姓名边界（标点/空白/语用或动作字）；负例覆盖“由于某种原因/关于某事/对于某人/位于某处”，正例“王某说/李某。”仍拦截。
+- **RV-13c**：`production.rs` 将 `repair_text_integrity` 移到修订事实、长度调整、质量评分与最终 digest 之前（原末尾调用删除），修复缩短正文会进入正常长度流程且摘要/发现项对应最终正文。
+- **RV-13d**：`chapter_quality.rs` 平坦超长结尾扣分 -10→-15，评分 45 落入 weak；严格策略 `SOFT_WEAK_ENDING_HOOK` 恢复生效，单测覆盖。
+- **RV-13e**：`revision_acceptance.rs` literal critical fact 增加旧句 `context`；新增 `fact_relevant_sentence`，优先实际公告句，其次按上下文 bigram 相似度与日志/公告关键词选句；两条引文回归通过。
+- **RV-13f**：`submission_batch.rs` 将项目库查询错误改为上抛，不写幂等失败清单；`b08_h03::rv13_submission_batch_surfaces_library_error_without_caching_failure` 通过。
+- **RV-13g**：`production.rs` 新增 `revision_retry_source_for_job`，取消任务存在 `CHAPTER_REVISION_BOUND` 时保留旧 job 作为修订绑定来源，再清空重试谱系；单测覆盖有/无绑定与非取消分支。
+- **RV-13h**：`commit/mod.rs` 待定修订提交不再删除旧 `canon_evidence`/`canon_events`；确认物化时清理旧证据与旧事件（保留本次新 delta 事件），DISCARD 保持旧正典；`rv04_data_consistency` 4 项通过（含 pending 保留至丢弃、late confirm 保留新事件）。
+- **RV-13i**：`autopilot/queue.rs` 移除硬编码 `DEFAULT_NOW`，新增 `current_utc_timestamp`/`iso8601_utc_from_unix_seconds`，缺省 `requestedAt` 使用当前 UTC 时间；单测覆盖 1970/2024 转换与当前值断言。
+- **RV-13j**：`ProjectAssistantDock.vue` 摘要 watcher 增加请求序号和 `currentProjectId`/`dockMounted` 回写复核；`tests/store/r2-document-ui-alignment.test.ts` 新增竞态测试通过。
+- **验证命令与结果**：
+  - `cargo test --lib`：799 passed，0 failed。
+  - `cargo test --test rv04_data_consistency`：4 passed，0 failed。
+  - `cargo test --test b08_h03`：197 passed，0 failed（含 RV-13f 新测试）。
+  - `npx vitest run tests/store/r2-document-ui-alignment.test.ts`：31 passed；`npm test`：Node 410（409 passed/1 skipped），Vitest 67 files / 405 passed。
+  - `npm run typecheck`、`npm run verify`、`npm run verify:contracts`、`npm run verify:product-ux`：全部通过。
+- **未执行项/限制**：未调用真实模型与朱雀检测（待负责人批准预算）；未 commit/push；无新表/列/迁移/Engine；未重复执行与本次改动无关的全部基线集成二进制。
+
+**2027-01-02 RV-14 第二轮审查缺陷修复登记（动工前）**
+
+- **需求编号**：RV-14a~RV-14f（对应 2027-01-02 第二次工作区审查报告的 6 项保留发现，双验证均确认存在）。
+- **复现/验收条件**：
+  - RV-14a 占位人名：`王某突然说`、`王某皱眉`、`王某低声` 等常见“姓+某+动作/状态”仍被 `placeholder_name_hits` 拦截；“由于某种原因/关于某事/对于某人/位于某处”继续不误报；补充单测。
+  - RV-14b 结尾钩子：最后一段前文含对白或问句、最后一句为纯反思总结并以句号收束时，`ending_hook_signal` 仍判 summary 降分并在 strict 下产出 `SOFT_WEAK_ENDING_HOOK`；纯动作/物件/声音结尾和真正钩子对白仍保持 moderate/strong；补充单测。
+  - RV-14c 项目级失败计数：`failure_count(None)` 只统计项目级动作自身的连续 FAILURE，不混入章节失败；成功项目级动作后计数重置；章节失败计数重置行为保持；补充 autopilot 单测。
+  - RV-14d 第二轮人类化改写：仅当第一轮人类化改写实际应用编辑数 > 0 时才运行第二轮；一般改写已有 applied 但第一轮未采纳时不再追加模型调用；补充 production 单测或可复现断言。
+  - RV-14e 队列吞错：`run_autopilot_queue_impl` 读取作品库失败时返回明确错误，不构造全量 SKIPPED 成功结果；作品库正常时既有跳过/推进语义不变；补充回归。
+  - RV-14f 批量导出默认时间：`export_submission_batch_impl` 缺省 requestedAt 使用当前 UTC 时间而非 `2026-12-28`，manifest 与返回 requestedAt 为可解析的当前时间；补充测试。
+- **边界**：不新增表/Engine/迁移，不改数据库结构；不真实模型/朱雀；不 commit/push；完成后离线回归、同步维护文档并生成单一交付包。
+
+**2027-01-02 RV-14 执行结果（完成，离线验证）**
+
+- **RV-14a 占位人名**：`chapter_craft.rs::placeholder_name_hits` 删除 `NAME_FOLLOW` 封闭白名单，改为排除 `ORDINARY_MOU_FOLLOW` 普通复合词（种/事/人/处/些/时/地/个/项/件/次/段/年/月/日/天/方/部/阶/区/类/领/域/程）；`s2_g7_placeholder_names_are_flagged_in_prose_and_plan` 扩展断言 `王某突然说/王某皱眉/王某低声` 命中且 `向某个方向` 等普通词不误报。
+- **RV-14b 结尾钩子**：`chapter_quality.rs::ending_hook_signal` 的 summary 仅按最后一句 `closing_question`/`closing_dialogue`/`closing_action` 判定，不再被整段前文对白/问号抑制；`ending_hook_parser_keeps_weak_and_strong_readings_apart` 增加混合对白+总结、问句+总结两例均 weak 且 `reflectiveSummary=true`。严格策略仍经 `SOFT_WEAK_ENDING_HOOK` 路径处理 weak，既有测试通过。
+- **RV-14c 项目级失败计数**：`autopilot/flow.rs::failure_count(None)` 只统计 `target` 为空的 FAILURE，遇到 `finalStatus == committed` 且 action 非 STOP 的项目级动作即重置，不再混入任意章节失败；`autopilot/tests.rs` 增加 `fail_story_directions` 注入与 `rv14c_project_level_failure_count_ignores_chapter_history_and_resets`（3 次项目级尝试后按阈值停止；旧逻辑会第 1 次即停）。既有 `rv06_retry_limit_counts_consecutive_failures_not_full_history` 仍通过。
+- **RV-14d 第二轮人类化改写**：`production.rs` 增加 `humanity_rewrite_applied` 记录第一轮实际应用编辑数，并用 `should_run_second_humanity_round(first_round_applied, has_room)` 约束第二轮；新增 `rv14d_second_humanity_round_needs_first_round_applied_edits` 单测（0+有额度不触发，只有第一轮 applied>0 且有额度才触发）。
+- **RV-14e 队列作品库错误**：`autopilot/queue.rs::run_autopilot_queue_impl` 将 `query_project_library_impl` 错误改为 `map_err` 上抛“自动推进队列无法读取作品库”；新增 `rv14e_queue_surfaces_library_error_without_skipping_books` 用文件冒充目录使作品库打开失败并断言返回明确错误。
+- **RV-14f 批量导出默认时间**：`submission_batch.rs` 删除 `DEFAULT_NOW` 固定日期，缺省 requestedAt 复用 `crate::autopilot::queue::current_utc_timestamp`；`tests/b08_h03.rs` 对无 requestedAt 的第二次批次导出断言 `requestedAt` 为 20 位 UTC Z 格式、非 `2026-12-28T00:00:00Z`，且 manifest 记录的 `requestedAt` 与返回值一致。
+- **离线验证命令与结果**：
+  - `cargo test --lib`：802 passed，0 failed。
+  - `cargo test --test rv04_data_consistency`：4 passed，0 failed。
+  - `cargo test --test b08_h03`：197 passed，0 failed。
+  - `npm test`：Node 410（409 passed / 1 skipped）；Vitest 67 files / 405 passed。
+  - `npx vitest run tests/store/r2-document-ui-alignment.test.ts`：31 passed。
+  - `npm run typecheck`、`npm run verify`、`npm run verify:contracts`、`npm run verify:product-ux`：全部通过；`git diff --check` 通过。
+- **未执行/限制**：无新表/列/迁移/Engine；未调用真实模型与朱雀（待负责人批准预算）；未 commit/push；未重复执行与本次改动无关的其他集成测试二进制。
+
+**2027-01-02 RV-15 第三次审查缺陷修复登记（动工前）**
+
+- **需求编号**：RV-15a~RV-15c（对应 2027-01-02 第三次工作区审查报告保留的 3 项轻微发现，双验证均确认存在）。
+- **复现/验收条件**：
+  - RV-15a 占位人名：`王某日程排得很满`、`李某时间不够`、`赵某地位很高`、`王某人很好` 等“姓+某+普通名词”被 `placeholder_name_hits` 拦截；`由于某种原因/关于某事/对于某人/位于某处/向某个方向` 等普通用法不误报；补充单测。
+  - RV-15b 日志截止时间：公告中的“今晚十二点半前交日志”“今晚九点十五分前交日志”“今晚零点前交日志”能解析为可比较的截止时刻并生成 `log_submission_deadline` 关键事实；修订稿改动版本被 `critical_fact_findings` 拦截，既有整点/24 点/午夜写法保持兼容；补充单测。
+  - RV-15c 批量导出错误：单部导出因 `EXPORT_IO_ERROR`、`EXPORT_PATH_INVALID`、`EXPORT_ALREADY_RUNNING`、安全检查等失败时，批次 item 的 reason 保留具体可操作原因，不再统一写成“请检查作品是否已有正式提交的章节”；只有 `NO_CURRENT_FINAL_CHAPTERS` 使用缺少正式章节提示；补充回归。
+- **边界**：不新增表/Engine/迁移，不改数据库结构；不改快照合同/错误码枚举；不真实模型/朱雀；不 commit/push；完成后离线回归、同步维护文档并生成单一交付包。
+
+**2027-01-02 RV-15 执行结果（完成，离线验证）**
+
+- **RV-15a 占位人名**：`chapter_craft.rs::placeholder_name_hits` 增加 `ORDINARY_MOU_PREFIXES`（于/向/任/余），仅当上一字为功能词姓氏且下一字属于普通复合词首字时才跳过；`王某日程/李某时间/赵某地位/王某人` 恢复命中，`由于某种原因/关于某事/对于某人/位于某处/向某个方向` 仍不误报；`s2_g7_placeholder_names_are_flagged_in_prose_and_plan` 补充正例。
+- **RV-15b 日志截止时间**：`revision_acceptance.rs` 新增 `DeadlineTime { hour, minute }` 与 `parse_deadline_minutes`，`evening_deadline_hour` 支持半、带“分”的分钟数、零点（按 24 点）和“整”；`criticalFacts` 写入 `hour`/`minute`，`critical_fact_findings` 按分钟数比较，修订稿改动半点/分钟/零点同样拦截；新增 `critical_deadline_supports_half_hour_quarter_and_zero_hour`。
+- **RV-15c 批量导出错误**：`submission_batch.rs` 新增 `batch_export_failure_reason(&ManagerError)`，按原始错误码映射缺少正式章节、IO/磁盘、目录、导出进行中、正文变化、安全扫描、分块限制、范围不一致、维护恢复、作品不在库/正忙等具体提示；失败分支不再固定写“请检查作品是否已有正式提交的章节”；`demoPort.ts` 文案同步；新增 `rv15c_batch_export_failure_reason_keeps_actionable_codes`。
+- **离线验证命令与结果**：
+  - `cargo test --lib`：804 passed，0 failed。
+  - `cargo test --test rv04_data_consistency`：4 passed，0 failed。
+  - `cargo test --test b08_h03`：197 passed，0 failed。
+  - `npm test`：Node 410（409 passed / 1 skipped）；Vitest 67 files / 405 passed。
+  - `npx vitest run tests/store/r2-document-ui-alignment.test.ts`：31 passed。
+  - `npm run typecheck`、`npm run verify`、`npm run verify:contracts`、`npm run verify:product-ux`：全部通过；`git diff --check` 通过。
+- **未执行/限制**：无新表/列/迁移/Engine；未调用真实模型与朱雀（待负责人批准预算）；未 commit/push。
+
+**2027-01-02 RV-15 后真模三章验收执行记录（通过，未 commit/push）**
+
+- **入口与隔离**：运行 `src-tauri/tests/real_provider_three_chapters.rs` 的 ignored 测试 `configured_provider_generates_and_reloads_three_real_chapters`；隔离数据目录 `/private/tmp/moheng-real-rv15-3ch-20270102`，环境变量 `MOHENG_REAL_APP_DATA_DIR`、`MOHENG_RUN_REAL_THREE_CHAPTERS=1`、`MOHENG_REAL_CRAFT_SETUP=1`。密钥仍由 Keychain 读取，未写入任何文件或日志。
+- **首次启动环境问题**：沙箱内启动在读取 Keychain 时返回 `重新保存当前接口的访问密钥: SecretUnavailable`，未创建项目、未调用网络；清空隔离目录后以允许访问 Keychain 的运行环境重跑成功。该失败属运行环境限制，不是模型/代码失败。
+- **实际模型**：provider `openai-compatible`；主配置 `qwen3.8-flash`（故事设定/方向）、审核/规划 `qwen-plus`（AUDIT_EXTRACT/CHECK_CONTINUITY/PLAN_CHAPTER_CRAFT/SELECT_MAIN_EVENT）、正文渲染/改写 `deepseek-v4.1-flash`（RENDER_CHAPTER_CRAFT/REWRITE_PASSAGES）。
+- **结果**：`REAL_THREE_CHAPTER_RESULT projectId=prj:2c42cccc764ea4dc30a4471b finalChapters=3 productionReceipts=3 completedModelRuns=18 wordCounts=[1806, 1829, 2316] status=PASS`；测试 `1 passed; 0 failed`，耗时 913.68s。
+- **章节与质量**：3 章均 `COMMITTED` v1，字数 1806/1829/2316；3 份 `ProductionReceipt` 均 `qualityStatus=PASS`、`qualityScore=100`、`qualityRuleVersion=chapter-quality.r2`，`modelRunRefs` 为 8/9/8。共 36 条 `model_runs` 全部 COMPLETED（AUDIT_EXTRACT 5、CHECK_CONTINUITY 6、GENERATE_STORY_BIBLE 1、GENERATE_STORY_DIRECTIONS 1、PLAN_CHAPTER_CRAFT 8、RENDER_CHAPTER_CRAFT 5、REWRITE_PASSAGES 7、SELECT_MAIN_EVENT 3）；`model_cost_ledger` 36 行、`token_total=350315`、`cost_cents=0`（未配置模型价格/预算，不能换算货币费用）。
+- **重开与持久化**：测试 drop `KernelState` 后用同一 `AppPaths` 重建 `ProjectManager::open`，断言正式章 3、正式 ProductionReceipt 3、已完成生产运行≥9、字数均在 1800–2420；随后以只读 SQLite 重新打开 `project.db` 复核章节、回执、canonical heads、正文摘要与字数一致。
+- **作者待办与人工审读观察**：`decisions` 留 1 条 OPEN `AUDIT_REMINDER`（第 1 章 `chapterGoalReview` 暂缓展示，原因 `B08_CHAPTER_GOAL_NOT_VERIFIED`，仅允许 ACKNOWLEDGE，不阻断 3 章提交）；无 `UNKNOWN_REMOTE_OUTCOME`。人工通读三章无占位人名、无空章/截断，结尾均有动作或物件钩子；第 3 章有 1 处叙述算术不严谨（“六月十七号，早上六点半”到“六月二十号上午十点”实际约 75.5 小时，正文写“从六点半到十点，整整七十二个小时”；72 小时对应六月十七日十点至六月二十日十点）。该点属正文语义观察项，闸门未拦截，本轮未改源码。
+- **边界与证据**：无新增表/列/迁移/Engine；本次验收无源码/契约改动，仅更新验收记录与交付文档；未运行朱雀；未 commit/push。证据包：`acceptance.json`、`test-result.txt`、三章正文 `chapter-01..03.txt`（随交付包归档）。
+
+**2027-01-02 RV-16 正文时间跨度算术硬事实修复登记（动工前）**
+
+- **需求编号**：需求 §4 正文候选扣留 / §9 质量通过（无硬伤）；架构 §39.3 `hard_fact_findings`；`PRODUCTION_RULES.md` §6 质量口径。
+- **复现**：2027-01-02 真模三章第 3 章正文写“三年前，六月十七号，早上六点半……姐姐沈清是六月二十号上午十点……从六点半到十点，整整七十二个小时”；按日期时刻计算 6/17 06:30 到 6/20 10:00 为 75.5 小时（4530 分钟），正文声称 72 小时（4320 分钟）。现有 `hard_fact_findings` 只查格子数与旧物新断口，`number_time_findings` 只查倒计时与截止时刻，`established_date_findings` 只对比前文已定日期，均未覆盖此类单段日期-时刻-时长算术矛盾。
+- **验收条件**：
+  - 同一段出现两个带日期与钟点的锚点，且带“从…到…”（或前后/间隔/历时/相差/跨度）的句中出现精确时长（整整/足足/正好/恰好/刚好/总计/共计/一共/总共 + 小时/分钟）时，`hard_fact_findings` 返回 `duration_span_mismatch`（HIGH），引文包含日期句与时长句。
+  - 真模第 3 章原句命中；正确时长（75.5 小时/七十五个半小时）、同日时间差（三个半小时）不误报；无“从…到…”等跨度提示的泛化“72 小时没合眼”不误报；不可解析/日期顺序不确定的段落跳过。
+  - 命中项先进入主改写 `leading_findings`；改写后仍在时仍由既有 `B08_NARRATIVE_REVIEW_REQUIRED` 扣留候选，不新增表/列/迁移/Engine/错误码。
+- **边界**：仅覆盖确定性明确的日期-时刻-精确时长算术；不扩大到模糊语义事实；不调用真实模型/朱雀；不 commit/push。
+
+**2027-01-02 RV-16 执行结果（已完成，离线验证，未 commit/push）**
+
+- **实现**：`src-tauri/src/chapter_craft.rs` 新增 `duration_span_findings`/`duration_span_finding`（finding code `duration_span_mismatch`，HIGH）并由 `hard_fact_findings` 统一产出。仅在同一段存在两个可解析的“日期+钟点”锚点、且带“从…到…”（或前后/间隔/历时/相差/跨度）的句子出现精确时长（整整/足足/正好/恰好/刚好/总计/共计/一共/总共 + 小时/分钟）时比较；支持中文/阿拉伯数字、早/上午/中午/下午/晚/深夜/午夜、半/分/整与冒号钟点、十一月到次年一月的跨年；相差超过 1 分钟即产出可定位 finding（引文含日期句至时长句），问题文案写明实际跨度与正文写法。
+- **拦截链路**：finding 走既有 `hard_fact_findings` → 主改写 `leading_findings`；改写后仍在时沿用 `production.rs` 候选扣留与 `B08_NARRATIVE_REVIEW_REQUIRED`，不新增表/列/迁移/Engine/错误码。模糊约数（如“七十多个小时”）、无跨度提示的“整整七十二个小时没合眼”、同日 3.5 小时、正确 75.5 小时、日期倒序/无法解析段落均不误报。
+- **验证**：
+  - `cargo test --lib rv16_dated_clock_span_must_match_the_stated_duration`：PASS；真模第 3 章原句命中，actual 75 小时 30 分钟 vs stated 72 小时；解析断言 72 小时=4320 分钟、七十五个半小时=4530 分钟。
+  - `cargo test --lib`：805 passed；0 failed。
+  - `cargo test --test rv04_data_consistency`：4 passed；0 failed。
+  - `cargo test --test b08_h03`：197 passed；0 failed。
+  - `npm test`：Node 410（409 passed / 1 skipped）；Vitest 67 files / 405 passed；`npm run typecheck`、`npm run verify`、`npm run verify:contracts`、`npm run verify:product-ux` 全部 PASS；`git diff --check` PASS。
+- **限制与未执行**：仅拦明确日期-时刻-精确时长的算术矛盾；泛化语义事实冲突仍依赖模型审计与人工复核。未调用真实模型复验、未运行朱雀；未 commit/push。

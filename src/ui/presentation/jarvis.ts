@@ -39,6 +39,20 @@ export interface JarvisContext {
   monthlyBudget?: number | null
   page?: string
   global?: JarvisGlobalSummary | null
+  /** S3-5: summary of the read-only run report, when already loaded. */
+  runReport?: {
+    calls: number
+    failedCalls: number
+    actualCostCents: number
+    firstPassRate: number
+    firstPassChapters: number
+    receiptChapters: number
+    qualityAverage: number | null
+    humanityAverage: number | null
+    selfHealActionCount: number
+    pendingDecisionCount: number
+    failureClasses: Record<string, number>
+  } | null
 }
 
 export interface JarvisAction {
@@ -99,7 +113,7 @@ export function clearJarvisReplyCarry() {
 const PROJECT_ROUTES: Array<{ pattern: RegExp; path: string; label: string }> = [
   { pattern: /作品记忆|记忆|记住的细节|写法提醒/, path: '/memory', label: '作品记忆' },
   { pattern: /待决定|待处理|决定箱|决策箱|待办/, path: '/decisions', label: '待决定' },
-  { pattern: /写作页|写作进度|生产|创作进度|继续写|写下一章|开始写/, path: '/production', label: '写作页' },
+  { pattern: /写作页|写作进度|生产|创作进度|继续写|写下一章|开始写|运行报告|生产详情/, path: '/production', label: '写作页' },
   { pattern: /卷工作区|分卷|卷规划|卷管理|本卷|下一卷|第\s*\d+\s*卷/, path: '/volumes', label: '卷工作区' },
   { pattern: /故事图谱|图谱|关系图|人物关系/, path: '/graph', label: '故事图谱' },
   { pattern: /稿件|正文|阅读|章节列表|全文/, path: '/read', label: '稿件' },
@@ -693,6 +707,43 @@ export function resolveJarvisIntent(input: string, ctx: JarvisContext): JarvisRe
       },
     }
   }
+  if (/运行报告|自动运行报告|运行情况|运行得怎么样|调用统计|失败分类|自愈动作/.test(normalized) && !/打开|进入|去|跳到/.test(normalized)) {
+    const report = ctx.runReport
+    if (!report) {
+      return {
+        handled: true,
+        reply: {
+          title: 'Jarvis · 运行报告',
+          answer: '运行报告在写作页底部的「生产详情」里，可以查看调用、费用、失败分类、质量与人味趋势，并导出 JSON。',
+          actions: [{ label: '打开写作页', to: navPath(ctx, '/production') }],
+        },
+      }
+    }
+    const failureLabels: Record<string, string> = {
+      AUTO_RETRY: '临时失败重试',
+      AUTO_REGENERATE: '质量或扣章重生成',
+      AUTO_REPLAN: '章纲重新编译',
+      BUDGET_OR_QUOTA_EXHAUSTED: '预算或额度耗尽',
+      FACT_OR_PLOT_CHANGE: '事实或剧情变更',
+      UNKNOWN_REMOTE_OUTCOME: '远端结果未知',
+      CONSECUTIVE_FAILURE_THRESHOLD: '连续失败达到上限',
+      AUTHOR_DECISION_REQUIRED: '需要作者决定',
+    }
+    const failures = Object.entries(report.failureClasses).map(([key, value]) => `${failureLabels[key] ?? '其他失败原因'} ${value} 次`).join('、') || '暂无'
+    return {
+      handled: true,
+      reply: {
+        title: 'Jarvis · 运行报告',
+        answer: `已提交 ${report.receiptChapters} 章有正式回执，首次过闸 ${report.firstPassChapters} 章（${Math.round(report.firstPassRate * 100)}%）；模型调用 ${report.calls} 次，失败 ${report.failedCalls} 次，实际花费 ¥${(report.actualCostCents / 100).toFixed(2)}。`,
+        points: [
+          `质量均分 ${report.qualityAverage ?? '—'}，人味均分 ${report.humanityAverage ?? '—'}；失败分类：${failures}。`,
+          `自愈动作 ${report.selfHealActionCount} 次，待人工决定 ${report.pendingDecisionCount} 项。`,
+          '完整明细和 JSON 导出在写作页底部的「生产详情 · 运行报告」。',
+        ],
+        actions: [{ label: '打开写作页', to: navPath(ctx, '/production') }],
+      },
+    }
+  }
   if (/预算|花了多少|费用|成本|花费/.test(normalized)) {
     const cost = ctx.totalCost != null ? `¥${ctx.totalCost.toFixed(2)}` : '暂无记录'
     const budget = ctx.monthlyBudget != null ? `，月预算 ¥${ctx.monthlyBudget.toFixed(2)}` : ''
@@ -802,6 +853,7 @@ export function jarvisContextFromProject(
     monthlyBudget?: number | null
     page?: string
     global?: JarvisGlobalSummary | null
+    runReport?: JarvisContext['runReport']
   },
 ): JarvisContext {
   return {
@@ -821,5 +873,6 @@ export function jarvisContextFromProject(
     monthlyBudget: extras?.monthlyBudget ?? null,
     page: extras?.page,
     global: extras?.global ?? null,
+    runReport: extras?.runReport ?? null,
   }
 }

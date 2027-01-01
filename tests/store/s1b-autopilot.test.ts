@@ -292,6 +292,28 @@ describe('S1-B 自动创作界面驱动', () => {
     expect(port.runAutopilot).toHaveBeenCalledTimes(1)
   })
 
+  it('Given 章节任务已取消 When 继续自动创作 Then 新建任务且不带 retryOfJobId', async () => {
+    const port = basePort()
+    port.queryProductionCenter = vi.fn(async () => ({
+      isActive: false,
+      jobStatus: 'CANCELLED',
+      tasks: [{ id: 'job:cancelled' }],
+      nextChapter: { id: 'chapter:4', number: 4, volumeId: 'volume:1', executionMode: 'LONG_FORM' },
+      productionStage: 'IDLE',
+      committedChapters: 3,
+    }))
+    port.runAutopilot = vi.fn(async () => ({ projectId: 'p', status: 'STEP_LIMIT', reason: '继续', stepsExecuted: 1, actions: [] }))
+    holder.port = port
+    const { useProjectStore } = await import('../../src/ui/stores/projectStore')
+    const store = useProjectStore()
+    await store.openProject('p')
+    await store.runAutopilot({ targetChapters: 5 })
+    const resumeCall = port.executeCommand.mock.calls.find(call => call[0].type === 'production_start')
+    expect(resumeCall).toBeTruthy()
+    expect(resumeCall?.[0].payload).toMatchObject({ chapterId: 'chapter:4', volumeId: 'volume:1' })
+    expect(resumeCall?.[0].payload).not.toHaveProperty('retryOfJobId')
+  })
+
   it('Given 设置预算 When 保存 Then 只写预算字段并刷新进度', async () => {
     const port = basePort()
     holder.port = port

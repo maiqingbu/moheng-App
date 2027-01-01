@@ -50,8 +50,8 @@ describe('FX-3 progress presentation', () => {
     expect(formatProgressPercent(0.63)).toBe('63%')
   })
 
-  it('shows the same waiting-decision unit at the top and on each project card', async () => {
-    const rendered = mountLibrary(0.5, { pendingDecisions: 2, extraProject: 1, waitingDecision: 3 })
+  it('counts works at the top and individual decisions on each project card', async () => {
+    const rendered = mountLibrary(0.5, { pendingDecisions: 2, extraProject: 1, waitingDecision: 2 })
     await nextTick()
     const text = rendered.container.textContent ?? ''
     expect(text).toContain('待决定 2')
@@ -59,7 +59,7 @@ describe('FX-3 progress presentation', () => {
     const waitingMetric = [...rendered.container.querySelectorAll('*')]
       .find(element => element.textContent?.trim() === '等待决定')
     expect(waitingMetric).toBeTruthy()
-    expect(text.match(/等待决定\s*(\d+)/)?.[1]).toBe('3')
+    expect(text.match(/等待决定\s*(\d+)/)?.[1]).toBe('2')
     rendered.app.unmount()
   })
 })

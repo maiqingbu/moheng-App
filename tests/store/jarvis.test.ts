@@ -74,6 +74,33 @@ describe('Jarvis deterministic command layer', () => {
     expect(resolveJarvisIntent('怎么切换模式', projectCtx).reply?.points?.join('')).not.toContain('无法直接切换')
   })
 
+  it('answers run report questions from the read-only report summary', () => {
+    const fallback = resolveJarvisIntent('看看运行报告', projectCtx).reply
+    expect(fallback?.actions?.[0].to).toBe('/projects/p1/production')
+    expect(fallback?.answer).toContain('生产详情')
+    const reported = resolveJarvisIntent('运行报告', {
+      ...projectCtx,
+      runReport: {
+        calls: 12,
+        failedCalls: 1,
+        actualCostCents: 139,
+        firstPassRate: 0.5,
+        firstPassChapters: 1,
+        receiptChapters: 2,
+        qualityAverage: 82,
+        humanityAverage: 76,
+        selfHealActionCount: 2,
+        pendingDecisionCount: 1,
+        failureClasses: { QUALITY_REJECTED: 1 },
+      },
+    }).reply
+    expect(reported?.answer).toContain('提交 2 章')
+    expect(reported?.answer).toContain('¥1.39')
+    expect(reported?.points?.join(' ')).toContain('其他失败原因 1 次')
+    expect(reported?.points?.join(' ')).toContain('自愈动作 2 次')
+    expect(reported?.actions?.[0].to).toBe('/projects/p1/production')
+  })
+
   it('switches works and reaches app-level pages from inside a work', () => {
     const withLibrary: JarvisContext = { ...projectCtx, global: globalCtx.global }
     expect(resolveJarvisIntent('切换到《导演作品》', withLibrary).reply?.navigateTo).toBe('/projects/p-director')

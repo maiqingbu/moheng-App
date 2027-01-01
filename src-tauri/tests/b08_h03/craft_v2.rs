@@ -24,6 +24,9 @@ struct CraftGateway {
     /// The filler is one run with no line break, so it is one sentence (the
     /// ending, never cut).
     unbroken_filler: bool,
+    /// Final paragraph appended to the rendered chapter (a weak-ending
+    /// fixture when a test needs the strict hook to hold).
+    ending: Option<&'static str>,
     inputs: Mutex<Vec<(String, Value)>>,
 }
 
@@ -39,6 +42,7 @@ impl CraftGateway {
             inject: Vec::new(),
             first_cut: None,
             unbroken_filler: false,
+            ending: None,
             inputs: Mutex::new(Vec::new()),
         }
     }
@@ -171,12 +175,54 @@ impl ProductionModelGateway for CraftGateway {
             let filler = length.saturating_sub(
                 ai_novel_production_system_core::chapter_length::character_count(&body) as usize,
             );
+            // Keep the artificial filler above humanity.r5's spoken-roughness
+            // floor (a spoken dialogue paragraph carrying oral particles) so
+            // these review/run-limit tests exercise their own paths instead of
+            // a human-tone safety rewrite.
+            const ORAL: &str = "吧呢啊嘛呗咋啥甭嘞呀哦嗯得嘞行吧说白了谁知道反正吧呢啊嘛呗咋啥甭嘞呀哦嗯";
+            let oral_chars = ORAL.chars().count();
             let filler = if self.unbroken_filler {
-                varied_prose(filler).replace('\n', "丁")
+                varied_prose(filler.saturating_sub(oral_chars)).replace('\n', "丁")
+            } else if filler >= oral_chars + 2 {
+                let spoken_len = 650.min(filler);
+                let rest_len = filler - spoken_len;
+                let mut spoken = String::new();
+                let mut used = 0usize;
+                let mut cursor = 0usize;
+                while used < spoken_len {
+                    let remaining = spoken_len - used;
+                    let target = remaining.min(80);
+                    let content_len = target.saturating_sub(2);
+                    let mut content: Vec<char> = (cursor..cursor + content_len)
+                        .map(|n| char::from_u32(0x6000 + n as u32).unwrap())
+                        .collect();
+                    cursor += content_len;
+                    if content_len >= 2 {
+                        content[content_len - 1] = '。';
+                        content[content_len / 2] = '吧';
+                    }
+                    let content: String = content.into_iter().collect();
+                    spoken.push_str(&format!("“{content}”"));
+                    used += 2 + content_len;
+                    if used < spoken_len {
+                        spoken.push_str("\n\n");
+                    }
+                }
+                if rest_len > 0 {
+                    format!("{spoken}\n{}", varied_prose(rest_len))
+                } else {
+                    spoken
+                }
             } else {
                 varied_prose(filler)
             };
             response.output["body"] = json!(format!("{body}\n{filler}"));
+            if let Some(ending) = self.ending {
+                response.output["body"] = json!(format!(
+                    "{}\n{ending}",
+                    response.output["body"].as_str().unwrap()
+                ));
+            }
         }
         Ok(response)
     }
@@ -1043,7 +1089,10 @@ fn craft_v2_a_repeat_that_would_fail_signing_is_the_first_rewrite_finding() {
 #[test]
 fn craft_v2_rule_findings_go_to_the_rewrite_with_the_review() {
     let gateway = Arc::new(CraftGateway {
-        inject: vec!["他喉结滚动。她没说话。他的喉结又动了一下。门外喉结般的石钮微响。".into()],
+        // One MEDIUM repetition finding is reported to the rewrite and leaves
+        // the repetition dimension at 80 (pass); with two or more the hold
+        // reports B08_QUALITY_NOT_PASS instead (RV-01).
+        inject: vec!["他喉结滚动。她没说话。他的喉结又动了一下。门外石钮微响。".into()],
         ..CraftGateway::new(vec![good_plan()], &[2500])
     });
     let project_id = "p-craft-rule-findings";
@@ -1063,8 +1112,28 @@ fn craft_v2_rule_findings_go_to_the_rewrite_with_the_review() {
 }
 
 #[test]
+fn rv01_remaining_medium_repetition_holds_through_the_quality_gate() {
+    // Two or more remaining MEDIUM repetition findings drop the repetition
+    // dimension below 70; the production path must forward them so the gate
+    // can hold instead of leaving the dimension permanently at 100.
+    let gateway = Arc::new(CraftGateway {
+        inject: vec!["他喉结滚动。她没说话。他的喉结又动了一下。门外喉结般的石钮微响。".into()],
+        ..CraftGateway::new(vec![good_plan()], &[2500])
+    });
+    let (_temp, _state, _chapter_id, result) = produce(gateway.clone(), "p-rv01-repetition-hold");
+    let error = result.unwrap_err();
+    assert!(
+        error.starts_with("B08_QUALITY_NOT_PASS"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn owner_20261227_strict_policy_holds_a_weak_ending_and_keeps_a_readable_report() {
-    let gateway = Arc::new(CraftGateway::new(vec![good_plan()], &[2500]));
+    let gateway = Arc::new(CraftGateway {
+        ending: Some("他终于明白，这一切都是注定。"),
+        ..CraftGateway::new(vec![good_plan()], &[2500])
+    });
     let project_id = "p-craft-strict-quality";
     let (_temp, state, chapter_id, result) = produce_with_policy(gateway, project_id, "strict");
     let error = result.unwrap_err();
@@ -1113,6 +1182,64 @@ fn owner_20261227_strict_policy_holds_a_weak_ending_and_keeps_a_readable_report(
         )
         .unwrap();
     assert_eq!(committed, 0);
+}
+
+#[test]
+fn quality_retry_carries_the_held_report_as_output_feedback() {
+    let gateway = Arc::new(CraftGateway {
+        ending: Some("他终于明白，这一切都是注定。"),
+        ..CraftGateway::new(vec![good_plan()], &[2500])
+    });
+    let project_id = "p-craft-quality-feedback";
+    let (_temp, state, chapter_id, result) =
+        produce_with_policy(gateway.clone(), project_id, "strict");
+    let error = result.unwrap_err();
+    assert!(error.starts_with("B08_QUALITY_NOT_PASS:"), "{error}");
+    let connection = state.manager.open(project_id, "Craft v2", NOW).unwrap();
+    let held_job: String = connection
+        .query_row(
+            "SELECT job_id FROM jobs WHERE project_id=?1 ORDER BY rowid DESC LIMIT 1",
+            [project_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE chapter_production_budgets SET hard_max_model_runs=20 WHERE project_id=?1",
+            [project_id],
+        )
+        .unwrap();
+    let revision = state.manager.overview(project_id).unwrap().1;
+    drop(connection);
+    let retry = execute_command_impl(
+        &state,
+        json!({
+            "type":"production_start","commandId":"cmd:craft:quality-retry",
+            "idempotencyKey":"key:craft:quality-retry","projectId":project_id,
+            "expectedRevision":revision,"requestedAt":NOW,
+            "payload":{"chapterId":chapter_id,"executionMode":"OPENING_BOOTSTRAP","entityIds":["entity:actual:linzhou"],"retryOfJobId":held_job}
+        }),
+    );
+    assert!(retry.is_err(), "same fixture draft still fails strict quality");
+    let renders = gateway.inputs("RENDER_CHAPTER");
+    assert_eq!(renders.len(), 2);
+    let feedback = &renders[1]["outputFeedback"];
+    assert!(
+        feedback["rejectedFor"]
+            .as_str()
+            .is_some_and(|code| code.starts_with("B08_QUALITY_NOT_PASS:")),
+        "{feedback}"
+    );
+    assert!(
+        feedback["verdictReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason["code"] == "SOFT_WEAK_ENDING_HOOK"),
+        "{feedback}"
+    );
+    assert_eq!(feedback["endingHook"]["status"], "weak", "{feedback}");
+    assert!(feedback["styleNotes"].is_array(), "{feedback}");
 }
 
 #[test]

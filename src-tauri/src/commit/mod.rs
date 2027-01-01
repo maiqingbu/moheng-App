@@ -1,7 +1,7 @@
 use crate::generated::schema_versions::CONTRACT_VERSION;
 use crate::generated::types::{
     ArtifactEnvelope, ArtifactRef, CommitBundle, CommitReceipt, DomainReceipt, HeadChange,
-    ProjectCommandReceipt, ProjectCommandReceiptControlResult,
+    ProjectCommandReceipt, ProjectCommandReceiptControlResult, ReceiptDraft,
 };
 use crate::generated::types::{ArtifactScopeLevel, ArtifactType};
 use crate::generated::validators::validate_commit_bundle;
@@ -468,6 +468,7 @@ impl CommitService {
         // are read from the decision that carries them, not applied here.
         let mut evidence_deltas = bundle.canon_delta.clone().unwrap_or_default();
         evidence_deltas.extend(pending_revision_canon_deltas(bundle));
+        let pending_revision_facts = has_pending_revision_fact_decision(bundle);
         for artifact in &bundle.artifacts {
             if !matches!(
                 artifact.artifact_status,
@@ -538,7 +539,23 @@ impl CommitService {
                     libsql_rusqlite::params![bundle.project_id,chapter_id],
                     |row| Ok((row.get(0)?,row.get(1)?)),
                 ).optional()?;
+                let had_previous = previous.is_some();
                 replaced_finals.extend(previous);
+                if had_previous && !pending_revision_facts {
+                    // RV-04: a revised final replaces the previous version's
+                    // evidence and events; keeping them would leave quotes that
+                    // no longer exist in the current official text. A pending
+                    // revision keeps the old rows until the author decides, so
+                    // DISCARD keeps canon exactly as it was.
+                    connection.execute(
+                        "DELETE FROM canon_evidence WHERE project_id=?1 AND final_chapter_id=?2",
+                        libsql_rusqlite::params![bundle.project_id, chapter_id],
+                    )?;
+                    connection.execute(
+                        "DELETE FROM canon_events WHERE project_id=?1 AND chapter_id=?2",
+                        libsql_rusqlite::params![bundle.project_id, chapter_id],
+                    )?;
+                }
                 let word_count = artifact
                     .payload
                     .get("wordCount")
@@ -560,14 +577,20 @@ impl CommitService {
                         "B08 FinalChapter chapter row not found".into(),
                     ));
                 }
-                narrative_events += materialize_b08_evidence(
-                    connection,
-                    bundle,
-                    artifact,
-                    chapter_id,
-                    committed_at,
-                    &evidence_deltas,
-                )?;
+                // RV-04: a revision's facts stay pending until the author
+                // confirms them. Writing evidence or an event now would create
+                // orphans if the decision is discarded; confirmation
+                // materializes them in the same transaction as the facts.
+                if !pending_revision_facts {
+                    narrative_events += materialize_b08_evidence(
+                        connection,
+                        bundle,
+                        artifact,
+                        chapter_id,
+                        committed_at,
+                        &evidence_deltas,
+                    )?;
+                }
             }
         }
         if let Some(heads) = &bundle.head_updates {
@@ -847,6 +870,18 @@ impl CommitService {
 /// The facts a revision recorded but left for the author. They are not part of
 /// the bundle's canon delta, yet the evidence quoted in the new text names
 /// them, so the main-event binding below must see them.
+fn has_pending_revision_fact_decision(bundle: &CommitBundle) -> bool {
+    bundle
+        .decision_updates
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|decision| {
+            decision.decision_type == crate::repositories::production::REVISION_FACT_DECISION
+                && decision.outcome == "PENDING"
+        })
+}
+
 fn pending_revision_canon_deltas(
     bundle: &CommitBundle,
 ) -> Vec<crate::generated::types::CanonDelta> {
@@ -913,7 +948,7 @@ fn materialize_b08_evidence(
             narrative_events += 1;
         }
         connection.execute(
-            "INSERT INTO canon_evidence(evidence_id,project_id,fact_id,relation_id,event_id,final_chapter_id,source_artifact_id,source_version,evidence_type,quote,range_start,range_end,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            "INSERT OR REPLACE INTO canon_evidence(evidence_id,project_id,fact_id,relation_id,event_id,final_chapter_id,source_artifact_id,source_version,evidence_type,quote,range_start,range_end,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             libsql_rusqlite::params![
                 evidence_id,
                 bundle.project_id,
@@ -957,7 +992,7 @@ fn materialize_b08_evidence(
             ));
         }
         connection.execute(
-            "INSERT INTO obligation_evidence(evidence_id,project_id,obligation_id,evidence_type,artifact_id,version,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT OR REPLACE INTO obligation_evidence(evidence_id,project_id,obligation_id,evidence_type,artifact_id,version,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             libsql_rusqlite::params![
                 evidence_id,bundle.project_id,obligation_id,
                 record.get("evidenceType").and_then(serde_json::Value::as_str).unwrap_or("PROGRESS"),
@@ -1152,10 +1187,274 @@ fn materialize_main_event(
         .and_then(serde_json::Value::as_str)
         .or(story_time);
     connection.execute(
-        "INSERT INTO canon_events(event_id,project_id,chapter_id,event_type,subject_id,object_json,story_time,story_time_end,payload_json,source_artifact_id,source_version,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        "INSERT INTO canon_events(event_id,project_id,chapter_id,event_type,subject_id,object_json,story_time,story_time_end,payload_json,source_artifact_id,source_version,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(event_id) DO UPDATE SET chapter_id=excluded.chapter_id,event_type=excluded.event_type,subject_id=excluded.subject_id,object_json=excluded.object_json,story_time=excluded.story_time,story_time_end=excluded.story_time_end,payload_json=excluded.payload_json,source_artifact_id=excluded.source_artifact_id,source_version=excluded.source_version",
         libsql_rusqlite::params![event_id, bundle.project_id, chapter_id, event_type, subject, object, story_time, story_time_end, payload.to_string(), chapter.artifact_id, chapter.version, committed_at],
     )?;
     Ok(())
+}
+
+fn load_artifact_envelope(
+    connection: &Connection,
+    project_id: &str,
+    artifact_id: &str,
+    version: i64,
+) -> Result<ArtifactEnvelope, CommitError> {
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+    )> = connection
+        .query_row(
+            "SELECT artifact_id,project_id,artifact_type,scope_key,version,schema_version,artifact_status,semantic_lifecycle,authority_level,payload_hash,provenance_json,created_at,committed_at FROM artifacts WHERE project_id=?1 AND artifact_id=?2 AND version=?3",
+            libsql_rusqlite::params![project_id, artifact_id, version],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        artifact_id,
+        project_id,
+        artifact_type,
+        scope_key,
+        version,
+        schema_version,
+        artifact_status,
+        semantic_lifecycle,
+        authority_level,
+        payload_hash,
+        provenance_json,
+        created_at,
+        committed_at,
+    )) = row
+    else {
+        return Err(CommitError::ContractInvalid(
+            "artifact not found for revision confirmation".into(),
+        ));
+    };
+    let payload_json: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM artifact_payloads WHERE artifact_id=?1 AND version=?2",
+            libsql_rusqlite::params![artifact_id, version],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let payload_json = payload_json.ok_or_else(|| {
+        CommitError::ContractInvalid("artifact payload not found for revision confirmation".into())
+    })?;
+    let scope: serde_json::Value = serde_json::from_str(&scope_key)?;
+    let payload: serde_json::Value = serde_json::from_str(&payload_json)?;
+    let provenance: serde_json::Value = serde_json::from_str(&provenance_json)?;
+    let envelope = serde_json::json!({
+        "artifactId": artifact_id,
+        "projectId": project_id,
+        "artifactType": artifact_type,
+        "scope": scope,
+        "version": version,
+        "schemaVersion": schema_version,
+        "artifactStatus": artifact_status,
+        "semanticLifecycle": semantic_lifecycle,
+        "authorityLevel": authority_level,
+        "payload": payload,
+        "payloadHash": payload_hash,
+        "dependencyRefs": [],
+        "provenance": provenance,
+        "createdAt": created_at,
+        "committedAt": committed_at
+    });
+    serde_json::from_value(envelope).map_err(CommitError::from)
+}
+
+/// RV-04: after the author confirms a revision's pending facts, write the
+/// evidence and main event for that revision in the same commit transaction.
+/// Unconfirmed or discarded revisions never write either.
+pub(crate) fn materialize_confirmed_revision_evidence(
+    connection: &Connection,
+    project_id: &str,
+    final_ref: &serde_json::Value,
+    canon_deltas: &[crate::generated::types::CanonDelta],
+    committed_at: &str,
+) -> Result<i64, CommitError> {
+    let artifact_id = final_ref["artifactId"].as_str().ok_or_else(|| {
+        CommitError::ContractInvalid("revision decision missing final artifact id".into())
+    })?;
+    let version = final_ref["version"].as_i64().ok_or_else(|| {
+        CommitError::ContractInvalid("revision decision missing final artifact version".into())
+    })?;
+    let final_artifact = load_artifact_envelope(connection, project_id, artifact_id, version)?;
+    let chapter_id = final_artifact
+        .scope
+        .chapter_id
+        .clone()
+        .ok_or_else(|| CommitError::ContractInvalid("final chapter scope missing".into()))?;
+    // Legacy or synthetic final artifacts without an auditRef carry no
+    // evidence to materialize; real B08 finals always carry one.
+    let (Some(audit_id), Some(audit_version)) = (
+        final_artifact.payload["auditRef"]["artifactId"].as_str(),
+        final_artifact.payload["auditRef"]["version"].as_i64(),
+    ) else {
+        return Ok(0);
+    };
+    let audit_artifact =
+        load_artifact_envelope(connection, project_id, audit_id, audit_version)?;
+    let bundle = CommitBundle {
+        commit_id: format!("commit:revision-evidence:{artifact_id}"),
+        project_id: project_id.to_string(),
+        command_id: format!("command:revision-evidence:{artifact_id}"),
+        idempotency_key: format!("revision-evidence:{artifact_id}"),
+        expected_project_revision: None,
+        contract_version: "m0a.v1".into(),
+        created_at: committed_at.to_string(),
+        artifacts: vec![final_artifact.clone(), audit_artifact],
+        head_updates: None,
+        canon_delta: Some(canon_deltas.to_vec()),
+        obligation_delta: None,
+        foreshadow_delta: None,
+        knowledge_delta: None,
+        state_delta: None,
+        dependency_edges: None,
+        job_updates: None,
+        decision_updates: None,
+        reader_desire_delta: None,
+        gate_certificates: None,
+        receipt_draft: Some(ReceiptDraft {
+            domain: "B08_CHAPTER_PRODUCTION".into(),
+            receipt_id: None,
+            artifact_refs: None,
+            payload: None,
+        }),
+    };
+    connection.execute(
+        "DELETE FROM canon_evidence WHERE project_id=?1 AND final_chapter_id=?2",
+        libsql_rusqlite::params![project_id, chapter_id],
+    )?;
+    let new_event_ids = canon_deltas
+        .iter()
+        .filter(|delta| delta.event_type.is_some())
+        .map(|delta| {
+            delta
+                .payload_json
+                .as_ref()
+                .and_then(|payload| payload.get("eventId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("event:{}", delta.fact_id))
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let existing_event_ids = {
+        let mut statement = connection.prepare(
+            "SELECT event_id FROM canon_events WHERE project_id=?1 AND chapter_id=?2",
+        )?;
+        let rows = statement.query_map(
+            libsql_rusqlite::params![project_id, chapter_id],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for event_id in existing_event_ids {
+        if !new_event_ids.contains(&event_id) {
+            connection.execute(
+                "DELETE FROM canon_events WHERE project_id=?1 AND event_id=?2",
+                libsql_rusqlite::params![project_id, event_id],
+            )?;
+        }
+    }
+    materialize_b08_evidence(
+        connection,
+        &bundle,
+        &final_artifact,
+        &chapter_id,
+        committed_at,
+        canon_deltas,
+    )
+}
+
+/// RV-04 read-only diagnostic for historical rows written before chapter-order
+/// guards existed. It never mutates the database.
+pub fn diagnose_canon_temporal_anomalies(
+    connection: &Connection,
+    project_id: &str,
+) -> Result<serde_json::Value, CommitError> {
+    let mut inverted_facts = Vec::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT f.fact_id, f.superseded_by,
+                    (SELECT chapter_no FROM chapters WHERE project_id=f.project_id AND chapter_id=f.valid_from_chapter_id),
+                    (SELECT chapter_no FROM chapters WHERE project_id=f.project_id AND chapter_id=s.valid_from_chapter_id)
+             FROM canon_facts f JOIN canon_facts s ON s.project_id=f.project_id AND s.fact_id=f.superseded_by
+             WHERE f.project_id=?1 AND f.superseded_by IS NOT NULL
+               AND (SELECT chapter_no FROM chapters WHERE project_id=f.project_id AND chapter_id=f.valid_from_chapter_id)
+                 > (SELECT chapter_no FROM chapters WHERE project_id=f.project_id AND chapter_id=s.valid_from_chapter_id)",
+        )?;
+        let rows = statement.query_map([project_id], |row| {
+            Ok(serde_json::json!({
+                "factId": row.get::<_, String>(0)?,
+                "supersededBy": row.get::<_, String>(1)?,
+                "factChapterNo": row.get::<_, Option<i64>>(2)?,
+                "supersederChapterNo": row.get::<_, Option<i64>>(3)?
+            }))
+        })?;
+        for row in rows {
+            inverted_facts.push(row?);
+        }
+    }
+    let mut current_relation_conflicts = Vec::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT subject_id, predicate, object_id, COUNT(*) FROM canon_relations
+             WHERE project_id=?1 AND superseded_by IS NULL GROUP BY subject_id, predicate, object_id HAVING COUNT(*) > 1",
+        )?;
+        let rows = statement.query_map([project_id], |row| {
+            Ok(serde_json::json!({
+                "subjectId": row.get::<_, String>(0)?,
+                "predicate": row.get::<_, String>(1)?,
+                "objectId": row.get::<_, String>(2)?,
+                "currentCount": row.get::<_, i64>(3)?
+            }))
+        })?;
+        for row in rows {
+            current_relation_conflicts.push(row?);
+        }
+    }
+    let orphan_evidence: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM canon_evidence e WHERE e.project_id=?1 AND (
+            (e.fact_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM canon_facts f WHERE f.project_id=e.project_id AND f.fact_id=e.fact_id))
+            OR (e.relation_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM canon_relations r WHERE r.project_id=e.project_id AND r.relation_id=e.relation_id))
+            OR (e.event_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM canon_events v WHERE v.project_id=e.project_id AND v.event_id=e.event_id))
+         )",
+        [project_id],
+        |row| row.get(0),
+    )?;
+    Ok(serde_json::json!({
+        "projectId": project_id,
+        "invertedSupersedeFacts": inverted_facts,
+        "currentRelationConflicts": current_relation_conflicts,
+        "orphanEvidenceCount": orphan_evidence
+    }))
 }
 
 fn read_head_changes(

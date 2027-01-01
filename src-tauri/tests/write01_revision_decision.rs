@@ -24,7 +24,7 @@ fn seed(connection: &Connection, current: &str, decision_source: &str) {
     ).unwrap();
     for (id, hash) in [("art:old", "a".repeat(64)), ("art:new", "b".repeat(64))] {
         connection.execute(
-            "INSERT INTO artifacts(artifact_id,project_id,artifact_type,scope_level,scope_key,version,schema_version,artifact_status,payload_hash,provenance_json,created_at,committed_at) VALUES (?1,?2,'FinalChapter','CHAPTER',?3,1,'m0a.artifact.v1','COMMITTED',?4,'{}',?5,?5)",
+            "INSERT INTO artifacts(artifact_id,project_id,artifact_type,scope_level,scope_key,version,schema_version,artifact_status,payload_hash,provenance_json,created_at,committed_at) VALUES (?1,?2,'FinalChapter','CHAPTER',?3,1,'m0a.artifact.v1','COMMITTED',?4,'{\"createdBy\":\"test\",\"commandId\":\"cmd:seed\"}',?5,?5)",
             params![id, PROJECT, scope, hash, NOW],
         ).unwrap();
         connection.execute(
@@ -156,4 +156,85 @@ fn replay_cannot_change_the_decision_choice() {
     assert!(
         matches!(execute_command_impl(&state, request("DISCARD")), Err(ref error) if error.contains("IDEMPOTENCY_CONFLICT"))
     );
+}
+
+
+#[test]
+fn replacing_a_receipt_at_the_same_timestamp_refreshes_work_memory() {
+    use ai_novel_production_system_core::repositories::{artifacts::ArtifactRepository, work_memory};
+    let temp = tempdir().unwrap();
+    let state = state(&temp);
+    let conn = state.manager.open(PROJECT, "", NOW).unwrap();
+    seed(&conn, "art:new", "art:new");
+    let scope = json!({"level":"CHAPTER","chapterId":CHAPTER}).to_string();
+    for (id, detail) in [("receipt:old", "门是铜制"), ("receipt:new", "门是石制")] {
+        let payload = json!({"continuityDetails":[{"subject":"暗门","kind":"OBJECT","detail":detail}]});
+        let hash = ai_novel_production_system_core::hash::sha256_canonical(&payload).unwrap();
+        conn.execute(
+            "INSERT INTO artifacts(artifact_id,project_id,artifact_type,scope_level,scope_key,version,schema_version,artifact_status,payload_hash,provenance_json,created_at,committed_at)
+             VALUES (?1,?2,'ProductionReceipt','CHAPTER',?3,1,'m0a.artifact.v1','COMMITTED',?4,'{}',?5,?5)",
+            params![id, PROJECT, scope, hash, NOW],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO artifact_payloads(artifact_id,version,payload_json,payload_hash) VALUES (?1,1,?2,?3)",
+            params![id, payload.to_string(), hash],
+        ).unwrap();
+        let reference = serde_json::from_value(json!({"artifactId":id,"version":1,"payloadHash":hash})).unwrap();
+        ArtifactRepository::promote_head(&conn, PROJECT, &reference, "ProductionReceipt", "CHAPTER", &scope).unwrap();
+        work_memory::refresh(&conn, PROJECT).unwrap();
+        let memories = work_memory::all_memories(&conn, PROJECT).unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].detail, detail);
+    }
+}
+
+#[test]
+fn manual_zhuque_receipt_only_matches_the_current_official_version() {
+    use ai_novel_production_system_core::commands::query_chapter_version_impl;
+    use sha2::{Digest, Sha256};
+
+    let temp = tempdir().unwrap();
+    let state = state(&temp);
+    let db = state.manager.open(PROJECT, "", NOW).unwrap();
+    seed(&db, "art:old", "art:old");
+    drop(db);
+    let version = |id: &str| query_chapter_version_impl(&state,
+        json!({"projectId":PROJECT,"chapterId":CHAPTER,"versionId":id})).unwrap();
+    assert_eq!(version("art:old:v1")["zhuque"]["status"], "PENDING");
+    let body_sha = format!("{:x}", Sha256::digest("合成正文".as_bytes()));
+    let record = |id: &str, reference: &str, hash: &str, verdict: &str, human: f64| {
+        json!({"type":"zhuque_result_record","projectId":PROJECT,
+            "commandId":format!("cmd:zhuque-{id}"),"idempotencyKey":format!("key:zhuque-{id}"),"requestedAt":NOW,
+            "payload":{"chapterId":CHAPTER,"outcome":"COMPLETED","reportedVerdict":verdict,
+                "evidence":"离线夹具截图","bodySha256":hash,
+                "rates":{"human":human,"suspectedAI":0,"ai":100.0-human},
+                "finalChapterRef":{"artifactId":reference,"version":1,
+                    "payloadHash":if reference=="art:old" {"a".repeat(64)} else {"b".repeat(64)}}}})
+    };
+    let invalid = execute_command_impl(&state,record("wrong","art:old",&"0".repeat(64),"未发现明显的人工创作特征",0.0));
+    assert!(invalid.unwrap_err().contains("ZHUQUE_RESULT_STALE"));
+    let failed = record("failed","art:old",&body_sha,"未发现明显的人工创作特征",0.0);
+    assert_eq!(execute_command_impl(&state,failed.clone()).unwrap()["finalStatus"],"committed");
+    assert_eq!(execute_command_impl(&state,failed).unwrap()["replayed"],true);
+    assert_eq!(version("art:old:v1")["zhuque"]["status"], "FAIL");
+    let passed = record("passed","art:old",&body_sha,"人工创作特征显著",100.0);
+    execute_command_impl(&state,passed).unwrap();
+    assert_eq!(version("art:old:v1")["zhuque"]["status"], "PASS");
+
+    let db = state.manager.open(PROJECT, "", NOW).unwrap();
+    db.execute("UPDATE chapters SET final_artifact_id='art:new' WHERE project_id=?1 AND chapter_id=?2", params![PROJECT,CHAPTER]).unwrap();
+    let scope = json!({"level":"CHAPTER","chapterId":CHAPTER}).to_string();
+    let replacement = serde_json::from_value(json!({
+        "artifactId":"art:new","version":1,"payloadHash":"b".repeat(64)
+    })).unwrap();
+    ai_novel_production_system_core::repositories::artifacts::ArtifactRepository::promote_head(
+        &db, PROJECT, &replacement, "FinalChapter", "CHAPTER", &scope,
+    ).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM production_events WHERE event_type='ZHUQUE_RESULT_RECORDED'",
+        [], |r| r.get::<_,i64>(0)).unwrap(),2);
+    drop(db);
+    assert_eq!(version("art:new:v1")["zhuque"]["status"], "STALE");
+    assert_eq!(version("art:new:v1")["zhuque"]["bodySha256"],body_sha);
+    assert!(execute_command_impl(&state,record("late","art:old",&body_sha,"人工创作特征显著",100.0))
+        .unwrap_err().contains("ZHUQUE_RESULT_STALE"));
 }

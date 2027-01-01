@@ -1,5 +1,5 @@
 {
-  "ruleVersion": "chapter-quality.r1",
+  "ruleVersion": "chapter-quality.r2",
   "passScore": 75,
   "dimensionFloor": 70,
   "dimensions": [
@@ -22,7 +22,8 @@
     {
       "name": "style",
       "weight": 15,
-      "penaltyPerItem": 25
+      "penaltyPerItem": 25,
+      "blocking": false
     },
     {
       "name": "pacing",

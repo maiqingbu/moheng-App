@@ -1,6 +1,6 @@
 # 墨衡数据表地图与死表台账（Living Doc）
 
-最后更新：2026-12-28（S1-A 无新增表/迁移；AutoPilot 审计复用既有 `production_events`，由 `repositories/runtime.rs::persist_autopilot_event/load_autopilot_events` 与 `repositories/ui_projection.rs::history` 读写，仅同步新鲜度头）
+最后更新：2026-12-31（全项目只读审查地图核对，无表结构变化：迁移范围更正为 0002–0021；`production_events` 写者补 `repositories/zhuque.rs::record`，读者补 `ui_projection::history`/`repositories/work_report.rs`/`runtime::load_autopilot_events`；明确“107 张历史登记 / 现行 88 张（0021 删 19 张）”口径）— 原：2026-12-28（S1-A 无新增表/迁移；AutoPilot 审计复用既有 `production_events`，由 `repositories/runtime.rs::persist_autopilot_event/load_autopilot_events` 与 `repositories/ui_projection.rs::history` 读写，仅同步新鲜度头）
 维护规则：每次新增迁移、改表、接/断读写前必须更新本文件；新增或修改表必须同时更新 `CODE_MAP.md` 的数据表所有者一节。行号会漂移，优先按“迁移文件 + 表名 + 仓储文件/函数”定位。本文状态以 2026-12-09 全量扫描为基线、2026-12-22 P1-07 冻结/回归核对为最新变更（`table-map-freeze.test.mjs`）。
 
 相关文档：
@@ -52,7 +52,7 @@
 | 库 | 迁移 | 作用 | 权威 |
 | --- | --- | --- | --- |
 | 目录库（catalog） | `0001_catalog.sql` | 作品列表、目录设置、目录迁移历史 | 全机唯一 |
-| 项目库（project） | `0002–0020` | 单部作品的全部权威、投影、运行、记忆 | 每作品一份 |
+| 项目库（project） | `0002–0021`（含 0015/0016 索引迁移；0021 删 19 张预留表） | 单部作品的全部权威、投影、运行、记忆 | 每作品一份 |
 
 项目库再分四层：**权威层 → 提交/回执层 → 运行/预算层 → 派生投影层**。投影层可重建，不得当权威。
 
@@ -171,7 +171,7 @@
 | `job_steps` | 作业步骤 | `runtime.rs`（阶段进入时回写 RUNNING/COMPLETED，模型调用回写 `model_run_id`） | `runtime.rs` | ACTIVE |
 | `job_leases` | 作业租约 | `runtime.rs` | `runtime.rs` | ACTIVE |
 | `job_checkpoints` | 作业检查点 | `runtime.rs` | `runtime.rs` | ACTIVE |
-| `production_events` | 生产事件日志 | `runtime.rs` | — | ACTIVE（只写审计） |
+| `production_events` | 生产事件日志（含自动驾驶审计与手动朱雀回执） | `runtime.rs`、`repositories/zhuque.rs::record` | `runtime.rs::load_autopilot_events`、`ui_projection.rs::history`、`repositories/work_report.rs`、`repositories/production.rs`（`JOB_RETRY_CREATED`） | ACTIVE（只写审计） |
 | `model_runs` | 模型调用记录 | `ops.rs`、`runtime.rs` | 多处 | ACTIVE |
 | `model_responses` | 原始回包 | `runtime.rs` | `runtime.rs` | ACTIVE |
 | `model_parse_results` | 解析结果 | `runtime.rs` | `narrative.rs`、`runtime.rs` | ACTIVE |
@@ -266,7 +266,7 @@
 
 ## 11. 死表与半接表台账（本轮核查，2026-12-09）
 
-扫描口径：对 `src-tauri/src/**/*.rs` 统计 `INSERT/UPDATE/DELETE/SELECT ... FROM <table>`，并排除 Rust 变量名与 JSON 字面量误报（`arcs`、`chapter_index` 已人工确认只是同名变量/JSON key）。原始结论：107 张表；20 张死表、3 张治理目录、3 张半接。**T50（2026-12-09）已删除 19 张死表，仅保留 `arcs` 作外键占位。**
+扫描口径：对 `src-tauri/src/**/*.rs` 统计 `INSERT/UPDATE/DELETE/SELECT ... FROM <table>`，并排除 Rust 变量名与 JSON 字面量误报（`arcs`、`chapter_index` 已人工确认只是同名变量/JSON key）。原始结论：107 张表；20 张死表、3 张治理目录、3 张半接。**T50（2026-12-09）已删除 19 张死表，仅保留 `arcs` 作外键占位。** 口径说明：文中“107 张”指历史登记总数，现行项目库为 **88 张**（107 − 19 已删）。
 
 ### 11.1 死表（20 → 已删 19）——当初为何建、为何没用上、如何处置
 
@@ -434,3 +434,18 @@ model_runs 的章纲记录通过既有 context_manifest_ref 关联章节。作�
 ### 2026-12-24 P11（JARVIS-02：无表结构变更）
 
 - APP 内真实验证与缺陷修复仅涉及前端展示/意图与只读 `loadSettings()` 查询；未新增/修改表、归属或写入点，仍为冻结的 107 张表。临时副本禁用模型未产生费用记账；原隔离数据 SHA-256 未变。
+
+### 2026-12-30 全项目审查修复 A01–A14
+
+继续使用冻结的 107 张表。原章终稿重试由 runtime 读取 `jobs` 的候选失败码；队列只读复用 `project_settings`、`model_cost_ledger`、`budget_reservations` 和 `model_usage` 的月度规则。记忆投影复用 `work_memory_sources.receipt_hash` 对照 `canonical_heads`，修订顺序读取 FinalChapter 载荷的 `revision.basedOn`。运行报告的全书调用归集读取 `model_runs`，单章数据继续按 `jobs.chapter_id` 关联。批次清单保存在选择的导出目录。
+
+- **LIVE-CH01**。人味改写仍沿 `model_runs`、`budget_reservations`、`chapter_production_budgets` 的既有运行时路径记账。每章额度上限、正式修订和追加额度使用既有所有者；本批没有增加表、字段、迁移或读写权限。
+- **LIVE-CH01-03**。模型返回数和命中原文数写入既有 `ProductionReceipt` 载荷的 `craftSkills.humanity.rewrite`，随正式正文回执读回。
+
+- **2026-12-31 RV 第一批（RV-12/01/02/03/05）**。无新增/删除表、列或迁移。`jobs` 写点调整：`repositories/production.rs::hold_continuity_candidate` 在连续性未确认 HOLD 时允许把因模型调用失败标成 `FAILED` 的本章任务改为 `BLOCKED` 并写 `error_code=B08_NARRATIVE_REVIEW_REQUIRED`，写入同一原子事务。
+
+- **LIVE-CH01-11 至 14**。复用 `production_events` 存修订 job 的 `CHAPTER_REVISION_BOUND`、`CHAPTER_REVISION_REJECTED` 与当前正式稿手动朱雀回执 `ZHUQUE_RESULT_RECORDED`。朱雀验收与已提交的 `chapters`、`canonical_heads`、`artifact_payloads` 只读绑定，事件与项目命令回执同一事务登记。全批无新增表、列或迁移。
+
+- **2027-01-01 RV 第二批（RV-04/06/07/08/09）**。无新增/删除表、列或迁移，仍为冻结的 107 张表。RV-04 仅调整既有 `canon_facts`、`canon_relations`、`canon_evidence`、`canon_events`、`state_deltas` 的时序合并/幂等 upsert 与修订确认同事务物化读写点，并新增只读诊断查询（不改库）；RV-06 仅调整既有 `jobs`（`run_state`/`block_reason`/`error_code`、`retryOfJobId` 解析）与 `production_events` 读取口径；RV-07 为既有 `work_report` 归集查询（`jobs`/`model_runs`/`model_usage`/`context_manifests`）与命令合同生成物；RV-08/09 仅改确定性规则/提示词/改写输入与 `ProductionReceipt` 载荷，不新增持久化表。
+- **2027-01-01 RV 第三批（RV-10/11）**。无新增/删除表、列或迁移，仍为冻结的 107 张表。RV-10 的 `qualityMode` 存于既有全局 provider 设置文件（非数据库表），预算回退只读既有 `model_cost_ledger`（`budget_id`/`cost_type='ACTUAL'` 汇总），失败回退复用 `model_runs`/`budget_reservations` 既有记账（新 `:quality-fallback` 运行记录）；RV-11 仅调整既有 `VolumePlan`/`BookPlan`/`VolumeIntent` 制品读取校验与 `ProductionReceipt` 连续性/必交后果校验，不新增持久化表。
+- **2027-01-01 RV-13 审查缺陷修复**。无新增/删除表、列或迁移，仍为冻结的 107 张表。`commit/deltas.rs` 仅把既有 `canon_relations` 的关闭查询限定到同 `subject_id`/`predicate`/`object_id`；`commit/mod.rs` 仅延迟既有 `canon_evidence`/`canon_events` 的替换删除到确认修订物化前，使 DISCARD 保留旧行；`autopilot/queue.rs` 时间基准仅在内存用于既有 `model_cost_ledger`/`budget_reservations` 月度查询；`submission_batch.rs` 仍只写导出文件，项目库查询失败不再落失败清单；`production_events` 仅读取既有 `CHAPTER_REVISION_BOUND`。

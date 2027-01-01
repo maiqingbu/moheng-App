@@ -49,10 +49,7 @@ pub fn refresh(connection: &Connection, project_id: &str) -> Result<(), String> 
 /// when nothing changed.
 fn sync(connection: &Connection, project_id: &str) -> Result<(), String> {
     let sql = |error: libsql_rusqlite::Error| error.to_string();
-    // WM-G4: the committed set's count, newest chapter and latest update
-    // decide cheaply whether anything can have changed. A re-committed
-    // chapter moves its `updated_at` (commit/mod.rs), so a changed receipt
-    // never hides behind an unchanged count.
+    // Timestamps can tie. Verify source hashes before reusing the watermark.
     let committed = connection
         .query_row(
             "SELECT COUNT(*), COALESCE(MAX(chapter_no),0), COALESCE(MAX(updated_at),'') \
@@ -84,6 +81,16 @@ fn sync(connection: &Connection, project_id: &str) -> Result<(), String> {
         .map_err(sql)?;
     if synced.as_ref() == Some(&committed)
         && sources == committed.0
+        && !connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM canonical_heads h
+             LEFT JOIN work_memory_sources s ON s.project_id=h.project_id
+                AND s.chapter_id=json_extract(h.scope_key,'$.chapterId')
+             JOIN chapters c ON c.project_id=h.project_id AND c.chapter_id=json_extract(h.scope_key,'$.chapterId')
+             WHERE h.project_id=?1 AND h.artifact_type='ProductionReceipt' AND h.scope_level='CHAPTER'
+               AND c.status='COMMITTED' AND s.receipt_hash IS NOT h.payload_hash)",
+            [project_id],
+            |row| row.get::<_, bool>(0),
+        ).map_err(sql)?
         && !memory_has_prompt_machinery(connection, project_id)?
     {
         // G9: the memory's subjects stay resolvable even when nothing changed.
@@ -342,10 +349,15 @@ pub fn subject_known(
     if subject.is_empty() {
         return Ok(false);
     }
+    // S2-4 G2: a subject must name the stated entity itself. Reverse
+    // substring matches ("老董生" containing entity "老董") let a near-name
+    // correction slip past validation; single-character fragments ("老", "三")
+    // matched half the work and every chapter plan, so they only pass as an
+    // exact structured value. Multi-character objects/events still resolve
+    // from their event payload or the story bible text.
     let stated: bool = connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM canon_entities WHERE project_id=?1 AND \
-             (canonical_name=?2 OR canonical_name LIKE '%'||?2||'%' OR ?2 LIKE '%'||canonical_name||'%'))",
+            "SELECT EXISTS(SELECT 1 FROM canon_entities WHERE project_id=?1 AND canonical_name=?2)",
             libsql_rusqlite::params![project_id, subject],
             |row| row.get(0),
         )
@@ -353,19 +365,41 @@ pub fn subject_known(
     if stated {
         return Ok(true);
     }
-    let an_event: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM canon_events WHERE project_id=?1 AND payload_json LIKE '%'||?2||'%')",
-            libsql_rusqlite::params![project_id, subject],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    if an_event {
-        return Ok(true);
+    let multi_character = subject.chars().count() >= 2;
+    if multi_character {
+        let an_event: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM canon_events WHERE project_id=?1 AND payload_json LIKE '%'||?2||'%')",
+                libsql_rusqlite::params![project_id, subject],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if an_event {
+            return Ok(true);
+        }
     }
     match crate::repositories::project_entry::canonical_head(connection, project_id, "StoryBible") {
-        Ok(Some(row)) => Ok(row.payload.to_string().contains(subject)),
+        Ok(Some(row)) => {
+            if multi_character {
+                Ok(row.payload.to_string().contains(subject))
+            } else {
+                Ok(json_has_exact_string(&row.payload, subject))
+            }
+        }
         Ok(None) | Err(_) => Ok(true),
+    }
+}
+
+fn json_has_exact_string(value: &serde_json::Value, wanted: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text == wanted,
+        serde_json::Value::Array(items) => {
+            items.iter().any(|item| json_has_exact_string(item, wanted))
+        }
+        serde_json::Value::Object(fields) => {
+            fields.values().any(|item| json_has_exact_string(item, wanted))
+        }
+        _ => false,
     }
 }
 

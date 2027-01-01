@@ -30,6 +30,7 @@ export type BlockReason =
   | 'PERSISTENCE_FAILURE'
   | 'UNKNOWN_REMOTE_OUTCOME'
   | 'NARRATIVE_REVIEW_REQUIRED'
+  | 'PLAN_STALE'
 
 export type SigningStatus = 'NOT_STARTED' | 'IN_REVIEW' | 'REVISE' | 'REJECTED' | 'PASS' | 'FAIL' | 'NOT_VERIFIED' | 'STALE'
 export type CommandStatus = 'idle' | 'submitting' | 'accepted' | 'processing' | 'committed' | 'blocked' | 'failed'
@@ -653,6 +654,17 @@ export interface VersionProjection {
   current: boolean
 }
 
+export interface ZhuqueVersionResult {
+  status: 'PENDING' | 'PASS' | 'FAIL' | 'ERROR' | 'STALE'
+  finalChapterRef: { artifactId: string; version: number; payloadHash: string }
+  bodySha256: string
+  evidence: {
+    reportedVerdict: string
+    rates: { human: number; suspectedAI: number; ai: number } | null
+    recordedAt: string
+  } | null
+}
+
 /** 一次正式提交的完整正文；「上一版」用于对照改前改后。 */
 export interface ChapterVersionDetail {
   id: string
@@ -666,6 +678,7 @@ export interface ChapterVersionDetail {
   body: string
   wordCount: number
   current: boolean
+  zhuque?: ZhuqueVersionResult | null
   previous?: { id: string; label: string; version: number; reason: string; body: string } | null
 }
 
@@ -887,7 +900,7 @@ export interface ProductionCenterProjection {
   /** 最近这个任务所属章的模型调用额度；修订用的是这一章的额度。 */
   activeChapterQuota?: { used: number; limit: number; allowance: number } | null
   /** 正在修订这一章时，阅读页留下的那句意见；失败的修订按它重试。 */
-  activeRevision?: { changeRequestId: string; instruction: string } | null
+  activeRevision?: { changeRequestId?: string | null; instruction: string; ofFinalRef?: { artifactId: string; version: number }; sceneDrafts?: boolean } | null
   committedChapters?: number
   candidateChapters?: number
   nextChapter?: {
@@ -1056,6 +1069,8 @@ export interface SettingsProjection {
   auditModelId?: string
   /** P4: a step left out keeps the provider's own default. */
   thinking?: Partial<Record<ThinkingStep, StepThinking>>
+  /** RV-10: optional quality mode for writing/rewrite; off by default. */
+  qualityMode?: QualityModeSettings
   enabled?: boolean
   timeoutMs?: number
   secretStatus?: 'AVAILABLE' | 'NOT_CONFIGURED' | 'UNAVAILABLE'
@@ -1065,6 +1080,13 @@ export interface SettingsProjection {
 /** P4: the three steps that each have their own model and thinking. */
 export type ThinkingStep = 'default' | 'render' | 'audit'
 export interface StepThinking { enabled: boolean; effort?: 'high' | 'max' }
+export interface QualityModeSettings {
+  enabled: boolean
+  modelId?: string
+  temperature?: number
+  chapterCostLimitCents?: number
+  fallbackToDefault: boolean
+}
 export interface ProviderModelList { models: string[]; reason?: string }
 
 export interface ProviderSettingsInput extends SettingsProjection {
@@ -1275,6 +1297,199 @@ export interface AutopilotRunReport {
   export?: Record<string, unknown> | null
 }
 
+/** S3-5: read-only whole-work run report projection. */
+export interface WorkRunReportReceiptSummary {
+  verdict: string | null
+  overall: number | null
+  qualityRuleVersion?: string | null
+  firstPass: boolean
+  humanity: {
+    score: number | null
+    status: string | null
+    policy?: string | null
+    rewriteAttempted?: boolean
+    rewriteApplied?: number | boolean
+    rewriteResolved?: boolean | null
+  }
+}
+
+export interface WorkRunReportChapter {
+  chapterId: string
+  chapterNo: number
+  title: string
+  status: string
+  wordCount: number
+  calls: number
+  failedCalls: number
+  costCents: number
+  tokenTotal: number
+  receipt: WorkRunReportReceiptSummary | null
+}
+
+export interface WorkRunReport {
+  schema: string
+  source: string
+  projectId: string
+  summary: {
+    committedChapters: number
+    committedWords: number
+    receiptChapters: number
+    firstPassChapters: number
+    firstPassRate: number
+    firstPassDefinition?: string
+    actualCostCents: number
+    calls: number
+    failedCalls: number
+    qualityAverage: number | null
+    reviewChapters: number
+    humanityAverage: number | null
+    humanityNoncompliantChapters: number
+    humanityRewriteChapters: number
+    failureClasses: Record<string, number>
+    selfHealActionCount: number
+    pendingDecisionCount: number
+    pendingChangeRequestCount: number
+  }
+  chapters: WorkRunReportChapter[]
+  qualityTrend: Array<{
+    chapterNo: number
+    chapterId: string
+    verdict: string | null
+    overall: number | null
+    humanityScore: number | null
+    humanityStatus: string | null
+    humanityRewriteAttempted: boolean
+  }>
+  autopilot: {
+    actions: AutopilotActionRecord[]
+    selfHealActions: AutopilotActionRecord[]
+    failures: AutopilotActionRecord[]
+    stops: AutopilotActionRecord[]
+  }
+  manualInterventions: {
+    pendingDecisions: Array<{ decisionId: string; decisionType: string; createdAt: string }>
+    pendingDecisionCount: number
+    changeRequestTotal: number
+    pendingChangeRequestCount: number
+  }
+  [key: string]: unknown
+}
+
+export interface WorkRunReportExport {
+  fileName: string
+  finalPath: string
+  schema: string
+  projectId: string
+}
+
+export interface SubmissionPlatformReadiness {
+  platformId: string
+  displayName: string | null
+  mainstream: boolean
+  minimumWords: number | null
+  checklistWords: number | null
+  exportedWords: number
+  exportedChapters: number
+  missingWords: number
+  meetsWordGate: boolean
+  meetsChapterGate: boolean
+  checklistReady: boolean
+  wordsMatch: boolean
+  chaptersMatch: boolean
+  consistent: boolean
+  readyForSubmission: boolean
+}
+
+export interface SubmissionChecklistLink {
+  available: boolean
+  committedChapters: number | null
+  committedWords: number | null
+  exportedChapters: number
+  exportedWords: number
+  chaptersMatch: boolean
+  wordsMatch: boolean
+  consistent: boolean
+  platforms: SubmissionPlatformReadiness[]
+  note: string
+}
+
+export interface SubmissionBatchItem {
+  projectId: string
+  title: string
+  status: 'EXPORTED' | 'FAILED'
+  reason?: string
+  export?: ExportReceiptProjection
+  submission?: SubmissionChecklistLink
+}
+
+/** S3-4: local batch export with submission-checklist consistency per work. */
+export interface SubmissionBatchReport {
+  schema: string
+  source: string
+  requestId: string
+  requestedAt: string
+  outputDir: string
+  status: 'COMPLETED' | 'PARTIAL' | 'FAILED'
+  items: SubmissionBatchItem[]
+  exportedCount: number
+  failedCount: number
+  manifestPath: string
+  manifestSha256: string
+}
+
+export type AutopilotQueueItemStatus =
+  | 'STEP_LIMIT'
+  | 'TARGET_REACHED'
+  | 'COMPLETED'
+  | 'STOPPED'
+  | 'WAITING'
+  | 'PAUSED'
+  | 'CANCELLED'
+  | 'SKIPPED'
+  | 'FAILED'
+  | 'DEFERRED'
+  | 'UNKNOWN'
+
+export interface AutopilotQueueItemInput {
+  projectId: string
+  priority?: number
+  targetChapters?: number
+  autoHandoff?: boolean
+  maxChapterAttempts?: number
+}
+
+export interface AutopilotQueueRequest {
+  items: AutopilotQueueItemInput[]
+  pausedProjectIds?: string[]
+  cancelledProjectIds?: string[]
+  maxProjects?: number
+  requestedAt?: string
+}
+
+export interface AutopilotQueueItemResult {
+  projectId: string
+  title: string
+  priority: number
+  status: AutopilotQueueItemStatus
+  executed: boolean
+  continue: boolean
+  reason: string
+  failureClass?: string | null
+  committedChapters?: number | null
+  pendingDecisions?: number | null
+  runState?: string | null
+}
+
+/** S3-1: one local multi-book queue round; state derives from existing projections. */
+export interface AutopilotQueueReport {
+  schema: string
+  source: string
+  requestedAt: string
+  items: AutopilotQueueItemResult[]
+  hasMore: boolean
+  executed: number
+}
+
 export interface AutopilotRunInput {
   projectId?: string
   creation?: Record<string, unknown>
@@ -1348,6 +1563,7 @@ export type CommandType =
   | 'planning_confirm_interrupted'
   | 'production_start'
   | 'chapter_revision_confirm'
+  | 'zhuque_result_record'
   | 'production_pause'
   | 'production_resume'
   | 'production_cancel'
@@ -1425,6 +1641,8 @@ export interface FrontendPort {
   exportChapterVersion(request: { projectId: string; chapterId: string; versionId: string; outputDir?: string }): Promise<ChapterVersionExport>
   queryExportCapability(request: ProjectQueryRequest): Promise<ExportCapabilityProjection>
   createExport(request: { projectId: string; requestId: string; format: 'TXT'; volumeId?: string; outputDir?: string }): Promise<ExportReceiptProjection>
+  /** S3-4: export selected full books into one folder and link the submission checklist. */
+  exportSubmissionBatch(request: { requestId: string; projectIds: string[]; outputDir: string }): Promise<SubmissionBatchReport>
   queryExportReceipt(request: { projectId: string; requestId: string }): Promise<ExportQueryProjection>
   queryLatestExportReceipt(request: ProjectQueryRequest): Promise<ExportQueryProjection>
   queryExportDirectory(): Promise<{ defaultDirectory: string; source: 'SAVED' | 'SYSTEM_DEFAULT' }>
@@ -1437,6 +1655,8 @@ export interface FrontendPort {
   queryBookHealthFactorSources(request: ProjectQueryRequest & { factorCode: string }): Promise<HealthSourcePage>
   queryHistory(request: ProjectQueryRequest & { kind?: 'all' | 'VERSION' | 'CHANGE_REQUEST' | 'RETCON' | 'AUTOPILOT' }): Promise<HistoryProjection>
   queryAutopilotStatus(request: ProjectQueryRequest): Promise<AutopilotStatusProjection>
+  queryWorkRunReport(request: ProjectQueryRequest): Promise<WorkRunReport>
+  exportWorkRunReport(request: { projectId: string; outputDir?: string }): Promise<WorkRunReportExport>
   queryChangeRequest(request: ProjectQueryRequest & { changeRequestId: string }): Promise<Record<string, unknown>>
   queryProjectSettings(request: ProjectQueryRequest): Promise<SettingsProjection>
   searchFulltext(request: ProjectQueryRequest & { text: string }): Promise<PageResult<SearchHit>>
@@ -1459,6 +1679,8 @@ export interface FrontendPort {
    * command receipt, so it travels through its own port method.
    */
   runAutopilot(request: AutopilotRunInput): Promise<AutopilotRunReport>
+  /** S3-1: advance each eligible book in the local queue by one autopilot step. */
+  runAutopilotQueue(request: AutopilotQueueRequest): Promise<AutopilotQueueReport>
   testProvider(settings: ProviderSettingsInput, onStatus?: (status: CommandStatus, message: string) => void): Promise<CommandReceipt>
   listProviderModels(settings: ProviderSettingsInput): Promise<ProviderModelList>
 }

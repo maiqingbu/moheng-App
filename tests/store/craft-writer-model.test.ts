@@ -28,7 +28,8 @@ describe('P4 模型列表与思考开关', () => {
     const page = source('src/ui/pages/SettingsPage.vue')
     expect(page).toContain('@click="loadModels"')
     expect(page).toContain('<datalist id="provider-models">')
-    expect((page.match(/list="provider-models"/g) ?? []).length).toBe(3)
+    // Three step models plus the optional RV-10 quality-mode override share the list.
+    expect((page.match(/list="provider-models"/g) ?? []).length).toBe(4)
     expect(source('src/infrastructure/tauri/frontendPort.ts')).toContain("'provider_list_models'")
     expect(source('src/infrastructure/browser-demo/demoPort.ts')).toContain('async listProviderModels(')
   })

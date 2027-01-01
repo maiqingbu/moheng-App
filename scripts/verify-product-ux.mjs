@@ -10,6 +10,8 @@ export const ACTIVE_USER_SURFACE = [
   'src/ui/components/AppShell.vue',
   'src/ui/components/CommandFeedback.vue',
   'src/ui/components/AutoPilotPanel.vue',
+  'src/ui/components/AutoPilotQueuePanel.vue',
+  'src/ui/components/SubmissionBatchPanel.vue',
   'src/ui/components/ProjectSwitcher.vue',
   'src/ui/components/RuntimeBanner.vue',
   'src/ui/components/ProjectAssistantDock.vue',

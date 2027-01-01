@@ -9,9 +9,14 @@ import type {
   ArtifactSummary,
   AssistantRepairPlan,
   AssistantIntentResolution,
+  AutopilotQueueReport,
+  AutopilotQueueRequest,
+  SubmissionBatchReport,
   AutopilotRunInput,
   AutopilotRunReport,
   AutopilotStatusProjection,
+  WorkRunReport,
+  WorkRunReportExport,
   ProviderModelList,
   SetupChangeDraftResult,
   SetupDraftTarget,
@@ -772,6 +777,146 @@ export class BrowserDemoPort implements FrontendPort {
     })
   }
 
+  async exportSubmissionBatch(request: { requestId: string; projectIds: string[]; outputDir: string }): Promise<SubmissionBatchReport> {
+    const items: SubmissionBatchReport['items'] = request.projectIds.map(projectId => {
+      const record = this.record(projectId)
+      const title = record.bundle.project.title || '未命名作品'
+      const words = record.bundle.chapters.reduce((total, chapter) => total + (chapter.wordCount || 0), 0)
+      const chapters = record.bundle.chapters.length
+      if (!chapters) {
+        return { projectId, title, status: 'FAILED', reason: '导出未完成：作品还没有正式提交的章节。' }
+      }
+      const fileName = `墨衡-${title}.txt`
+      const finalPath = `${request.outputDir}/${fileName}`
+      return {
+        projectId,
+        title,
+        status: 'EXPORTED',
+        export: {
+          schema: 'export-receipt.r1',
+          status: 'COMPLETED',
+          receiptId: `demo-${request.requestId}-${projectId}`,
+          requestId: request.requestId,
+          projectId,
+          format: 'TXT',
+          fileName,
+          finalPath,
+          createdAtEpochMs: Date.now(),
+          elapsedMs: 1,
+          sourceProjectRevision: 1,
+          chapters: [],
+          sourceCharacterCount: words,
+          outputCharacterCount: words,
+          outputByteCount: words,
+          sha256: 'demo',
+          maxChunkCharacters: 120000,
+          maxWorkingBufferBytes: 1024,
+        },
+        submission: {
+          available: true,
+          committedChapters: chapters,
+          committedWords: words,
+          exportedChapters: chapters,
+          exportedWords: words,
+          chaptersMatch: true,
+          wordsMatch: true,
+          consistent: true,
+          platforms: [{
+            platformId: 'mainstream',
+            displayName: '主流平台（演示）',
+            mainstream: true,
+            minimumWords: 20000,
+            checklistWords: words,
+            exportedWords: words,
+            exportedChapters: chapters,
+            missingWords: Math.max(0, 20000 - words),
+            meetsWordGate: words >= 20000,
+            meetsChapterGate: chapters >= 3,
+            checklistReady: true,
+            wordsMatch: true,
+            chaptersMatch: true,
+            consistent: true,
+            readyForSubmission: words >= 20000 && chapters >= 3,
+          }],
+          note: '导出章节数与字数和投稿清单一致。',
+        },
+      }
+    })
+    const exportedCount = items.filter(item => item.status === 'EXPORTED').length
+    const failedCount = items.length - exportedCount
+    return {
+      schema: 'submission-batch.r1',
+      source: 'EXISTING_EXPORT_AND_SUBMISSION_PROJECTIONS',
+      requestId: request.requestId,
+      requestedAt: new Date().toISOString(),
+      outputDir: request.outputDir,
+      status: failedCount === 0 ? 'COMPLETED' : exportedCount > 0 ? 'PARTIAL' : 'FAILED',
+      items,
+      exportedCount,
+      failedCount,
+      manifestPath: `${request.outputDir}/submission-batch.json`,
+      manifestSha256: 'demo',
+    }
+  }
+
+  async runAutopilotQueue(request: AutopilotQueueRequest): Promise<AutopilotQueueReport> {
+    const ordered = request.items.slice().sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))
+    const paused = new Set(request.pausedProjectIds ?? [])
+    const cancelled = new Set(request.cancelledProjectIds ?? [])
+    const maxProjects = Math.max(1, Math.min(20, request.maxProjects ?? 4))
+    const items: AutopilotQueueReport['items'] = []
+    let executed = 0
+    for (const item of ordered) {
+      const base = { projectId: item.projectId, title: this.record(item.projectId).bundle.project.title, priority: item.priority ?? 0 }
+      if (cancelled.has(item.projectId)) {
+        items.push({ ...base, status: 'CANCELLED', executed: false, continue: false, reason: '作者已取消这部作品的队列项。' })
+        continue
+      }
+      if (paused.has(item.projectId)) {
+        items.push({ ...base, status: 'PAUSED', executed: false, continue: false, reason: '作者已暂停这部作品的队列项。' })
+        continue
+      }
+      const project = this.record(item.projectId).bundle.project
+      if ((project.mode ?? 'DIRECTOR').toUpperCase() !== 'AUTO') {
+        items.push({ ...base, status: 'SKIPPED', executed: false, continue: false, reason: '导演模式不会自动推进，请切换到全自动模式。' })
+        continue
+      }
+      if (executed >= maxProjects) {
+        items.push({ ...base, status: 'DEFERRED', executed: false, continue: true, reason: '本轮队列名额已满，下一轮继续推进这部作品。' })
+        continue
+      }
+      executed += 1
+      try {
+        const report = await this.runAutopilot({
+          projectId: item.projectId,
+          maxSteps: 1,
+          requestedAt: request.requestedAt,
+          ...(item.targetChapters != null ? { targetChapters: item.targetChapters } : {}),
+          ...(item.autoHandoff != null ? { autoHandoff: item.autoHandoff } : {}),
+          ...(item.maxChapterAttempts != null ? { maxChapterAttempts: item.maxChapterAttempts } : {}),
+        })
+        items.push({
+          ...base,
+          status: report.status,
+          executed: true,
+          continue: report.status === 'STEP_LIMIT',
+          reason: report.reason || '自动推进已返回结果。',
+          failureClass: report.failureClass ?? null,
+        })
+      } catch {
+        items.push({ ...base, status: 'FAILED', executed: true, continue: false, reason: '这一步未能完成，队列已跳过这部作品并继续下一部。' })
+      }
+    }
+    return {
+      schema: 'autopilot-queue.r1',
+      source: 'EXISTING_PROJECTIONS',
+      requestedAt: request.requestedAt ?? new Date().toISOString(),
+      items,
+      hasMore: items.some(item => item.continue),
+      executed,
+    }
+  }
+
   async runAutopilot(request: AutopilotRunInput): Promise<AutopilotRunReport> {
     await wait(40)
     if (!request.projectId) throw new Error('演示模式不执行新建作品自动创作，请在正式桌面端使用。')
@@ -786,6 +931,39 @@ export class BrowserDemoPort implements FrontendPort {
       return clone({ projectId:request.projectId, status:'STOPPED' as const, failureClass:'AUTHOR_DECISION_REQUIRED', reason:`还有 ${pending.length} 项决定需要你确认，处理后再继续自动创作。`, stepsExecuted:1, actions:[] })
     }
     return clone({ projectId:request.projectId, status:'STOPPED' as const, failureClass:'AUTHOR_DECISION_REQUIRED', reason:'浏览器演示模式不会调用真实模型；自动创作请在正式桌面端运行。', stepsExecuted:1, actions:[] })
+  }
+
+  async queryWorkRunReport(request: ProjectQueryRequest): Promise<WorkRunReport> {
+    await wait(25)
+    const project = this.record(request.projectId).bundle.project
+    const chapters: WorkRunReport['chapters'] = []
+    return clone({
+      schema: 'work-run-report.r1',
+      source: 'LOCAL_READ_ONLY_PROJECTION',
+      projectId: request.projectId,
+      summary: {
+        committedChapters: project.committedChapters,
+        committedWords: 0,
+        receiptChapters: 0, firstPassChapters: 0, firstPassRate: 0, actualCostCents: 0,
+        calls: 0, failedCalls: 0, qualityAverage: null, reviewChapters: 0,
+        humanityAverage: null, humanityNoncompliantChapters: 0, humanityRewriteChapters: 0,
+        failureClasses: {}, selfHealActionCount: 0, pendingDecisionCount: 0, pendingChangeRequestCount: 0,
+      },
+      chapters,
+      qualityTrend: [],
+      autopilot: { actions: [], selfHealActions: [], failures: [], stops: [] },
+      manualInterventions: { pendingDecisions: [], pendingDecisionCount: 0, changeRequestTotal: 0, pendingChangeRequestCount: 0 },
+    })
+  }
+
+  async exportWorkRunReport(request: { projectId: string; outputDir?: string }): Promise<WorkRunReportExport> {
+    await wait(20)
+    return clone({
+      fileName: 'work-run-report.json',
+      finalPath: '演示模式不写出文件',
+      schema: 'work-run-report.r1',
+      projectId: request.projectId,
+    })
   }
 
   async queryChangeRequest(request: ProjectQueryRequest & { changeRequestId: string }): Promise<Record<string, unknown>> {

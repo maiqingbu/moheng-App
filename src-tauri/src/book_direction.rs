@@ -2499,7 +2499,8 @@ mod tests {
                 model: "fixed".into(),
                 endpoint: "fixture://direction".into(),
                 timeout_ms: 1_000,
-            })
+                            temperature: None,
+})
         }
 
         fn invoke(

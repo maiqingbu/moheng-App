@@ -21,7 +21,8 @@ impl ProductionModelGateway for SetupGateway {
             model: "wm3-model".into(),
             endpoint: "fixture://wm3".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn invoke(&self, capability: &str, _input: &Value) -> Result<ProductionModelResponse, String> {

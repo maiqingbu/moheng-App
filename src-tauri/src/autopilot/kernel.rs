@@ -100,12 +100,10 @@ impl AutoPilotGateway for KernelAutoPilotGateway<'_> {
     }
 
     fn load_events(&self, project_id: &str) -> Result<Vec<Value>, String> {
-        let handle = self
-            .state
-            .manager
-            .open(project_id, "", &self.requested_at)
-            .map_err(|error| error.to_string())?;
-        crate::repositories::runtime::load_autopilot_events(&handle, project_id)
+        self.state.manager.with_read_connection(project_id, &self.requested_at, |connection| {
+            crate::repositories::runtime::load_autopilot_events(connection, project_id)
+                .map_err(crate::project_db::ManagerError::ProjectCommand)
+        }).map_err(|error| error.to_string())
     }
 
     fn export_project(&self, project_id: &str, request_id: &str) -> Result<Value, String> {
@@ -190,6 +188,9 @@ pub fn query_autopilot_status_impl(
     let project = &overview["project"];
     let mode = project["mode"].as_str().unwrap_or("");
     let run_state = project["runState"].as_str().unwrap_or("");
+    let block_reason = project["blockReason"].as_str().unwrap_or("");
+    let author_paused_or_cancelled = run_state == "CANCELLED"
+        || (run_state == "PAUSED" && block_reason != "PLAN_STALE");
     // Only decisions the author must handle block auto mode; routine audit
     // reminders stay in the flow's auto-acknowledge path (D2).
     let pending_decisions: Vec<Value> = decisions["items"]
@@ -203,13 +204,14 @@ pub fn query_autopilot_status_impl(
         "projectId": project_id,
         "mode": mode,
         "runState": run_state,
+        "blockReason": project["blockReason"],
         "phase": project["phase"],
         "signingStatus": project["signingStatus"],
         "committedChapters": center["committedChapters"].as_i64().unwrap_or(project["committedChapters"].as_i64().unwrap_or(0)),
         "nextChapter": center["nextChapter"],
         "productionStage": center["productionStage"],
         "waiting": center["isActive"].as_bool().unwrap_or(false) || run_state == "ACTIVE",
-        "canResume": mode.eq_ignore_ascii_case("AUTO") && !matches!(run_state, "PAUSED" | "CANCELLED"),
+        "canResume": mode.eq_ignore_ascii_case("AUTO") && !author_paused_or_cancelled,
         "pendingDecisions": pending_decisions,
         "requiresAuthor": !pending_decisions.is_empty(),
         "actions": actions,

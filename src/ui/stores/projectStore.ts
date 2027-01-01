@@ -3,6 +3,8 @@ import { computed, ref } from 'vue'
 import type {
   AutopilotRunReport,
   AutopilotStatusProjection,
+  WorkRunReport,
+  WorkRunReportExport,
   BookHealthProjection,
   HealthSourcePage,
   CanonProjection,
@@ -353,6 +355,16 @@ export const useProjectStore = defineStore('project-projection', () => {
     if (production.value && !force) return production.value
     return withWorkspace('production', () => frontendPort.queryProductionCenter(queryBase('production', 20)), v => { production.value=v })
   }
+  async function queryWorkRunReport(): Promise<WorkRunReport> {
+    const projectId = currentProjectId.value
+    if (!projectId) throw new Error('当前没有打开的作品。')
+    return frontendPort.queryWorkRunReport(queryBase('production:run-report', 1, projectId))
+  }
+  async function exportWorkRunReport(outputDir?: string): Promise<WorkRunReportExport> {
+    const projectId = currentProjectId.value
+    if (!projectId) throw new Error('当前没有打开的作品。')
+    return frontendPort.exportWorkRunReport({ projectId, ...(outputDir ? { outputDir } : {}) })
+  }
 
   async function readRepairOutcome(identity: RepairOutcomeIdentity): Promise<RepairOutcomeRead> {
     if (currentProjectId.value !== identity.projectId) return { kind: 'unknown' }
@@ -629,9 +641,10 @@ export const useProjectStore = defineStore('project-projection', () => {
     const center = await loadProduction(true)
     const status = center?.jobStatus ?? null
     if (!center || !nextUnitResumable(status)) return
-    const jobId = center.tasks?.[0]?.id
+    const paused = status === 'PAUSED'
+    const jobId = paused ? center.tasks?.[0]?.id : undefined
     const next = center.nextChapter
-    if (!jobId || !next) return
+    if (!next || (paused && !jobId)) return
     let range = settings.value?.chapterLengthRange ?? null
     if (!range) {
       try { range = (await loadSettings()).chapterLengthRange ?? null } catch { range = null }
@@ -643,7 +656,8 @@ export const useProjectStore = defineStore('project-projection', () => {
       entityIds: [],
       references: [],
       skillsEnabled: false,
-      retryOfJobId: jobId,
+      // A cancelled job is not a retry source: continuing starts a fresh task.
+      ...(paused ? { retryOfJobId: jobId } : {}),
     }, next.executionMode === 'LONG_FORM' ? null : range)
     autopilotResumingChapter.value = true
     try {
@@ -1298,7 +1312,7 @@ export const useProjectStore = defineStore('project-projection', () => {
     currentProjectId, overview, marketStrategy, directions, storySetup, craftSetup, openingReady, assistantSession, assistantCheckpoint, production, volumes, volumeDetail, planningRoute, continuityProjection, continuityVolumeId, withdrawRequests, writeLocked, decisions,
     readerVolumes, chapterLists, activeChapter, chapterVersions, chapterVersionDetail, chapterVersionExport, canon, memoryView, health, healthFactorSourcePages, healthError, history, historyKind, settings, searchResults, volumeLifecycle, autopilotStatus, autopilotRunning, autopilotControl, autopilotLastReport, autopilotError, autopilotMessage, autopilotTargetChapters, autopilotAutoHandoff, autopilotMaxChapterAttempts,
     loading, loadError, project, activity, pendingDecisionCount, pendingDecisions, recentOfficialChapters, advancedMode, setAdvancedMode,
-    bootstrap, openProject, refresh, refreshProjectRevision, clearProject, loadMarket, loadDirections, loadStorySetup, loadCraftSetup, loadOpeningReady, loadProduction, loadVolumes,
+    bootstrap, openProject, refresh, refreshProjectRevision, clearProject, loadMarket, loadDirections, loadStorySetup, loadCraftSetup, loadOpeningReady, loadProduction, queryWorkRunReport, exportWorkRunReport, loadVolumes,
     loadVolumeDetail, loadPlanningRoute, loadContinuity, loadWithdrawRequests, decideWithdrawRequest, loadVolumeLifecycle, loadDecisions, loadReaderVolumes, loadChapterList, loadChapter, loadChapterVersions, loadChapterVersion, exportChapterVersion,
     loadExportCapability, createExport, queryExportReceipt, loadLatestExportReceipt,
     queryExportDirectory, setExportDirectory, pickExportDirectory,

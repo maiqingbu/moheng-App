@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "m0a://schemas/command/command-payloads-r1.schema.json",
   "title": "CommandPayloadsR1",
-  "description": "写命令 payload 入参合同（69 项）：commandType + payload；payload 未知字段按前向兼容保留（additionalProperties: true），已知字段做类型/少量必填校验。",
+  "description": "写命令 payload 入参合同（74 项）：commandType + payload；payload 未知字段按前向兼容保留（additionalProperties: true），已知字段做类型/少量必填校验。",
   "type": "object",
   "properties": {
     "commandType": {
@@ -44,6 +44,7 @@
         "planning_compile_chapter_plan",
         "planning_prepare_next_chapter",
         "chapter_revision_confirm",
+        "zhuque_result_record",
         "production_start",
         "production_pause",
         "production_resume",
@@ -76,7 +77,11 @@
         "project_delete",
         "integrity_check_run",
         "backup_create",
-        "backup_restore"
+        "backup_restore",
+        "run_autopilot_queue",
+        "export_submission_batch",
+        "query_work_run_report",
+        "export_work_run_report"
       ]
     },
     "payload": {
@@ -777,6 +782,25 @@
       "if": {
         "properties": {
           "commandType": {
+            "const": "zhuque_result_record"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ZhuqueResultRecordPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
             "const": "production_start"
           }
         },
@@ -1396,6 +1420,82 @@
         "properties": {
           "payload": {
             "$ref": "#/$defs/BackupRestorePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "run_autopilot_queue"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/RunAutopilotQueuePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "export_submission_batch"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ExportSubmissionBatchPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "query_work_run_report"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/QueryWorkRunReportPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "commandType": {
+            "const": "export_work_run_report"
+          }
+        },
+        "required": [
+          "commandType"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/ExportWorkRunReportPayload"
           }
         }
       }
@@ -2051,7 +2151,12 @@
           "type": [
             "object",
             "null"
-          ]
+          ],
+          "properties": {
+            "sceneDrafts": {
+              "type": "boolean"
+            }
+          }
         },
         "chapterLengthRange": {
           "type": [
@@ -2832,6 +2937,243 @@
         "backupName",
         "checksumSha256"
       ],
+      "additionalProperties": true
+    },
+    "ZhuqueResultRecordPayload": {
+      "type": "object",
+      "properties": {
+        "chapterId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "finalChapterRef": {
+          "type": "object",
+          "properties": {
+            "artifactId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "payloadHash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "required": [
+            "artifactId",
+            "version",
+            "payloadHash"
+          ],
+          "additionalProperties": false
+        },
+        "bodySha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "outcome": {
+          "enum": [
+            "COMPLETED",
+            "ERROR"
+          ]
+        },
+        "reportedVerdict": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "rates": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "human": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "suspectedAI": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "ai": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                }
+              },
+              "required": [
+                "human",
+                "suspectedAI",
+                "ai"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "chapterId",
+        "finalChapterRef",
+        "bodySha256",
+        "outcome",
+        "reportedVerdict",
+        "evidence",
+        "rates"
+      ],
+      "additionalProperties": false
+    },
+    "RunAutopilotQueuePayload": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "projectId": {
+                "type": "string"
+              },
+              "priority": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "targetChapters": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "maxChapterAttempts": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "autoHandoff": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "projectId"
+            ],
+            "additionalProperties": true
+          }
+        },
+        "requestedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pausedProjectIds": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "cancelledProjectIds": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "maxProjects": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "ExportSubmissionBatchPayload": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectIds": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "outputDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requestedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "QueryWorkRunReportPayload": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "ExportWorkRunReportPayload": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outputDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "additionalProperties": true
     }
   }

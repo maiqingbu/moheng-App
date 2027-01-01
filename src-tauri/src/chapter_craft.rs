@@ -87,15 +87,186 @@ pub fn role_range(role: &str, range: ChapterLengthRange) -> ChapterLengthRange {
     ChapterLengthRange { min, max }
 }
 
+/// The self-check points the prompt asks the model to verify before
+/// returning, matched by the deterministic post-render audit in
+/// `audit_skills`. Skills stop being advisory prose here: the model must run
+/// the checklist itself, then the runtime recomputes it from the prose and
+/// feeds failing passages into the bounded rewrite loop.
+pub fn enforcement_checkpoints(stage: &str) -> Vec<&'static str> {
+    match stage {
+        "render" | "rewrite" => vec![
+            "voice_rhythm_varied",
+            "voice_openers_varied",
+            "voice_no_template",
+            "voice_spoken_roughness",
+            "voice_plain_and_concrete",
+            "dramatic_show_not_tell",
+            "dramatic_scene_not_exposition",
+        ],
+        _ => vec!["apply_every_injected_method"],
+    }
+}
+
 /// The selected v2 skills for one step, as handed to the model.
 pub fn guidance(stage: &str, signals: &StepSignals) -> Result<Value, String> {
     let skills =
         crate::skills_v2::select_for_step(stage, signals, crate::skills_v2::stage_budget(stage))?;
+    let checkpoints = enforcement_checkpoints(stage);
     Ok(json!({
         "skillsVersion":crate::skills_v2::SKILLS_V2_VERSION,
         "stage":stage,
-        "skills":skills
+        "skills":skills,
+        "enforcement":{
+            "mode":"MANDATORY",
+            "selfCheck":true,
+            "runtimeAudit":matches!(stage, "render" | "rewrite"),
+            "checkpoints":checkpoints,
+            "onFailure":"失败项原文交给 REWRITE_PASSAGES 定向改写"
+        }
     }))
+}
+
+/// Audit observable prose signals associated with the selected skills.
+/// These proxies cannot establish that a story-specific method was executed.
+pub fn audit_skills(guidance: &Value, body: &str) -> Value {
+    audit_skill_signals(guidance, &crate::humanity::evaluate(body))
+}
+
+pub(crate) fn audit_skill_signals(guidance: &Value, report: &crate::humanity::HumanityReport) -> Value {
+    let failed = report
+        .findings
+        .iter()
+        .filter_map(|finding| finding["code"].as_str())
+        .collect::<BTreeSet<_>>();
+    const RHYTHM: (&str, &str, &[&str]) = (
+        "voice_rhythm_varied",
+        "句长与段长有起伏，既非整齐划一也非全章碎短句",
+        &[
+            "humanity_uniform_sentences",
+            "humanity_uniform_paragraphs",
+            "humanity_jagged_short_sentences",
+        ],
+    );
+    const OPENERS: (&str, &str, &[&str]) = (
+        "voice_openers_varied",
+        "段首与句首不扎堆同一写法",
+        &["humanity_flat_openers", "humanity_sentence_pattern_reuse"],
+    );
+    const TEMPLATE: (&str, &str, &[&str]) = (
+        "voice_no_template",
+        "无模板句、套话、书面转述和重复短语",
+        &[
+            "humanity_template_phrases",
+            "humanity_written_paraphrase",
+            "humanity_phrase_loop",
+        ],
+    );
+    const ROUGHNESS: (&str, &str, &[&str]) = (
+        "voice_spoken_roughness",
+        "对话和叙述保留口语语气词与毛边",
+        &["humanity_oral_roughness_missing", "humanity_flat_dialogue"],
+    );
+    const PLAIN: (&str, &str, &[&str]) = (
+        "voice_plain_and_concrete",
+        "不用比喻套话，不堆精确数字",
+        &["humanity_simile_density", "humanity_precise_numbers"],
+    );
+    const SHOW: (&str, &str, &[&str]) = (
+        "dramatic_show_not_tell",
+        "用动作、对话和细节呈现，不直接下情绪结论",
+        &["humanity_inner_labeling"],
+    );
+    const SCENE: (&str, &str, &[&str]) = (
+        "dramatic_scene_not_exposition",
+        "不靠冒号交底、不写成一句一段的分镜",
+        &["humanity_colon_exposition", "humanity_storyboard_paragraphs"],
+    );
+    // Every selected skill is audited against concrete checkpoints: skills
+    // with their own craft method map to the checkpoints that method states,
+    // and plot/plot-adjacent skills inherit the stage's prose baseline rather
+    // than being recorded as a vacuous pass. The baseline is what any prose
+    // delivered under this guidance must satisfy.
+    let checks_for = |skill_id: &str| -> Vec<(&'static str, &'static str, &'static [&'static str])> {
+        match skill_id {
+            "S32" => vec![RHYTHM, OPENERS, TEMPLATE, ROUGHNESS, PLAIN],
+            "S27" => vec![SHOW, SCENE],
+            "S28" => vec![ROUGHNESS, SHOW],
+            "S29" => vec![SHOW, SCENE],
+            "S31" => vec![SCENE, TEMPLATE],
+            "S30" => vec![RHYTHM, PLAIN],
+            "S33" => vec![SHOW, SCENE],
+            "S40" | "S46" => vec![TEMPLATE, ROUGHNESS, PLAIN, SHOW],
+            "S11" | "S12" | "S14" | "S10" | "S23" | "S24" | "S26" | "S34" | "S47" | "S06" => {
+                vec![RHYTHM, OPENERS, TEMPLATE, ROUGHNESS, PLAIN, SHOW, SCENE]
+            }
+            _ => vec![RHYTHM, OPENERS, TEMPLATE, ROUGHNESS, PLAIN, SHOW, SCENE],
+        }
+    };
+    let mut mechanical = 0usize;
+    let mut failed_count = 0usize;
+    let mut failed_codes: BTreeSet<String> = BTreeSet::new();
+    let mut skill_results = Vec::new();
+    for skill in guidance["skills"].as_array().into_iter().flatten() {
+        let skill_id = skill["skillId"].as_str().unwrap_or_default();
+        let checks = checks_for(skill_id)
+            .into_iter()
+            .map(|(id, label, codes)| {
+                let trigger: Vec<&str> = codes
+                    .iter()
+                    .copied()
+                    .filter(|code| failed.contains(code))
+                    .collect();
+                let passed = trigger.is_empty();
+                mechanical += 1;
+                if !passed {
+                    failed_count += 1;
+                    failed_codes.extend(trigger.iter().map(|code| (*code).to_owned()));
+                }
+                json!({
+                    "id":id,
+                    "label":label,
+                    "passed":passed,
+                    "violatedCodes":trigger,
+                })
+            })
+            .collect::<Vec<_>>();
+        let status = if checks.iter().all(|check| check["passed"] == true) {
+            "prose_checks_passed"
+        } else {
+            "prose_checks_failed"
+        };
+        skill_results.push(json!({
+            "skillId":skill_id,
+            "title":skill["title"],
+            "status":status,
+            "methodVerified":false,
+            "checks":checks,
+        }));
+    }
+    let findings = report
+        .findings
+        .iter()
+        .filter(|finding| {
+            finding["code"]
+                .as_str()
+                .is_some_and(|code| failed_codes.contains(code))
+        })
+        .take(6)
+        .cloned()
+        .collect::<Vec<_>>();
+    json!({
+        "skillsVersion":crate::skills_v2::SKILLS_V2_VERSION,
+        "humanityRuleVersion":crate::humanity::rule_version(),
+        "stage":guidance["stage"],
+        "enforcementMode":guidance["enforcement"]["mode"],
+        "scope":"PROSE_PROXY_ONLY",
+        "skills":skill_results,
+        "mechanicalChecks":mechanical,
+        "failedChecks":failed_count,
+        "passed":failed_count == 0,
+        "failedCodes":failed_codes.into_iter().collect::<Vec<_>>(),
+        "findings":findings,
+    })
 }
 
 /// P2: guidance for a step before any chapter is written: story directions,
@@ -400,7 +571,7 @@ fn is_long_paragraph(paragraph: &str) -> bool {
 
 /// How many characters a paragraph broken by `break_long_paragraphs` runs
 /// before it ends at the next sentence end.
-const BROKEN_PARAGRAPH_CHARS: usize = 120;
+const BROKEN_PARAGRAPH_CHARS: usize = 220;
 
 /// Round 13 (review 2026-11-27): `body` with each paragraph over
 /// `PARAGRAPH_CHARS` broken at sentence ends outside quotes, about every
@@ -414,11 +585,11 @@ pub fn break_long_paragraphs(body: &str) -> String {
             if !is_long_paragraph(line) {
                 return line.to_string();
             }
-            let mut broken = String::with_capacity(line.len() + 16);
-            let (mut depth, mut run, mut ended) = (0_i32, 0, false);
+            let mut segments = Vec::new();
+            let mut current = String::new();
+            let (mut depth, mut ended) = (0_i32, false);
             for c in line.chars() {
-                broken.push(c);
-                run += 1;
+                current.push(c);
                 match c {
                     '“' | '「' => depth += 1,
                     '”' | '」' => depth -= 1,
@@ -427,12 +598,30 @@ pub fn break_long_paragraphs(body: &str) -> String {
                 let ends = matches!(c, '。' | '！' | '？' | '…');
                 let sentence_end = ends || (matches!(c, '”' | '」') && ended);
                 ended = ends;
-                if depth <= 0 && sentence_end && run >= BROKEN_PARAGRAPH_CHARS {
-                    broken.push('\n');
-                    run = 0;
+                if depth <= 0 && sentence_end {
+                    segments.push(std::mem::take(&mut current));
                 }
             }
-            broken.trim_end_matches('\n').to_string()
+            if !current.is_empty() {
+                segments.push(current);
+            }
+            let mut broken: Vec<String> = Vec::new();
+            let mut line_buffer = String::new();
+            for segment in segments {
+                let current_len = line_buffer.chars().count();
+                let segment_len = segment.chars().count();
+                if current_len > 0
+                    && (current_len >= BROKEN_PARAGRAPH_CHARS
+                        || current_len + segment_len > PARAGRAPH_CHARS)
+                {
+                    broken.push(std::mem::take(&mut line_buffer));
+                }
+                line_buffer.push_str(&segment);
+            }
+            if !line_buffer.is_empty() {
+                broken.push(line_buffer);
+            }
+            broken.join("\n")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -536,7 +725,9 @@ pub fn normalize_typography(body: &str) -> String {
         } else {
             newlines = 0;
         }
-        if previous == Some(character) && "。，！？；：".contains(character) {
+        // RV-08: keep authorial punctuation rough edges such as `！！`/`？？`;
+        // only collapse accidental doubled commas/periods/colons/semicolons.
+        if previous == Some(character) && "。，；：".contains(character) {
             continue;
         }
         normalized.push(character);
@@ -756,8 +947,11 @@ pub fn rule_findings(plan: &Value, body: &str) -> Vec<Value> {
                 .map(ToOwned::to_owned),
         );
     }
-    // CRAFT v3 plans carry their decisions under `craft`.
-    collect_strings(&plan["craft"], &mut plan_texts);
+    // CRAFT v3 plans carry their decisions under `craft`. RV-03: a turn's
+    // landmark `action` and `newConsequence` are required delivery material
+    // for the scene, not summary wording to avoid; they must not become a
+    // `summary_where_scene_needed` finding when the writer delivers them.
+    collect_plan_craft_strings(&plan["craft"], &mut plan_texts);
     for clause in long_clauses(&plan_texts, 8) {
         if let Some(sentence) = sentences.iter().find(|sentence| sentence.contains(clause)) {
             flag(
@@ -870,6 +1064,39 @@ pub(crate) fn collect_strings(value: &Value, out: &mut Vec<String>) {
         Value::String(text) => out.push(text.clone()),
         Value::Array(items) => items.iter().for_each(|item| collect_strings(item, out)),
         Value::Object(map) => map.values().for_each(|item| collect_strings(item, out)),
+        _ => {}
+    }
+}
+
+/// Plan `craft` strings that the summary-wording rule should avoid. The
+/// landmark delivery fields (`action`/`newConsequence`) are intentionally
+/// left out: the writer is required to deliver them in the scene, so reusing
+/// their wording is delivery, not a plan-speaking summary (RV-03).
+fn collect_plan_craft_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => out.push(text.clone()),
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_plan_craft_strings(item, out)),
+        Value::Object(map) => {
+            for (key, item) in map {
+                if key == "landmarks" {
+                    if let Some(landmarks) = item.as_array() {
+                        for landmark in landmarks {
+                            if let Some(fields) = landmark.as_object() {
+                                for (field, child) in fields {
+                                    if field != "action" && field != "newConsequence" {
+                                        collect_plan_craft_strings(child, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                collect_plan_craft_strings(item, out);
+            }
+        }
         _ => {}
     }
 }
@@ -1280,11 +1507,24 @@ pub fn rhythm_notes(body: &str, style_card: &Value) -> Vec<String> {
             ));
         }
     }
-    if let Some(min) = target("shortParagraphPct", "min") {
-        if metrics.short_paragraph_pct < min {
+    // Point 2 (Zhuque calibration): shortParagraphPct used to be enforced as
+    // a minimum share, which pushed every chapter toward clipped one-line
+    // paragraphs and a uniformly short, machine-predictable sentence rhythm.
+    // Paragraph length now varies freely around the average target; only the
+    // average ceiling and the spoken/dialogue targets stay as notes.
+    if let Some(min) = target("dialogueParagraphPct", "min") {
+        if metrics.dialogue_paragraph_pct < min - 8.0 {
             notes.push(format!(
-                "短段太少：只占 {}%，风格卡至少 {min}%",
-                metrics.short_paragraph_pct
+                "对白段偏少：只占 {}%，风格卡至少 {min}%",
+                metrics.dialogue_paragraph_pct
+            ));
+        }
+    }
+    if let Some(max) = target("dialogueParagraphPct", "max") {
+        if metrics.dialogue_paragraph_pct > max + 12.0 {
+            notes.push(format!(
+                "对白段偏多：占 {}%，风格卡上限 {max}%",
+                metrics.dialogue_paragraph_pct
             ));
         }
     }
@@ -1293,6 +1533,65 @@ pub fn rhythm_notes(body: &str, style_card: &Value) -> Vec<String> {
             notes.push(format!(
                 "比喻偏多：每千字 {} 个，风格卡上限 {max} 个",
                 metrics.simile_per_1k
+            ));
+        }
+    }
+    if let Some(max) = target("explainPer1k", "max") {
+        if metrics.explain_per_1k > max + 1.0 {
+            notes.push(format!(
+                "解释性连接词偏多：每千字 {} 个，风格卡上限 {max} 个",
+                metrics.explain_per_1k
+            ));
+        }
+    }
+    // Punctuation density: above the upper bound is noise; below half the
+    // lower bound is the flat tone the style card warns about. The lower
+    // bound itself is not enforced strictly because scene pacing varies.
+    if let Some(min) = target("exclaimPer1k", "min") {
+        if min > 0.0 && metrics.exclaim_per_1k < min * 0.5 {
+            notes.push(format!(
+                "感叹偏少：每千字 {} 个，风格卡下限 {min} 个",
+                metrics.exclaim_per_1k
+            ));
+        }
+    }
+    if let Some(max) = target("exclaimPer1k", "max") {
+        if metrics.exclaim_per_1k > max + 4.0 {
+            notes.push(format!(
+                "感叹偏多：每千字 {} 个，风格卡上限 {max} 个",
+                metrics.exclaim_per_1k
+            ));
+        }
+    }
+    if let Some(min) = target("questionPer1k", "min") {
+        if min > 0.0 && metrics.question_per_1k < min * 0.5 {
+            notes.push(format!(
+                "问句偏少：每千字 {} 个，风格卡下限 {min} 个",
+                metrics.question_per_1k
+            ));
+        }
+    }
+    if let Some(max) = target("questionPer1k", "max") {
+        if metrics.question_per_1k > max + 4.0 {
+            notes.push(format!(
+                "问号偏多：每千字 {} 个，风格卡上限 {max} 个",
+                metrics.question_per_1k
+            ));
+        }
+    }
+    if let Some(min) = target("ellipsisPer1k", "min") {
+        if min > 0.0 && metrics.ellipsis_per_1k < min * 0.5 {
+            notes.push(format!(
+                "省略偏少：每千字 {} 个，风格卡下限 {min} 个",
+                metrics.ellipsis_per_1k
+            ));
+        }
+    }
+    if let Some(max) = target("ellipsisPer1k", "max") {
+        if metrics.ellipsis_per_1k > max + 3.0 {
+            notes.push(format!(
+                "省略偏多：每千字 {} 个，风格卡上限 {max} 个",
+                metrics.ellipsis_per_1k
             ));
         }
     }
@@ -2082,10 +2381,6 @@ pub fn copied_sentence_findings(history: &[String], body: &str) -> Vec<Value> {
 /// 1193 characters of chapter 2 because only four short sentences per pass
 /// were listed and nothing checked the whole passage.
 const PRIOR_COPY_SPAN_CHARS: usize = 80;
-/// Batch 47: within one chapter, an exact sentence this long repeated twice
-/// is a stitching defect (the render and the expansion both wrote it).
-const REPEATED_SENTENCE_SPAN_CHARS: usize = 20;
-
 /// The longest passage of `body`, at least `PRIOR_COPY_SPAN_CHARS`, that
 /// already occurs word for word in one of `history`; grown to the full run
 /// so the writer is shown the whole block, not an arbitrary window.
@@ -2119,16 +2414,197 @@ pub(crate) fn copied_prior_span(history: &[String], body: &str) -> Option<String
     None
 }
 
-/// A complete sentence of `body` this long that the chapter has already
-/// written twice: the render and the length expansion wrote it a third
-/// time. Two uses can be a deliberate callback; the third is stitching.
+/// A short quoted line repeated in one chapter can be a deliberate refrain
+/// (a catchphrase, an order someone repeats). Anything longer is a repeat.
+fn is_quoted_refrain(sentence: &str) -> bool {
+    sentence.chars().count() <= 20
+        && ((sentence.starts_with('“') && sentence.ends_with('”'))
+            || (sentence.starts_with('「') && sentence.ends_with('」')))
+}
+
+/// Within one chapter, a 20+ character sentence written twice is stitching
+/// even on its second use (real run 2026-12-30: a 32-character sentence was
+/// inserted twice into adjacent paragraphs by two length expansions); short
+/// quoted refrains stay allowed. A third use at the same length is stitching
+/// regardless.
+const REPEATED_SENTENCE_SPAN_CHARS: usize = 20;
+
+/// A 20+ character complete sentence repeated in two immediately adjacent
+/// sentence positions is a stitching repeat even on its second use (real
+/// run 2026-12-30 chapter 4: two length expansions inserted the same
+/// 32-character sentence into adjacent paragraphs, sentence spans 7 and 8).
+/// Short quoted refrains and repeats separated by another sentence are left
+/// alone; a third use at the same length is stitching regardless.
 pub(crate) fn repeated_sentence_span(body: &str) -> Option<String> {
-    sentence_spans(body).iter().find_map(|&(start, end)| {
+    repeated_sentence_counts(body).into_keys().next().map(str::to_owned)
+}
+
+/// Count every offending complete sentence, so an earlier repeat cannot mask
+/// a different one added by an edit.
+pub(crate) fn repeated_sentence_counts(body: &str) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::<&str, (usize, bool)>::new();
+    let mut previous = "";
+    for (start, end) in sentence_spans(body) {
         let sentence = &body[start..end];
-        (sentence.chars().count() >= REPEATED_SENTENCE_SPAN_CHARS
-            && body[..start].matches(sentence).count() + 1 >= REPEATED_SENTENCE_TIMES)
-            .then(|| sentence.to_owned())
-    })
+        if sentence.chars().count() >= REPEATED_SENTENCE_SPAN_CHARS {
+            let (count, adjacent) = counts.entry(sentence).or_default();
+            *count += 1;
+            *adjacent |= previous == sentence && !is_quoted_refrain(sentence);
+        }
+        previous = sentence;
+    }
+    counts.into_iter().filter_map(|(sentence, (count, adjacent))| {
+        (adjacent || count >= REPEATED_SENTENCE_TIMES).then_some((sentence, count))
+    }).collect()
+}
+
+/// Verb-initial clauses in narrative (not dialogue) that almost always need
+/// a person as their subject. Real run 2026-12-30 chapter 5 lost subjects
+/// during a humanity rewrite ("低下头去", "低声说", "没接话", "拽了他一把").
+const SUBJECTLESS_VERB_STARTS: &[&str] = &[
+    "低下", "低头", "抬眼", "抬头", "转头", "转身", "转过", "缩了", "咽了", "咽下", "没接",
+    "没吭", "没说", "没回", "点了", "摇了", "皱了", "叹了", "低声", "轻声", "小声", "沉声",
+    "淡淡", "冷笑", "苦笑", "笑了", "愣了", "怔了", "停了", "顿了", "站起", "坐起", "蹲下",
+    "靠在", "退了", "冲上", "冲了", "扑上", "走了", "跑了", "伸手", "抬起", "放下", "收回",
+    "抓起", "拽了", "扯了", "拉了", "推开", "握住", "攥紧", "攥了", "摸了", "擦了", "蹭了",
+    "翻了", "掏出", "塞进", "递过", "接过", "打开", "关上", "咬紧", "咬着", "闭上", "睁开",
+    "弯下", "晃了", "摆了", "挥了", "拍了", "敲了", "踩了", "踢了", "把", "将",
+];
+
+/// Discourse openers that start with a verb character but are complete
+/// idioms, not subjectless actions.
+const SUBJECTLESS_DISCOURSE_STARTS: &[&str] = &[
+    "看来", "看起来", "看上去", "听上去", "听说", "据说", "想来", "说起", "说到底", "说白了",
+    "说不定", "眼看着", "紧接着",
+];
+
+fn clause_head(sentence: &str) -> &str {
+    sentence
+        .split(['，', ',', '。', '！', '？', '；', ';', '：', ':'])
+        .next()
+        .unwrap_or(sentence)
+}
+
+fn starts_with_subjectless_action(sentence: &str, names: &[String]) -> bool {
+    let first = clause_head(sentence);
+    // A named object after the verb does not supply a subject. Common
+    // nominalized actions and titles are subjects in their own right.
+    let nominalized = !first.starts_with(['把', '将'])
+        && ["的动作", "的人", "的声音", "的手"].iter().any(|phrase| first.contains(phrase));
+    !nominalized
+        && !names.iter().any(|name| !name.is_empty() && sentence.starts_with(name))
+        && !["将军", "将领", "将士", "把手", "低声下气"].iter().any(|word| first.starts_with(word))
+        && !SUBJECTLESS_DISCOURSE_STARTS.iter().any(|opener| sentence.starts_with(opener))
+        && SUBJECTLESS_VERB_STARTS.iter().any(|verb| sentence.starts_with(verb))
+}
+
+fn dialogue_sentence_mask(body: &str, spans: &[(usize, usize)]) -> Vec<bool> {
+    let mut mask = Vec::with_capacity(spans.len());
+    let mut in_dialogue = false;
+    let mut cursor = 0usize;
+    let toggle = |character: char, state: &mut bool| match character {
+        '“' | '「' | '『' => *state = true,
+        '”' | '」' | '』' => *state = false,
+        '"' => *state = !*state,
+        _ => {}
+    };
+    for &(start, end) in spans {
+        for character in body[cursor..start].chars() {
+            toggle(character, &mut in_dialogue);
+        }
+        let starts_in_dialogue = in_dialogue
+            || body[start..end]
+                .trim_start()
+                .starts_with(['“', '「', '『', '"']);
+        mask.push(starts_in_dialogue);
+        for character in body[start..end].chars() {
+            toggle(character, &mut in_dialogue);
+        }
+        cursor = end;
+    }
+    mask
+}
+
+fn sentence_has_explicit_subject(sentence: &str, names: &[String]) -> bool {
+    let trimmed = sentence.trim_start_matches(|character: char| {
+        matches!(
+            character,
+            '“' | '”' | '「' | '」' | ' ' | '\t' | '\n' | '，' | ',' | '。' | '！' | '？'
+        )
+    });
+    const PRONOUN_SUBJECTS: &[&str] = &[
+        "他", "她", "它", "我", "你", "您", "我们", "你们", "他们", "她们", "它们",
+        "咱们", "大家", "众人", "所有人", "两人",
+    ];
+    names
+        .iter()
+        .any(|name| !name.is_empty() && trimmed.starts_with(name))
+        || PRONOUN_SUBJECTS
+            .iter()
+            .any(|pronoun| trimmed.starts_with(pronoun))
+}
+
+/// Sentences that still look subjectless after context (RV-03): dialogue is
+/// never scanned, an explicit subject in the preceding sentence (or a line of
+/// dialogue just before) licenses up to three continuous omitted-subject
+/// actions, and only a run with no such context counts as a defect.
+fn subjectless_sentence_entries<'a>(body: &'a str, names: &[String]) -> Vec<(usize, &'a str)> {
+    let spans = sentence_spans(body);
+    let dialogue_mask = dialogue_sentence_mask(body, &spans);
+    let mut context_remaining = 0u32;
+    let mut entries = Vec::new();
+    for (index, &(start, end)) in spans.iter().enumerate() {
+        let sentence = &body[start..end];
+        if dialogue_mask[index] {
+            context_remaining = 3;
+            continue;
+        }
+        if sentence.trim().is_empty() {
+            continue;
+        }
+        if starts_with_subjectless_action(sentence, names) {
+            if context_remaining > 0 {
+                context_remaining -= 1;
+            } else {
+                entries.push((index, sentence));
+            }
+        } else if sentence_has_explicit_subject(sentence, names) {
+            context_remaining = 3;
+        }
+    }
+    entries
+}
+
+pub(crate) fn subjectless_sentence_counts<'a>(body: &'a str, names: &[String]) -> BTreeMap<&'a str, usize> {
+    let mut counts = BTreeMap::new();
+    for (_, sentence) in subjectless_sentence_entries(body, names) {
+        *counts.entry(sentence).or_default() += 1;
+    }
+    counts
+}
+
+/// Findings are bounded for display; edit checks use all occurrences.
+pub fn subjectless_narrative_findings(body: &str, names: &[String]) -> Vec<Value> {
+    let spans = sentence_spans(body);
+    subjectless_sentence_entries(body, names)
+        .into_iter()
+        .filter_map(|(index, sentence)| {
+            let anchor = unique_quote_ending_at(body, &spans, index)
+                .filter(|quote| quote.chars().take(161).count() <= 160);
+            let mut finding = rule_finding(
+                "subjectless_narrative",
+                "HIGH",
+                anchor.unwrap_or(sentence),
+                "这句开口就是动作，没写是谁在做".to_owned(),
+                "在所示引文中给这句动作补上主语，保留引文内其余内容",
+            );
+            finding["sentence"] = json!(sentence);
+            finding["sentenceNumber"] = json!(index + 1);
+            finding["uniqueAnchor"] = json!(anchor.is_some());
+            Some(finding)
+        })
+        .take(3)
+        .collect()
 }
 
 /// A rewrite reply truncates a very long quote (real run 2026-12-24:
@@ -3045,6 +3521,15 @@ pub fn number_time_findings(bible: &str, plan: &Value, body: &str) -> Vec<Value>
                 "改倒计时或截止时刻，让两者对得上",
             ));
         }
+    }
+    if let Some(quote) = elapsed_deadline_countdown(body, &spans) {
+        findings.push(rule_finding(
+            "countdown_deadline_mismatch",
+            "MEDIUM",
+            &quote,
+            "场景已过当晚截止点，正文仍对原期限倒数，也没有交代延期或另设期限".into(),
+            "确认原期限已过，删除仍未到期的倒数；若是新倒计时，先写出对应的新通知与明确期限",
+        ));
     }
     findings
 }
@@ -4382,11 +4867,511 @@ fn event_on_page(event: &str, body_pairs: &BTreeSet<(char, char)>) -> bool {
     hits >= 3 && hits * 100 >= pairs.len() * 35
 }
 
+/// RV-16: a paragraph with two dated clock anchors and a sentence that
+/// claims an exact "从…到…" duration must add up. Only explicit dates, clear
+/// clock times and exact duration wording are compared; anything ambiguous
+/// is skipped so this stays a provable hard fact rather than a style guess.
+fn duration_span_findings(body: &str) -> Vec<Value> {
+    const MAX: usize = 2;
+    let mut findings = Vec::new();
+    for paragraph in body.split('\n') {
+        let paragraph = paragraph.trim();
+        if paragraph.is_empty() {
+            continue;
+        }
+        if let Some(finding) = duration_span_finding(paragraph) {
+            findings.push(finding);
+            if findings.len() >= MAX {
+                break;
+            }
+        }
+    }
+    findings
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DatedClock {
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+}
+
+fn duration_span_finding(paragraph: &str) -> Option<Value> {
+    let spans = sentence_spans(paragraph);
+    if spans.is_empty() {
+        return None;
+    }
+    let mut anchors: Vec<(usize, DatedClock)> = Vec::new();
+    let mut durations: Vec<(usize, i64)> = Vec::new();
+    for (index, &(start, end)) in spans.iter().enumerate() {
+        let sentence = paragraph[start..end].trim();
+        for anchor in dated_clock_anchors(sentence) {
+            anchors.push((index, anchor));
+        }
+        if has_duration_span_cue(sentence) {
+            for minutes in exact_duration_minutes(sentence) {
+                durations.push((index, minutes));
+            }
+        }
+    }
+    let mut unique_anchors: Vec<(usize, DatedClock)> = Vec::new();
+    for (index, anchor) in anchors {
+        if !unique_anchors.iter().any(|(_, seen)| *seen == anchor) {
+            unique_anchors.push((index, anchor));
+        }
+    }
+    if unique_anchors.len() != 2 || durations.is_empty() {
+        return None;
+    }
+    let (first_index, first) = unique_anchors[0];
+    let (second_index, second) = unique_anchors[1];
+    let actual = dated_clock_span_minutes(first, second)?;
+    let (claim_index, claimed) = durations
+        .iter()
+        .find(|(_, claimed)| actual.abs_diff(*claimed) > 1)?;
+    let first_sentence = [first_index, second_index, *claim_index]
+        .into_iter()
+        .min()
+        .unwrap_or(0);
+    let last_sentence = [first_index, second_index, *claim_index]
+        .into_iter()
+        .max()
+        .unwrap_or(first_sentence);
+    let quote = paragraph[spans[first_sentence].0..spans[last_sentence].1].trim();
+    if quote.is_empty() {
+        return None;
+    }
+    Some(rule_finding(
+        "duration_span_mismatch",
+        "HIGH",
+        quote,
+        format!(
+            "从{}到{}实际是{}，正文却写成{}",
+            format_dated_clock(first),
+            format_dated_clock(second),
+            format_duration_minutes(actual),
+            format_duration_minutes(*claimed)
+        ),
+        "按前后日期和时刻改写这段时长，或改写日期/时刻，使两者对得上",
+    ))
+}
+
+fn has_duration_span_cue(sentence: &str) -> bool {
+    let has_range = sentence.contains('从') && (sentence.contains('到') || sentence.contains('至'));
+    has_range
+        || ["前后", "间隔", "历时", "相差", "跨度"]
+            .iter()
+            .any(|marker| sentence.contains(marker))
+}
+
+const EXACT_DURATION_CUES: [&str; 9] = [
+    "整整", "足足", "正好", "恰好", "刚好", "总计", "共计", "一共", "总共",
+];
+
+fn exact_duration_minutes(sentence: &str) -> Vec<i64> {
+    let chars: Vec<char> = sentence.chars().collect();
+    let mut claims = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let Some(cue) = EXACT_DURATION_CUES
+            .iter()
+            .find(|cue| starts_with_chars(&chars, index, cue))
+        else {
+            index += 1;
+            continue;
+        };
+        let mut cursor = index + cue.chars().count();
+        while cursor < chars.len() && (chars[cursor].is_whitespace() || chars[cursor] == '有') {
+            cursor += 1;
+        }
+        if let Some((number, after_number)) = take_spoken_number(&chars, cursor) {
+            if let Some((minutes, end)) = duration_unit_minutes(&chars, number, after_number) {
+                let tail: String = chars[end..].iter().take(2).collect();
+                let approximate = tail.starts_with('多')
+                    || tail.starts_with('余')
+                    || tail.starts_with("左右")
+                    || tail.starts_with("上下");
+                if !approximate && !claims.contains(&minutes) {
+                    claims.push(minutes);
+                }
+                index = end;
+                continue;
+            }
+        }
+        index += cue.chars().count();
+    }
+    claims
+}
+
+fn duration_unit_minutes(chars: &[char], number: i64, index: usize) -> Option<(i64, usize)> {
+    let units: [(&str, i64, i64); 7] = [
+        ("个半小时", 60, 30),
+        ("个半钟头", 60, 30),
+        ("个小时", 60, 0),
+        ("小时", 60, 0),
+        ("个钟头", 60, 0),
+        ("钟头", 60, 0),
+        ("分钟", 1, 0),
+    ];
+    for (unit, multiplier, extra) in units {
+        if starts_with_chars(chars, index, unit) {
+            return Some((
+                number.saturating_mul(multiplier).saturating_add(extra),
+                index + unit.chars().count(),
+            ));
+        }
+    }
+    None
+}
+
+fn starts_with_chars(chars: &[char], index: usize, pattern: &str) -> bool {
+    let mut cursor = index;
+    for character in pattern.chars() {
+        if chars.get(cursor) != Some(&character) {
+            return false;
+        }
+        cursor += 1;
+    }
+    true
+}
+
+fn is_spoken_number_char(character: char) -> bool {
+    character.is_ascii_digit()
+        || matches!(
+            character,
+            '零' | '〇' | '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九'
+                | '十' | '百' | '千' | '万'
+        )
+}
+
+fn take_spoken_number(chars: &[char], start: usize) -> Option<(i64, usize)> {
+    let mut end = start;
+    while end < chars.len() && is_spoken_number_char(chars[end]) {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let text: String = chars[start..end].iter().collect();
+    parse_spoken_number(&text).map(|value| (value, end))
+}
+
+fn parse_spoken_number(text: &str) -> Option<i64> {
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().all(|character| character.is_ascii_digit()) {
+        return text.parse::<i64>().ok();
+    }
+    let digit = |character: char| match character {
+        '零' | '〇' => Some(0),
+        '一' => Some(1),
+        '二' | '两' => Some(2),
+        '三' => Some(3),
+        '四' => Some(4),
+        '五' => Some(5),
+        '六' => Some(6),
+        '七' => Some(7),
+        '八' => Some(8),
+        '九' => Some(9),
+        _ => None,
+    };
+    let mut total = 0i64;
+    let mut section = 0i64;
+    let mut current = 0i64;
+    let mut seen = false;
+    for character in text.chars() {
+        if let Some(value) = digit(character) {
+            current = value;
+            seen = true;
+            continue;
+        }
+        match character {
+            '十' | '百' | '千' => {
+                let unit = match character {
+                    '十' => 10,
+                    '百' => 100,
+                    _ => 1000,
+                };
+                section += if current == 0 { unit } else { current * unit };
+                current = 0;
+                seen = true;
+            }
+            '万' => {
+                total += (section + current) * 10_000;
+                section = 0;
+                current = 0;
+                seen = true;
+            }
+            _ => return None,
+        }
+    }
+    seen.then_some(total + section + current)
+}
+
+fn dated_clock_anchors(text: &str) -> Vec<DatedClock> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut anchors = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '月' {
+            index += 1;
+            continue;
+        }
+        let mut month_start = index;
+        while month_start > 0 && is_spoken_number_char(chars[month_start - 1]) {
+            month_start -= 1;
+        }
+        if month_start == index {
+            index += 1;
+            continue;
+        }
+        let month_text: String = chars[month_start..index].iter().collect();
+        let Some(month) = parse_spoken_number(&month_text).filter(|month| (1..=12).contains(month))
+        else {
+            index += 1;
+            continue;
+        };
+        let Some((day, after_day)) = take_spoken_number(&chars, index + 1) else {
+            index += 1;
+            continue;
+        };
+        if !(1..=31).contains(&day)
+            || !matches!(chars.get(after_day), Some('号' | '日'))
+        {
+            index += 1;
+            continue;
+        }
+        let after_date = after_day + 1;
+        let mut cursor = after_date;
+        let mut skipped = 0;
+        while cursor < chars.len()
+            && skipped < 6
+            && matches!(
+                chars[cursor],
+                '，' | ',' | ' ' | '　' | '的' | '当' | '天' | '那' | '一'
+            )
+        {
+            cursor += 1;
+            skipped += 1;
+        }
+        let Some((hour, minute, end)) = clock_time_at(&chars, cursor) else {
+            index = after_date;
+            continue;
+        };
+        anchors.push(DatedClock {
+            month,
+            day,
+            hour,
+            minute,
+        });
+        index = end.max(after_date);
+    }
+    anchors
+}
+
+fn clock_time_at(chars: &[char], index: usize) -> Option<(i64, i64, usize)> {
+    let mut cursor = index;
+    let period = [
+        "凌晨", "清晨", "早晨", "早上", "上午", "中午", "下午", "傍晚", "晚上", "夜里", "夜间",
+        "深夜", "午夜",
+    ]
+    .iter()
+    .find(|marker| starts_with_chars(chars, cursor, marker))
+    .copied();
+    if let Some(marker) = period {
+        cursor += marker.chars().count();
+    }
+    if cursor >= chars.len() {
+        return None;
+    }
+    let (hour, minute, end) = if let Some((hour, minute, end)) = colon_time_at(chars, cursor) {
+        (hour, minute, end)
+    } else {
+        let (hour, after_hour) = take_spoken_number(chars, cursor)?;
+        if chars.get(after_hour) != Some(&'点') {
+            return None;
+        }
+        let mut minute = 0;
+        let mut end = after_hour + 1;
+        if let Some(&next) = chars.get(end) {
+            if next == '半' {
+                minute = 30;
+                end += 1;
+            } else if next == '整' {
+                end += 1;
+            } else if is_spoken_number_char(next) {
+                if let Some((parsed, after_minute)) = take_spoken_number(chars, end) {
+                    if (0..60).contains(&parsed) {
+                        minute = parsed;
+                        end = after_minute;
+                        if chars.get(end) == Some(&'分') {
+                            end += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (hour, minute, end)
+    };
+    if !(0..60).contains(&minute) {
+        return None;
+    }
+    let (hour, minute) = apply_clock_period(hour, minute, period)?;
+    Some((hour, minute, end))
+}
+
+fn colon_time_at(chars: &[char], start: usize) -> Option<(i64, i64, usize)> {
+    let mut index = start;
+    let mut hour = 0i64;
+    let mut hour_digits = 0;
+    while index < chars.len() && chars[index].is_ascii_digit() && hour_digits < 2 {
+        hour = hour * 10 + (chars[index] as u8 - b'0') as i64;
+        index += 1;
+        hour_digits += 1;
+    }
+    if hour_digits == 0 || chars.get(index) != Some(&':') {
+        return None;
+    }
+    index += 1;
+    let first = chars.get(index)?.is_ascii_digit().then_some(chars[index])?;
+    let second = chars
+        .get(index + 1)?
+        .is_ascii_digit()
+        .then_some(chars[index + 1])?;
+    let minute = (first as u8 - b'0') as i64 * 10 + (second as u8 - b'0') as i64;
+    index += 2;
+    if chars.get(index) == Some(&':') {
+        let mut seconds_end = index + 1;
+        while seconds_end < chars.len() && chars[seconds_end].is_ascii_digit() {
+            seconds_end += 1;
+        }
+        if seconds_end == index + 1 {
+            return None;
+        }
+        index = seconds_end;
+    }
+    Some((hour, minute, index))
+}
+
+fn apply_clock_period(hour: i64, minute: i64, period: Option<&str>) -> Option<(i64, i64)> {
+    let (hour, minute) = match period {
+        None => {
+            if !(0..=24).contains(&hour) {
+                return None;
+            }
+            (hour, minute)
+        }
+        Some("凌晨" | "清晨" | "早晨" | "早上" | "上午") => {
+            if !(1..=11).contains(&hour) {
+                return None;
+            }
+            (hour, minute)
+        }
+        Some("中午") => {
+            if hour == 12 {
+                (12, minute)
+            } else if (1..=5).contains(&hour) {
+                (hour + 12, minute)
+            } else {
+                (hour, minute)
+            }
+        }
+        Some("下午" | "傍晚") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            if hour < 12 {
+                (hour + 12, minute)
+            } else {
+                (hour, minute)
+            }
+        }
+        Some("晚上" | "夜里" | "夜间") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            if hour == 12 {
+                (24, minute)
+            } else if hour < 12 {
+                (hour + 12, minute)
+            } else {
+                (hour, minute)
+            }
+        }
+        Some("深夜" | "午夜") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            if hour == 12 {
+                (24, minute)
+            } else if hour <= 5 {
+                (hour, minute)
+            } else {
+                (hour + 12, minute)
+            }
+        }
+        _ => return None,
+    };
+    (minute < 60).then_some((hour, minute))
+}
+
+fn dated_clock_span_minutes(first: DatedClock, second: DatedClock) -> Option<i64> {
+    let start = dated_clock_absolute_minutes(first)?;
+    let mut end = dated_clock_absolute_minutes(second)?;
+    if end < start {
+        if first.month >= 11 && second.month <= 2 {
+            end += 365 * 24 * 60;
+        } else {
+            return None;
+        }
+    }
+    (end > start).then_some(end - start)
+}
+
+fn dated_clock_absolute_minutes(anchor: DatedClock) -> Option<i64> {
+    const MONTH_DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&anchor.month) || anchor.minute >= 60 {
+        return None;
+    }
+    let max_day = if anchor.month == 2 {
+        29
+    } else {
+        MONTH_DAYS[(anchor.month - 1) as usize]
+    };
+    if !(1..=max_day).contains(&anchor.day) || !(0..=24).contains(&anchor.hour) {
+        return None;
+    }
+    let days: i64 = MONTH_DAYS[..(anchor.month - 1) as usize].iter().sum();
+    let day_of_year = days + anchor.day - 1;
+    Some(day_of_year * 24 * 60 + anchor.hour * 60 + anchor.minute)
+}
+
+fn format_dated_clock(anchor: DatedClock) -> String {
+    format!(
+        "{}月{}日 {:02}:{:02}",
+        anchor.month, anchor.day, anchor.hour, anchor.minute
+    )
+}
+
+fn format_duration_minutes(minutes: i64) -> String {
+    let hours = minutes / 60;
+    let rest = minutes % 60;
+    if hours > 0 && rest > 0 {
+        format!("{hours} 小时 {rest} 分钟")
+    } else if hours > 0 {
+        format!("{hours} 小时")
+    } else {
+        format!("{rest} 分钟")
+    }
+}
+
 /// Batch 42: a stated grid must agree with the number of cells it is said to
 /// hold, and a thing old enough to be rusted through cannot have a fresh
 /// break. Both are read-only findings that go to the rewrite.
 pub fn hard_fact_findings(body: &str) -> Vec<Value> {
-    let mut findings = Vec::new();
+    let mut findings = duration_span_findings(body);
     for sentence in body.split(['。', '！', '？', '\n', '；', ';']) {
         let sentence = sentence.trim();
         if sentence.is_empty() {
@@ -4448,6 +5433,61 @@ pub fn body_integrity_findings(body: &str) -> Vec<Value> {
     findings
 }
 
+/// Remove duplicate narrative lines and terminal surplus closing marks.
+/// A missing quotation or reveal needs an actual edit to the prose.
+pub fn repair_text_integrity(body: &str) -> String {
+    const QUOTES: [(char, char); 3] = [('“', '”'), ('「', '」'), ('『', '』')];
+    let mut balances = [0usize; QUOTES.len()];
+    let mut surplus = QUOTES.map(|(open, close)| body.matches(close).count().saturating_sub(body.matches(open).count()));
+    let mut paragraphs = Vec::new();
+    let mut last_non_empty: Option<String> = None;
+    for original in body.split_inclusive('\n') {
+        let mut line = String::with_capacity(original.len());
+        let trim_end = original.trim_end().len();
+        let was_in_quote = balances.iter().any(|balance| *balance > 0);
+        for (index, ch) in original.char_indices() {
+            let mut remove = false;
+            for (kind, (open, close)) in QUOTES.into_iter().enumerate() {
+                if ch == open {
+                    balances[kind] += 1;
+                } else if ch == close {
+                    if balances[kind] > 0 {
+                        balances[kind] -= 1;
+                    } else if index + ch.len_utf8() == trim_end && surplus[kind] > 0
+                        && original[..index].contains(open)
+                    {
+                        surplus[kind] -= 1;
+                        remove = true;
+                    }
+                }
+            }
+            if !remove {
+                line.push(ch);
+            }
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if !was_in_quote && balances.iter().all(|balance| *balance == 0)
+                && last_non_empty.as_deref() == Some(trimmed)
+                && trimmed.chars().count() >= 8
+                && !is_quoted_refrain(trimmed)
+            {
+                if paragraphs.last().is_some_and(|previous: &String| previous.trim().is_empty()) {
+                    paragraphs.pop();
+                }
+                continue;
+            }
+            last_non_empty = Some(trimmed.to_owned());
+        }
+        paragraphs.push(line);
+    }
+    let mut repaired = paragraphs.concat();
+    if !body.ends_with('\n') && repaired.ends_with('\n') {
+        repaired.pop();
+    }
+    repaired
+}
+
 /// Batch 73: the ways a finished body is provably broken rather than merely
 /// weak. A paragraph that ends on a colon or an opening quote introduces
 /// nothing; a quote mark without its pair is half a line; two identical
@@ -4478,7 +5518,25 @@ pub fn text_integrity_findings(body: &str) -> Vec<Value> {
     for (open, close) in [('“', '”'), ('「', '」'), ('『', '』'), ('（', '）')] {
         let opened = body.matches(open).count();
         let closed = body.matches(close).count();
-        if opened == closed {
+        let mut depth = 0usize;
+        let mut unmatched_close = false;
+        for ch in body.chars() {
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                unmatched_close |= depth == 0;
+                depth = depth.saturating_sub(1);
+            }
+        }
+        if !unmatched_close && depth == 0 {
+            if let Some(line) = body.lines().find(|line| line.split(open).skip(1).any(|part|
+                part.split_once(close).is_some_and(|(inside, _)| inside.trim().is_empty())
+            )) {
+                findings.push(rule_finding(
+                    "empty_quote", "HIGH", line.trim(),
+                    "引号内缺少正文".into(), "补上由引号引出的正文",
+                ));
+            }
             continue;
         }
         let quote = unmatched_quote_paragraph(body, open, close);
@@ -4499,7 +5557,7 @@ pub fn text_integrity_findings(body: &str) -> Vec<Value> {
         .filter(|paragraph| !paragraph.is_empty())
         .collect::<Vec<_>>();
     for pair in paragraphs.windows(2) {
-        if pair[0] == pair[1] && pair[0].chars().count() >= 8 {
+        if pair[0] == pair[1] && pair[0].chars().count() >= 8 && !is_quoted_refrain(pair[0]) {
             findings.push(rule_finding(
                 "repeated_paragraph",
                 "HIGH",
@@ -4510,8 +5568,206 @@ pub fn text_integrity_findings(body: &str) -> Vec<Value> {
             break;
         }
     }
+    findings.extend(placeholder_name_findings(body));
+    // RV-03: paragraph_style_findings (storyboard) stays a rewrite hint and is
+    // recorded separately; it no longer joins the blocking integrity findings
+    // because the human-tone anchor deliberately allows fragments and
+    // single-sentence paragraphs. The extreme threshold is kept for the
+    // rewrite hint only.
     findings.truncate(MAX);
     findings
+}
+
+/// G7 (S2-4): named characters must come from the story bible or this
+/// chapter's plan; placeholder names such as 保安甲, 王某 or 某某 must never
+/// reach the page. Returns the distinct placeholder tokens found in `text`.
+pub fn placeholder_name_hits(text: &str) -> Vec<String> {
+    const ROLE_PREFIXES: &[&str] = &[
+        "保安", "守卫", "路人", "士兵", "群众", "男人", "女人", "老人", "青年", "少年",
+        "伙计", "店员", "警察", "医生", "护士", "村民", "弟子", "学生", "同事", "司机",
+        "侍从", "护卫", "手下", "仆人", "丫鬟", "掌柜", "老板", "小二", "公差", "兵丁",
+        "杀手", "刺客", "保镖", "工头", "船夫", "摊主", "行人",
+    ];
+    const SURNAMES: &str =
+        "王李张刘陈杨黄赵周吴徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤";
+    let mut hits = Vec::new();
+    let mut push = |hit: String| {
+        if !hits.contains(&hit) {
+            hits.push(hit);
+        }
+    };
+    for marker in ["某某", "某甲", "某乙", "某丙", "某丁", "无名氏", "路人甲"] {
+        if text.contains(marker) {
+            push(marker.to_string());
+        }
+    }
+    let chars = text.chars().collect::<Vec<_>>();
+    // Ordinary words such as 由于某种原因 / 关于某事 / 对于某人 / 位于某处 use
+    // 某 as an indefinite pronoun, not as a placeholder name. Only a
+    // function-word surname (于/向/任/余) followed by an ordinary compound
+    // continuation is exempt: a real 姓+某 placeholder such as 王某日程 /
+    // 李某时间 / 赵某地位 / 王某人 must still be flagged even when the next
+    // character starts an ordinary noun.
+    const ORDINARY_MOU_PREFIXES: &str = "于向任余";
+    const ORDINARY_MOU_FOLLOW: &str =
+        "种事人处些时地个项件次段年月日天方部阶区类领域程";
+    for (index, &character) in chars.iter().enumerate() {
+        if character == '某' {
+            if let Some(&previous) = index.checked_sub(1).and_then(|at| chars.get(at)) {
+                let ordinary_compound = ORDINARY_MOU_PREFIXES.contains(previous)
+                    && chars
+                        .get(index + 1)
+                        .is_some_and(|next| ORDINARY_MOU_FOLLOW.contains(*next));
+                if SURNAMES.contains(previous) && !ordinary_compound {
+                    push(format!("{previous}某"));
+                }
+            }
+        }
+    }
+    for role in ROLE_PREFIXES {
+        for suffix in ['甲', '乙', '丙', '丁'] {
+            let token = format!("{role}{suffix}");
+            if text.contains(&token) {
+                push(token);
+            }
+        }
+    }
+    // A bare 甲/乙/丙/丁 used as a speaker's name: bounded on both sides and
+    // followed by a speech or action verb.
+    const VERBS: &str = "说道问答喊叫笑道看走站坐哼摇点冷沉抬转";
+    for (index, &character) in chars.iter().enumerate() {
+        if !"甲乙丙丁".contains(character) {
+            continue;
+        }
+        let previous_boundary = index == 0
+            || chars
+                .get(index - 1)
+                .is_some_and(|c| c.is_whitespace() || "，。！？；：、“”「」".contains(*c));
+        let next = chars.get(index + 1).copied();
+        let named = next.is_some_and(|c| VERBS.contains(c) || "，。！？；：".contains(c));
+        if previous_boundary && named {
+            push(character.to_string());
+        }
+    }
+    hits
+}
+
+pub fn placeholder_name_findings(body: &str) -> Vec<Value> {
+    const MAX: usize = 4;
+    let mut findings = Vec::new();
+    for (start, end) in sentence_spans(body) {
+        let sentence = body[start..end].trim();
+        if sentence.is_empty() {
+            continue;
+        }
+        let hits = placeholder_name_hits(sentence);
+        if hits.is_empty() {
+            continue;
+        }
+        findings.push(rule_finding(
+            "placeholder_name",
+            "HIGH",
+            sentence,
+            format!("出现占位人名「{}」：人物必须有确定名字或具体身份", hits.join("、")),
+            "删掉甲/乙/丙/丁、某某、王某这类占位称呼，改成设定里已有的人名或具体身份",
+        ));
+        if findings.len() >= MAX {
+            break;
+        }
+    }
+    findings
+}
+
+/// G7 plan-side check: reject placeholder names in scene people, events,
+/// landmarks and the chapter goal before the writer is asked to use them.
+pub fn plan_placeholder_name_problems(plan: &Value) -> Vec<String> {
+    let mut texts = Vec::new();
+    collect_strings(&plan["craft"], &mut texts);
+    if let Some(goal) = plan["chapterGoal"].as_str() {
+        texts.push(goal.to_owned());
+    }
+    let mut hits = Vec::new();
+    for text in &texts {
+        for hit in placeholder_name_hits(text) {
+            if !hits.contains(&hit) {
+                hits.push(hit);
+            }
+        }
+    }
+    for person in plan["craft"]["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|scene| scene["people"].as_array().into_iter().flatten())
+    {
+        if let Some(name) = person["name"].as_str() {
+            let trimmed = name.trim();
+            if trimmed.chars().count() <= 2
+                && trimmed.chars().all(|c| "甲乙丙丁某".contains(c))
+                && !hits.contains(&trimmed.to_string())
+            {
+                hits.push(trimmed.to_string());
+            }
+        }
+    }
+    hits.into_iter()
+        .map(|hit| {
+            format!(
+                "章纲出现占位人名「{hit}」：改成确定的人名或去名化的具体身份（如码头账房），不要用甲乙丙、某、某某"
+            )
+        })
+        .collect()
+}
+
+/// G6 (S2-4): a chapter written almost entirely as one short narrative
+/// sentence per paragraph is a storyboard, not prose. Dialogue paragraphs
+/// stay out of the measure; the check needs at least 20 narrative paragraphs
+/// so a short, dialogue-heavy chapter is never mistaken for one.
+pub fn paragraph_style_findings(body: &str) -> Vec<Value> {
+    const MIN_NARRATION_PARAGRAPHS: usize = 20;
+    const MAX_SINGLE_SENTENCE_SHARE: f64 = 0.85;
+    const MAX_AVERAGE_NARRATION_CHARS: f64 = 25.0;
+    let paragraphs = body
+        .split('\n')
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .collect::<Vec<_>>();
+    let narration = paragraphs
+        .iter()
+        .copied()
+        .filter(|paragraph| !paragraph.contains(['“', '”', '「', '」', '『', '』']))
+        .collect::<Vec<_>>();
+    if narration.len() < MIN_NARRATION_PARAGRAPHS {
+        return Vec::new();
+    }
+    let single = narration
+        .iter()
+        .filter(|paragraph| sentence_spans(paragraph).len() <= 1)
+        .collect::<Vec<_>>();
+    let share = single.len() as f64 / narration.len() as f64;
+    let average = narration
+        .iter()
+        .map(|paragraph| paragraph.chars().filter(|c| !c.is_whitespace()).count())
+        .sum::<usize>() as f64
+        / narration.len() as f64;
+    if share <= MAX_SINGLE_SENTENCE_SHARE || average > MAX_AVERAGE_NARRATION_CHARS {
+        return Vec::new();
+    }
+    let quote = single
+        .first()
+        .map(|paragraph| paragraph.chars().take(80).collect::<String>())
+        .unwrap_or_default();
+    vec![rule_finding(
+        "storyboard_paragraphs",
+        "HIGH",
+        &quote,
+        format!(
+            "叙述段有 {:.0}% 是一句一段、平均每段 {:.0} 字，成了分镜体",
+            share * 100.0,
+            average
+        ),
+        "把连续的一句一段合并成有前因后果的叙述段，只在动作转折和对话处留短段",
+    )]
 }
 
 /// The paragraph holding the first mark that does not pair, so the finding
@@ -4809,6 +6065,74 @@ fn year_claimed_in(sentence: &str) -> Option<String> {
         rest = &rest[at + '年'.len_utf8()..];
     }
     None
+}
+
+/// Flag a countdown to an evening cutoff after the narrative passes it,
+/// unless the text establishes a new deadline or extension.
+fn elapsed_deadline_countdown(body: &str, spans: &[(usize, usize)]) -> Option<String> {
+    const EVENING: &[&str] = &["今晚", "今夜", "今天晚上"];
+    const NEXT_DAY: &[&str] = &["第二天", "次日", "翌日", "隔天"];
+    const EARLY_MORNING: &[&str] = &["凌晨", "深夜"];
+    const NEW_DEADLINE: &[&str] = &[
+        "延期到", "期限改到", "期限延至", "期限顺延", "新的截止时间", "新期限是", "重新设定期限",
+    ];
+    let mut cutoff = None;
+    let mut next_day = false;
+    for (index, &(start, end)) in spans.iter().enumerate() {
+        let sentence = &body[start..end];
+        next_day |= NEXT_DAY.iter().any(|marker| sentence.contains(marker));
+        next_day |= matches!(cutoff, Some(12 | 24))
+            && EARLY_MORNING.iter().any(|marker| {
+                sentence
+                    .strip_prefix(marker)
+                    .and_then(clock_hour)
+                    .is_some_and(|(current, _)| (1..=5).contains(&current))
+            });
+        if NEW_DEADLINE.iter().any(|marker| sentence.contains(marker)) {
+            cutoff = None;
+        }
+        for marker in EVENING {
+            if let Some((hour, rest)) = sentence
+                .split_once(marker)
+                .and_then(|(_, rest)| clock_hour(rest))
+            {
+                if rest.starts_with("前") || rest.starts_with("之前") {
+                    cutoff = Some(hour);
+                    next_day = false;
+                }
+            }
+        }
+        let Some(hour) = cutoff else { continue };
+        let still_counting = next_day
+            && sentence.split(['离', '距']).skip(1).any(|relative| {
+                let remaining = relative.strip_prefix("截止").or_else(|| {
+                    clock_hour(relative).and_then(|(target, rest)| (target == hour).then_some(rest))
+                });
+                remaining.is_some_and(|rest| {
+                    ["还有", "还剩", "只剩", "仅剩", "不到"]
+                        .iter()
+                        .any(|cue| rest.starts_with(cue))
+                })
+            });
+        if still_counting {
+            return Some(unique_quote_ending_at(body, spans, index).unwrap_or(sentence).to_owned());
+        }
+    }
+    None
+}
+
+fn clock_hour(text: &str) -> Option<(i64, &str)> {
+    let (hour, rest) = text.split_once('点')?;
+    let hour = hour.trim();
+    if hour.chars().count() > 2 {
+        return None;
+    }
+    let number = if hour == "两" {
+        2
+    } else {
+        hour.parse::<i64>().ok().or_else(|| chinese_hour(hour))?
+    };
+    (1..=24).contains(&number).then_some((number, rest))
 }
 
 /// The chapter's countdown sentence and how many minutes its end misses the
@@ -5645,19 +6969,33 @@ pub(crate) fn numbered_passage_range(body: &str, passage: &str) -> Option<(usize
 /// G8 (2026-12-08): a REPEATED_EVENT is only proven when the two outcomes are
 /// the same result, not merely the same action. A chapter that repeats a
 /// gesture but ends somewhere new has a new consequence, and holding it as a
-/// replay loses a good chapter. The outcomes prove a replay when one contains
-/// the other, or when they share at least three telling character pairs; a
-/// short outcome (fewer pairs) is the same result when at least two of its
-/// pairs and half of them are shared.
+/// replay loses a good chapter. The outcomes prove a replay when they share at
+/// least three telling character pairs; a short outcome (fewer pairs) is the
+/// same result when at least two of its pairs and half of them are shared.
+/// RV-05 (2026-12-31): a containment relationship alone is not proof — the
+/// longer side must not add three or more new telling pairs, otherwise a new
+/// consequence tacked onto the repeated outcome would be misjudged as replay.
 pub(crate) fn same_completed_outcome(prior: &str, current: &str) -> bool {
     if prior.is_empty() || current.is_empty() {
         return false;
     }
-    if prior == current || prior.contains(current) || current.contains(prior) {
+    if prior == current {
         return true;
     }
     let prior_pairs = telling_pairs(prior);
     let current_pairs = telling_pairs(current);
+    if current.contains(prior) {
+        // The new outcome repeats the prior one and may append a fresh
+        // consequence; only treat it as replay when the added wording carries
+        // fewer than three new telling pairs.
+        let added_pairs = current_pairs.difference(&prior_pairs).count();
+        return added_pairs < 3;
+    }
+    if prior.contains(current) {
+        // The new outcome only restates part of the prior outcome: nothing new
+        // happened, so it is the same completed outcome.
+        return true;
+    }
     let shared = prior_pairs.intersection(&current_pairs).count();
     let shorter = prior_pairs.len().min(current_pairs.len());
     shared >= 3 || (shared >= 2 && shared * 2 >= shorter)
@@ -7478,7 +8816,7 @@ mod tests {
         );
         assert_eq!(
             normalize_typography("什么？？！！不行。。"),
-            "什么？！不行。"
+            "什么？？！！不行。"
         );
         assert_eq!(
             normalize_typography("第一段。\n\n\n\n第二段。"),
@@ -7732,6 +9070,58 @@ mod tests {
     }
 
     #[test]
+    fn a_twenty_character_sentence_repeated_twice_is_blocked_but_a_refrain_is_not() {
+        // Real run 2026-12-30 chapter 4: two length expansions inserted the
+        // same 32-character sentence once each; the old 3-hit rule missed it.
+        let sentence = "沈砚把钥匙重新挂回脖子上，拉过衣领把它遮住。";
+        assert!(sentence.chars().count() >= 20);
+        let body = format!("{sentence}\n\n{sentence}\n\n走廊里没人。");
+        assert_eq!(repeated_sentence_span(&body).as_deref(), Some(sentence));
+
+        let separated = format!("{sentence}\n\n他往门外看了一眼。\n\n{sentence}\n\n走廊里没人。");
+        assert!(repeated_sentence_span(&separated).is_none());
+
+        let refrain = "“你先回去。”";
+        let allowed = format!("{refrain}\n\n他把门带上。\n\n{refrain}\n\n楼道里静下来。");
+        assert!(repeated_sentence_span(&allowed).is_none());
+
+        let short = "他把钥匙收好。";
+        let short_twice = format!("{short}\n\n门外响起脚步声。\n\n{short}");
+        assert!(repeated_sentence_span(&short_twice).is_none());
+    }
+
+    #[test]
+    fn a_sentence_without_its_subject_is_found_and_a_named_one_is_not() {
+        let names = vec!["沈砚".to_string(), "林婉".to_string()];
+        // RV-03: a narrative action right after dialogue is a clear-context
+        // omission, not a defect; the two opening fragments with no subject
+        // context at all are still found.
+        let broken = "低下头去，指甲抠进工牌背面那层黑亮的油渍里。\n低声说，喉咙里干得冒烟。\n“走。”拽了他一把，门外是空的。";
+        let findings = subjectless_narrative_findings(broken, &names);
+        let quotes = findings
+            .iter()
+            .filter_map(|finding| finding["quote"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(quotes.iter().any(|quote| quote.contains("低下头去")));
+        assert!(quotes.iter().any(|quote| quote.contains("低声说")));
+        assert!(!quotes.iter().any(|quote| quote.contains("拽了他一把")));
+
+        // Continuous actions after an explicit subject and dialogue lines with
+        // verb-initial clauses are not defects either.
+        let continuous = "沈砚推开门，走进铺子。\n低下头去，把鞋上的泥蹭掉。\n低声说了句“打烊了”。";
+        assert!(subjectless_narrative_findings(continuous, &names).is_empty());
+        let with_dialogue = "“把东西放下。转身就走。”\n低声说了一句，他把门带上。\n拽了他一把，门外是空的。";
+        assert!(subjectless_narrative_findings(with_dialogue, &names).is_empty());
+        // Without any subject context, a bare action is still reported.
+        let no_context = "屋里没人。\n拽了他一把，门外是空的。";
+        assert_eq!(subjectless_narrative_findings(no_context, &names).len(), 1);
+
+        let named = "沈砚低下头去，指甲抠进工牌背面。\n林婉低声说，喉咙里干得冒烟。\n他知道，看来这事没有完。\n低头看手机的人很多。";
+        assert!(subjectless_narrative_findings(named, &names).is_empty());
+    }
+
+    #[test]
     fn batch47_a_broken_continuity_reply_keeps_its_valid_items() {
         let good = json!({
             "sentence":0,"chapter":1,"priorSentence":0,
@@ -7866,6 +9256,124 @@ mod tests {
     }
 
     #[test]
+    fn repair_text_integrity_keeps_missing_content_visible() {
+        let raw = "“就在那时候动。”那是唯一的窗口期。”\n\n他把门推开，走进雨里。\n\n他把门推开，走进雨里。\n\n他打开表盖，内壁刻着一行小字：";
+        let repaired = repair_text_integrity(raw);
+        assert_eq!(repaired.matches("他把门推开，走进雨里。").count(), 1);
+        assert!(repaired.starts_with("“就在那时候动。”那是唯一的窗口期。"));
+        assert!(repaired.ends_with('：'));
+        assert_eq!(text_integrity_findings(&repaired)[0]["code"], "dangling_opener");
+
+        for unfinished in ["沈砚只说了两个字：“", "他说：“走吧。他转身出门。", "他说：“”"] {
+            assert_eq!(repair_text_integrity(unfinished), unfinished);
+            assert!(!text_integrity_findings(unfinished).is_empty());
+        }
+        let multiline = "“这话别再提。\n我不想再听。”";
+        assert_eq!(repair_text_integrity(multiline), multiline);
+        assert!(text_integrity_findings(multiline).is_empty());
+    }
+
+    #[test]
+    fn audit_c1_counts_subjectless_occurrences_even_with_named_objects() {
+        let names = vec!["林婉".into()];
+        assert_eq!(subjectless_narrative_findings("把林婉拉回屋里。低下头去。门外起了风。低下头去。", &names).len(), 3);
+        assert!(subjectless_narrative_findings("转身的动作牵扯到旧伤。将军走了过来。", &names).is_empty());
+    }
+
+    #[test]
+    fn a_clean_prose_proxy_does_not_verify_character_entrance() {
+        let guidance = json!({"stage":"render","skills":[{"skillId":"S11","title":"人物登场"}]});
+        let audit = audit_skills(&guidance, "石头。");
+        assert_eq!(audit["scope"], "PROSE_PROXY_ONLY");
+        assert_eq!(audit["skills"][0]["status"], "prose_checks_passed");
+        assert_eq!(audit["skills"][0]["methodVerified"], false);
+    }
+
+    #[test]
+    fn audit_c2_counts_complete_sentence_positions_and_all_repeat_groups() {
+        let a = "沈砚把手里那叠沾了雨水的纸塞回抽屉的最底层。";
+        let b = "林婉蹲下身摸了摸木箱边缘被铁针划出来的记号。";
+        assert!(repeated_sentence_span(&format!("他念：{a}风停了。她又念：{a}雨大了。{a}")).is_none());
+        let body = format!("{a}{a}风停了。{b}{b}");
+        assert_eq!(repeated_sentence_counts(&body), BTreeMap::from([(a, 2), (b, 2)]));
+    }
+
+    #[test]
+    fn s2_g6_storyboard_narration_is_flagged_and_mixed_prose_is_not() {
+        let storyboard = (0..22)
+            .map(|index| format!("他走过第{index}块石板。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // RV-03: storyboard stays a rewrite hint (paragraph_style_findings)
+        // and no longer joins the blocking text integrity findings.
+        let findings = paragraph_style_findings(&storyboard);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding["code"] == "storyboard_paragraphs"),
+            "{findings:?}"
+        );
+        assert!(!text_integrity_findings(&storyboard)
+            .iter()
+            .any(|finding| finding["code"] == "storyboard_paragraphs"));
+        let mixed = (0..22)
+            .map(|index| {
+                if index % 2 == 0 {
+                    format!("他走过第{index}块石板，听见巷口传来一声闷响。脚步没停，手已经按在账本上。")
+                } else {
+                    format!("他走过第{index}块石板。")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(paragraph_style_findings(&mixed).is_empty());
+    }
+
+    #[test]
+    fn s2_g7_placeholder_names_are_flagged_in_prose_and_plan() {
+        assert_eq!(placeholder_name_hits("保安甲把门推开。"), vec!["保安甲"]);
+        assert!(placeholder_name_hits("装甲车停在码头。").is_empty());
+        let findings = placeholder_name_findings("保安甲把门推开。\n“王某，你过来。”");
+        assert!(findings
+            .iter()
+            .any(|finding| finding["code"] == "placeholder_name"));
+        for ordinary in [
+            "由于某种原因，他没有回答。",
+            "关于某事，大家都没有再提。",
+            "对于某人来说，这个选择并不轻松。",
+            "他们位于某处废弃的仓库。",
+            "他向某个方向走去。",
+        ] {
+            assert!(
+                placeholder_name_hits(ordinary).is_empty(),
+                "{ordinary} must not be read as a placeholder name"
+            );
+        }
+        assert_eq!(placeholder_name_hits("王某说：“走吧。”"), vec!["王某"]);
+        assert_eq!(placeholder_name_hits("他把信交给李某。"), vec!["李某"]);
+        for placeholder in [
+            "王某突然说：“走吧。”",
+            "王某皱眉。",
+            "王某低声问。",
+            "王某日程排得很满。",
+            "李某时间不够。",
+            "赵某地位很高。",
+            "王某人很好。",
+        ] {
+            assert_eq!(
+                placeholder_name_hits(placeholder),
+                vec![format!("{}某", placeholder.chars().next().unwrap())],
+                "{placeholder} must still be read as a placeholder name"
+            );
+        }
+        let plan = json!({"craft":{"scenes":[{"people":[{"name":"保安甲"}]}],"landmarks":[{"scene":1,"action":"把门推开","newConsequence":"发现里面没人"}]}});
+        let problems = plan_placeholder_name_problems(&plan);
+        assert!(problems.iter().any(|problem| problem.contains("保安甲")));
+        let clean = json!({"craft":{"scenes":[{"people":[{"name":"沈砚"}]}]}});
+        assert!(plan_placeholder_name_problems(&clean).is_empty());
+    }
+
+    #[test]
     fn batch73_a_reveal_sentence_is_not_replaced_wholesale() {
         let body =
             "他打开表盖。蚀刻的数字旁边多了一行小字，笔画新得发亮：\n\n你听见的，是她正在被删除的现在。";
@@ -7924,6 +9432,51 @@ mod tests {
         assert!(!number_time_findings("", &plan, consistent)
             .iter()
             .any(|finding| finding["code"] == "countdown_deadline_mismatch"));
+    }
+
+    #[test]
+    fn natural_countdown_cannot_reuse_last_nights_deadline_after_a_day_turn() {
+        let plan = json!({"craft":{}});
+        let opening = "广播通知：所有修复员须在今晚十二点前上交今日操作日志。";
+        let tail = "广播里的倒计时滴答作响，离十二点还有不到十个小时。";
+        let stale = format!("{opening}深夜两点，沈砚修好照片。第二天中午，他走进食堂。{tail}");
+        let has_mismatch = |text: &str| {
+            number_time_findings("", &plan, text).iter()
+                .any(|finding| finding["code"] == "countdown_deadline_mismatch")
+        };
+        assert!(has_mismatch(&stale));
+        assert!(!has_mismatch(&format!("{opening}当晚十点，沈砚赶到楼下。{tail}")));
+        assert!(!has_mismatch(&format!("{opening}第二天中午，广播宣布新的截止时间：今晚十二点前。{tail}")));
+        assert!(!has_mismatch(&format!("{opening}次日中午，广播说期限改到三天后。{tail}")));
+    }
+
+    #[test]
+    fn midnight_cutoff_is_already_elapsed_in_the_early_morning() {
+        let plan = json!({"craft":{}});
+        let opening = "广播通知：所有修复员须在今晚十二点前上交今日操作日志。";
+        let countdown = "深夜两点，距离截止还有十个小时。";
+        let findings = number_time_findings(
+            "",
+            &plan,
+            &format!("{opening}{countdown}第二天中午，他走进食堂。"),
+        );
+        assert!(findings.iter().any(|finding| {
+            finding["code"] == "countdown_deadline_mismatch" && finding["quote"] == countdown
+        }));
+        for passage in [
+            "当晚十点，距离截止还有两个小时。",
+            "深夜两点，截止已经过去两个小时。",
+            "广播说期限延至中午十二点。深夜两点，距离截止还有十个小时。",
+            "凌晨两点，广播宣布新期限是今晚十二点前。距离截止还有二十二个小时。",
+            "深夜两点，他攥住怀表。距离扫描还有十分钟。",
+        ] {
+            assert!(
+                !number_time_findings("", &plan, &format!("{opening}{passage}"))
+                    .iter()
+                    .any(|finding| finding["code"] == "countdown_deadline_mismatch"),
+                "{passage}"
+            );
+        }
     }
 
     #[test]
@@ -8206,6 +9759,52 @@ mod tests {
     }
 
     #[test]
+    fn rv16_dated_clock_span_must_match_the_stated_duration() {
+        let real = "三年前，六月十七号，早上六点半。姐姐沈清是六月二十号上午十点从印刷厂下夜班后不见的。从六点半到十点，整整七十二个小时。";
+        let findings = hard_fact_findings(real);
+        let mismatch = findings
+            .iter()
+            .find(|finding| finding["code"] == "duration_span_mismatch")
+            .unwrap_or_else(|| panic!("expected duration_span_mismatch: {findings:?}"));
+        assert_eq!(mismatch["severity"], "HIGH");
+        let problem = mismatch["problem"].as_str().unwrap_or_default();
+        assert!(problem.contains("75 小时 30 分钟"), "{problem}");
+        assert!(problem.contains("72 小时"), "{problem}");
+        assert!(mismatch["quote"].as_str().unwrap_or_default().contains("六月十七号"));
+
+        let correct = "三年前，六月十七号，早上六点半。姐姐沈清是六月二十号上午十点从印刷厂下夜班后不见的。从六点半到十点，整整七十五个半小时。";
+        assert_eq!(
+            exact_duration_minutes("从六点半到十点，整整七十二个小时。"),
+            vec![4320]
+        );
+        assert_eq!(
+            exact_duration_minutes("从六点半到十点，整整七十五个半小时。"),
+            vec![4530]
+        );
+        assert!(hard_fact_findings(correct)
+            .iter()
+            .all(|finding| finding["code"] != "duration_span_mismatch"));
+
+        let same_day =
+            "六月十七号早上六点半出发，六月十七号上午十点到达。从六点半到十点，整整三个半小时。";
+        assert!(hard_fact_findings(same_day)
+            .iter()
+            .all(|finding| finding["code"] != "duration_span_mismatch"));
+
+        let no_range_cue =
+            "六月十七号早上六点半他醒来，六月二十号上午十点他回到家。这三天他整整七十二个小时没合眼。";
+        assert!(hard_fact_findings(no_range_cue)
+            .iter()
+            .all(|finding| finding["code"] != "duration_span_mismatch"));
+
+        let approximate = "六月十七号早上六点半出发，六月二十号上午十点到达。从六点半到十点，整整七十多个小时。";
+        assert!(exact_duration_minutes("从六点半到十点，整整七十多个小时。").is_empty());
+        assert!(hard_fact_findings(approximate)
+            .iter()
+            .all(|finding| finding["code"] != "duration_span_mismatch"));
+    }
+
+    #[test]
     fn batch41_the_prose_must_reach_the_planned_scenes_and_change() {
         let plan = json!({"craft":{
             "situationChange":{"after":"林满被彭三的人盯上"},
@@ -8240,7 +9839,7 @@ mod tests {
     #[test]
     fn batch74_a_landmark_action_must_appear_word_for_word() {
         let plan = json!({"craft":{
-            "landmarks":[{"scene":1,"action":"把货单拍在老董面前的秤台上"}],
+            "landmarks":[{"scene":1,"action":"把货单拍在老董面前的秤台上","newConsequence":"老董的调包被当众揭开"}],
             "scenes":[{"events":["林满在码头和老董为少了两箱货争起来"]}],
             "situationChange":{"after":"被彭三的人盯上"},
             "spine":{"change":"调包货单被当众揭开"}
@@ -8338,5 +9937,144 @@ mod tests {
             "kind":"REPEATED_EVENT","reason":"同一动作重演"
         });
         assert!(narrative_continuity_findings(&[issue], &prior, current).is_empty());
+    }
+
+    #[test]
+    fn skills_are_mandatory_and_the_post_render_audit_checks_each_selected_method() {
+        let guidance = guidance("render", &StepSignals::default()).unwrap();
+        assert_eq!(guidance["enforcement"]["mode"], "MANDATORY");
+        assert_eq!(guidance["enforcement"]["selfCheck"], true);
+        assert_eq!(guidance["enforcement"]["runtimeAudit"], true);
+        assert!(guidance["enforcement"]["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|point| point == "voice_rhythm_varied"));
+
+        let jagged = [
+            "他推开了门。",
+            "屋里黑得很。",
+            "桌上压着信。",
+            "信封白得扎眼。",
+            "他拆开看了看。",
+            "里面只有半张。",
+            "字迹潦草得很。",
+            "他凑近灯下看。",
+            "半天没认出字。",
+            "门外忽然有响动。",
+            "脚步声慢慢近了。",
+            "他赶紧把信收好。",
+            "转身去吹灯。",
+            "黑暗一下压下来。",
+            "他背贴着墙站。",
+            "连气都不敢喘。",
+            "门闩轻轻响了一声。",
+            "有人从外头推门。",
+            "门缝里透进一线光。",
+            "影子先探了进来。",
+            "他攥紧了袖口。",
+            "手心全是冷汗。",
+            "那人站在门槛上。",
+            "没说话也没进屋。",
+            "风从后窗灌进来。",
+            "吹得灯芯晃了晃。",
+            "他等着那人开口。",
+            "屋里静得发闷。",
+            "过了好一阵子。",
+            "那人才把门带上。",
+        ]
+        .join("\n");
+        let audit = audit_skills(&guidance, &jagged);
+        assert_eq!(audit["passed"], false);
+        // Every selected skill carries real checkpoints; none is recorded as
+        // a vacuous pass just because it has no bespoke mapping.
+        for skill in audit["skills"].as_array().unwrap() {
+            assert!(
+                !skill["checks"].as_array().unwrap().is_empty(),
+                "skill without checks: {skill}"
+            );
+            assert_ne!(skill["status"], "recorded", "skill was not audited: {skill}");
+        }
+        assert!(audit["failedChecks"].as_u64().unwrap() >= 1);
+        assert!(audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["quote"].as_str().is_some()));
+        assert!(audit["failedCodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "humanity_jagged_short_sentences"));
+        let s32 = audit["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|skill| skill["skillId"] == "S32")
+            .expect("S32 is always selected for render");
+        assert_eq!(s32["status"], "prose_checks_failed");
+        assert_eq!(s32["methodVerified"], false);
+        assert_eq!(s32["checks"][0]["id"], "voice_rhythm_varied");
+        assert_eq!(s32["checks"][0]["passed"], false);
+
+        let spoken = [
+            "老周把算盘往柜台上一推，眼皮都没抬。",
+            "“又来啦？这月的账，你娘还欠着三吊呢。”",
+            "沈砚没接话，手揣在袖子里，攥着那把铜钥匙，攥得指节发白。",
+            "“咋，哑巴了？”老周哼了一声，“你爹在的时候可不这样，嘴碎得很，啥都敢赊。”",
+            "外头雨点砸在瓦上，噼里啪啦的，跟有人拿豆子往下倒似的。",
+            "沈砚憋了半天，才说：“周叔，我爹……是不是留了个匣子在您这儿？”",
+            "老周的手停在半空，抬头看他，眉毛抖了抖。",
+            "“啥匣子？没有。”他嘴上说着没有，脚却悄悄往柜台底下挪了半步。",
+            "沈砚没动。他知道。",
+            "不对——他其实拿不准，可老周这半步，已经替他答了。",
+            "“行吧。”沈砚笑了笑，把钥匙往柜台上一搁，“那我回去问问我娘。”",
+            "老周的脸一下就白了，嘴里嘟囔：“问啥问，你娘晓得个啥……”",
+            "柜台底下“咚”的一声，像是什么东西磕在了木板上。",
+        ]
+        .join("\n");
+        let passed = audit_skills(&guidance, &spoken);
+        assert_eq!(passed["passed"], true, "{passed}");
+        assert_eq!(passed["failedChecks"], 0);
+        assert!(passed["findings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rv03_landmark_delivery_is_not_plan_wording_to_avoid() {
+        let plan = json!({"craft":{
+            "bigTurn":"林满发现货单是彭三的人连夜调包的",
+            "landmarks":[{
+                "scene":1,
+                "action":"把货单拍在老董面前的秤台上",
+                "newConsequence":"老董的调包被当众揭开"
+            }],
+            "scenes":[{"events":["林满在码头和老董为少了两箱货争起来"]}]
+        }});
+        let delivered =
+            "林满把货单拍在老董面前的秤台上。老董的调包被当众揭开，他转身就走。";
+        let findings = rule_findings(&plan, delivered);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding["code"] != "summary_where_scene_needed"),
+            "{findings:?}"
+        );
+        let copied = "林满发现货单是彭三的人连夜调包的，他捏紧了纸。";
+        assert!(rule_findings(&plan, copied)
+            .iter()
+            .any(|finding| finding["code"] == "summary_where_scene_needed"));
+    }
+
+    #[test]
+    fn rv05_containment_needs_new_telling_pairs_for_a_new_consequence() {
+        let prior = "他把铜钥匙插进了锁孔";
+        let with_consequence = "他把铜钥匙插进了锁孔，却发现锁芯早已被人换过";
+        assert!(!same_completed_outcome(prior, with_consequence));
+        assert!(same_completed_outcome(
+            prior,
+            "他把铜钥匙插进了锁孔了"
+        ));
+        assert!(same_completed_outcome(with_consequence, prior));
+        assert!(same_completed_outcome(with_consequence, with_consequence));
     }
 }

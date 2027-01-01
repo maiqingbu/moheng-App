@@ -32,7 +32,8 @@ impl ProductionModelGateway for B01Gateway {
             model: "b01-fixture-model".into(),
             endpoint: "fixture://b01".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn invoke(&self, capability: &str, input: &Value) -> Result<ProductionModelResponse, String> {

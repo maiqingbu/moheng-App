@@ -175,6 +175,7 @@ mod tests {
         ] {
             assert!(contract.commands.contains(command), "missing contract for {command}");
         }
-        assert_eq!(contract.commands.len(), 69);
+        assert!(contract.commands.contains("zhuque_result_record"));
+        assert_eq!(contract.commands.len(), 74);
     }
 }

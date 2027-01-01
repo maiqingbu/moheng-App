@@ -78,7 +78,21 @@ pub fn ranged_body(input: &Value) -> String {
         });
         index += 1;
     }
-    lines.join("\n")
+    // Keep most short paragraphs for the style card, but make every fifth
+    // paragraph carry two sentences so the fixture is not the all-storyboard
+    // shape G6 rejects.
+    let mut grouped = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if index % 5 == 4 && index + 1 < lines.len() {
+            grouped.push(format!("{}{}", lines[index], lines[index + 1]));
+            index += 2;
+        } else {
+            grouped.push(lines[index].clone());
+            index += 1;
+        }
+    }
+    grouped.join("\n")
 }
 
 /// A plan for `chapter` that passes the r2 checks; `vague` makes it fail.
@@ -140,8 +154,8 @@ pub fn craft_plan(input: &Value, chapter: i64, vague: bool) -> Value {
             "closedLoopIds":(1..chapter).map(|prior| format!("L{prior}")).collect::<Vec<_>>(),
             "conflictSignature":{"place":places[(chapter - 1) as usize][0],"people":["林满","老董"],"action":format!("第{chapter}章为第{chapter}笔账争执")},
             "landmarks":[
-                {"scene":1,"action":first_landmark},
-                {"scene":2,"action":second_landmark}],
+                {"scene":1,"action":first_landmark,"newConsequence":format!("第{chapter}章第一场的局面被改变")},
+                {"scene":2,"action":second_landmark,"newConsequence":format!("第{chapter}章第二场的局面被改变")}],
             // Each chapter ends on its own picture (real run round 9: the
             // same object at the end of chapter after chapter is a repeat).
             "endHook":format!("第{chapter}章{}", ["面馆门板上贴了一张新的借据", "码头栈桥下漂来半截船桨", "当铺柜台里多了一只铜秤砣", "祠堂供桌上的香灰被人划开", "渡口石阶上留着湿脚印"][((chapter - 1) % 5) as usize])

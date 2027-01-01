@@ -12,7 +12,8 @@ impl ProductionModelGateway for EntryFixtureGateway {
             model: "fixture-model".into(),
             endpoint: "fixture://provider".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn invoke(

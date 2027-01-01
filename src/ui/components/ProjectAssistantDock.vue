@@ -25,6 +25,8 @@ const sending = ref(false)
 const evidenceOpen = ref(false)
 const presentation = ref<AssistantPresentation | null>(null)
 const productionStep = ref<HomeNextStep | null>(null)
+const runReportSummary = ref<JarvisContext['runReport']>(null)
+let runReportRequestId = 0
 function carryReply(reply: JarvisReply) {
   carryJarvisReply(reply)
 }
@@ -107,8 +109,33 @@ const jarvisContext = computed<JarvisContext>(() => {
     monthlyBudget: store.settings?.monthlyBudget ?? null,
     page: context.value,
     global: props.globalSummary ?? null,
+    runReport: runReportSummary.value,
   })
 })
+watch([projectScope, () => store.currentProjectId], async ([scope, projectId]) => {
+  const requestId = ++runReportRequestId
+  runReportSummary.value = null
+  if (!scope || !projectId || typeof store.queryWorkRunReport !== 'function') return
+  const requestedProjectId = projectId
+  try {
+    const report = await store.queryWorkRunReport()
+    if (requestId !== runReportRequestId || store.currentProjectId !== requestedProjectId || !dockMounted) return
+    const summary = report.summary
+    runReportSummary.value = {
+      calls: summary.calls,
+      failedCalls: summary.failedCalls,
+      actualCostCents: summary.actualCostCents,
+      firstPassRate: summary.firstPassRate,
+      firstPassChapters: summary.firstPassChapters,
+      receiptChapters: summary.receiptChapters,
+      qualityAverage: summary.qualityAverage,
+      humanityAverage: summary.humanityAverage,
+      selfHealActionCount: summary.selfHealActionCount,
+      pendingDecisionCount: summary.pendingDecisionCount,
+      failureClasses: summary.failureClasses,
+    }
+  } catch { /* assistant answers with navigation when the report is unavailable */ }
+}, { immediate: true })
 const jarvisBriefing = computed(() => buildJarvisBriefing(jarvisContext.value))
 // 概览页只带作品进度与费用，不带月预算；进入作品后按需读取一次只读设置，
 // 让 Jarvis 的费用/预算回答与设置页保持一致，读取失败不影响其他信息。

@@ -26,7 +26,8 @@ impl ProductionModelGateway for OffSpecRenderGateway {
             model: "spec-fixture-model".into(),
             endpoint: "fixture://spec".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn invoke(&self, capability: &str, input: &Value) -> Result<ProductionModelResponse, String> {

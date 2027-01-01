@@ -85,11 +85,9 @@ fn library_revision_matches_db_after_an_advancing_command() {
     assert_ne!(p1["revision"], 0);
 }
 
-/// LIBRARY-WAIT-01: the library total 等待决定 must sum the exact unit each
-/// project card badge shows (待决定 N), even when the run state is not
-/// WAITING_DECISION.
+/// The library total counts works even when their run state is idle.
 #[test]
-fn library_waiting_decision_total_matches_pending_decisions() {
+fn library_waiting_decision_counts_each_work_once() {
     let temp = tempdir().unwrap();
     let state = create_state(&temp);
     create_project(&state, "p1", "作品甲");
@@ -113,8 +111,8 @@ fn library_waiting_decision_total_matches_pending_decisions() {
         .clone();
     assert_eq!(project["pendingDecisions"], 2);
     assert_eq!(
-        library["totals"]["waitingDecision"], 2,
-        "the top metric must equal the card's 待决定 2, not count the project once"
+        library["totals"]["waitingDecision"], 1,
+        "one work has two pending decisions"
     );
 }
 

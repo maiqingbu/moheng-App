@@ -118,19 +118,69 @@ impl<'a> Runner<'a> {
         Ok(response)
     }
 
+    /// RV-06: retry limits count consecutive failures/attempts, not the whole
+    /// project history. A committed production action for the chapter resets
+    /// the counter so a later incident starts from zero again.
     fn chapter_attempts(&self, chapter_id: &str) -> u32 {
-        action_count(&self.events, "RETRY_CHAPTER", Some(chapter_id))
-            + action_count(&self.events, "REGENERATE_CHAPTER", Some(chapter_id))
+        let mut attempts = 0_u32;
+        for event in self.events.iter().rev() {
+            if event["target"].as_str() != Some(chapter_id) {
+                continue;
+            }
+            match event["action"].as_str() {
+                Some("RETRY_CHAPTER" | "REGENERATE_CHAPTER") => {
+                    if event["finalStatus"].as_str() == Some("committed") {
+                        break;
+                    }
+                    attempts += 1;
+                }
+                Some("PRODUCE_CHAPTER") if event["finalStatus"].as_str() == Some("committed") => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        attempts
     }
 
     fn failure_count(&self, target: Option<&str>) -> u32 {
-        self.events
-            .iter()
-            .filter(|event| {
-                event["action"].as_str() == Some("FAILURE")
-                    && target.is_none_or(|wanted| event["target"].as_str() == Some(wanted))
-            })
-            .count() as u32
+        let mut failures = 0_u32;
+        for event in self.events.iter().rev() {
+            let event_target = event["target"].as_str();
+            match target {
+                Some(wanted) => {
+                    if event_target != Some(wanted) {
+                        continue;
+                    }
+                    if event["action"].as_str() == Some("FAILURE") {
+                        failures += 1;
+                        continue;
+                    }
+                    if matches!(
+                        event["action"].as_str(),
+                        Some("PRODUCE_CHAPTER" | "RETRY_CHAPTER" | "REGENERATE_CHAPTER")
+                    ) && event["finalStatus"].as_str() == Some("committed")
+                    {
+                        break;
+                    }
+                }
+                None => {
+                    if event_target.is_some() {
+                        continue;
+                    }
+                    if event["action"].as_str() == Some("FAILURE") {
+                        failures += 1;
+                        continue;
+                    }
+                    if event["action"].as_str() != Some("STOP")
+                        && event["finalStatus"].as_str() == Some("committed")
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        failures
     }
 }
 
@@ -208,6 +258,21 @@ fn failure_text(center: &Value) -> String {
         parts.push("QUALITY".into());
     }
     parts.join(" ")
+}
+
+fn reminder_matches_active_chapter(decision: &Value, center: &Value) -> bool {
+    let chapter_id = decision["chapterId"]
+        .as_str()
+        .or_else(|| decision["sourceRef"].as_str());
+    let Some(chapter_id) = chapter_id else {
+        return true;
+    };
+    let active = center["activeChapterId"]
+        .as_str()
+        .or_else(|| center["nextChapter"]["id"].as_str())
+        .or_else(|| center["heldReview"]["chapterId"].as_str())
+        .or_else(|| center["heldDraft"]["chapterId"].as_str());
+    active.is_none_or(|current| current == chapter_id)
 }
 
 fn auto_ack_decision(runner: &mut Runner<'_>, decision: &Value) -> Result<Step, String> {
@@ -764,7 +829,13 @@ fn execute_step(runner: &mut Runner<'_>) -> Result<Step, String> {
         });
     }
     let run_state = project["runState"].as_str().unwrap_or("");
-    if run_state == "PAUSED" || run_state == "CANCELLED" {
+    let block_reason = project["blockReason"].as_str().unwrap_or("");
+    // Legacy rows stored PLAN_STALE as PAUSED; treat it as a system block,
+    // never as an author pause, so AUTO_REPLAN can recompile the plan.
+    let system_plan_block = run_state == "BLOCKED" || block_reason == "PLAN_STALE";
+    let author_stopped = run_state == "CANCELLED"
+        || (run_state == "PAUSED" && !system_plan_block);
+    if author_stopped {
         return Ok(Step::Stopped {
             class: "PAUSED_OR_CANCELLED",
             reason: "作者已暂停或取消当前运行，自动驾驶立即停止。".into(),
@@ -790,7 +861,7 @@ fn execute_step(runner: &mut Runner<'_>) -> Result<Step, String> {
         json!({"projectId": runner.project_id, "status":"pending", "pageSize":100}),
     )?;
     if let Some(decision) = decisions["items"].as_array().and_then(|items| items.first()) {
-        if is_routine_auto_decision(decision) {
+        if is_routine_auto_decision(decision) && reminder_matches_active_chapter(decision, &center) {
             return auto_ack_decision(runner, decision);
         }
         let title = decision["title"].as_str().unwrap_or("待决定事项");

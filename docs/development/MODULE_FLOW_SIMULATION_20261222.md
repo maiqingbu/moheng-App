@@ -192,7 +192,7 @@
   3. 改本章 → `chapter_revision_confirm` → `impact_preflight`/影响清单 → `production_start(revision)`；只影响后面 → `memory_correction_add` 记录为后续写作要求（不改已提交正文，可在设置撤销）；
   4. 额度不足在阅读页直接说明，用「为本章追加额度并重试」继续原修订；写作页显示被修订章额度。
 - **模型/能力**：同 M7 的修订分支（原章纲+既有事实+正文重写，计费）。影响清单是确定性比对，不调用模型；事实变化候选由审计/修订差异生成，作者在待决定确认。
-- **注入上下文**：沿用原章纲（不重新规划）、既有事实/设定/纠正、修订意见 `instruction`、当前正式版本正文、近期章/连续性；`RENDER_CHAPTER_CRAFT` 白名单中 `revisionDraft` 携带修订草稿。未把后续章正文塞入上下文。
+- **注入上下文**：沿用原章纲（不重新规划）、既有事实/设定/纠正、修订意见 `instruction`、当前正式版本正文、近期章/连续性；`RENDER_CHAPTER_CRAFT` 白名单中 `revisionDraft` 携带修订草稿（2026-12-31 LIVE-CH01-10：必换旧句硬校验已实现并在渲染后注入 `revision_old_text_retained`、最终残留则 `B08_REVISION_OLD_TEXT_RETAINED` 拒绝候选/提交；为验证已重新默认发送 `sceneDrafts` 分场旧稿，无法分场回退整段 `previousBody`；验证结果见 `PRODUCTION_RULES.md` LIVE-CH01-10 与报告补充 11）。未把后续章正文塞入上下文。
 - **Skills**：同 M7（v2 stage/signals）；前端已于 P0-04 移除伪技能开关，修订同样按阶段/信号注入。
 - **确定性检查/闸门**：
   - 修订沿用同一质量门、长度、事实、正文完整性、终审；只重写本章并提交新正式版本，旧版本保留；章纲、卷路线、已完结前章不受影响。

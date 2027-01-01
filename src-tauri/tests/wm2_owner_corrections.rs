@@ -24,7 +24,8 @@ impl ProductionModelGateway for SetupGateway {
             model: "wm2-model".into(),
             endpoint: "fixture://wm2".into(),
             timeout_ms: 1_000,
-        })
+                    temperature: None,
+})
     }
 
     fn invoke(&self, capability: &str, _input: &Value) -> Result<ProductionModelResponse, String> {
@@ -204,6 +205,133 @@ fn wm2a_a_similar_character_name_does_not_receive_another_characters_correction(
         render_input["ownerCorrections"],
         json!([{"subject":null,"content":"每场交代人物的行动"}])
     );
+}
+
+#[test]
+fn s2_g2_object_corrections_follow_the_plan_and_revoked_rules_leave_every_input() {
+    let (_temp, state, project_id) = project();
+    let rule = command(
+        &state,
+        &project_id,
+        "wm2:g2-rule",
+        "writing_rule_add",
+        json!({"content":"每章都要写到吃食"}),
+    );
+    let apron = command(
+        &state,
+        &project_id,
+        "wm2:g2-apron",
+        "memory_correction_add",
+        json!({"subject":"围裙","content":"围裙是姑妈补过三次的那条"}),
+    );
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    let chapter_id: String = connection
+        .query_row(
+            "SELECT chapter_id FROM chapters WHERE project_id=?1 ORDER BY chapter_no LIMIT 1",
+            [&project_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let writer =
+        WritingContext::for_chapter(&connection, &project_id, &chapter_id, Some(1), true).unwrap();
+    let mut with_apron = json!({"chapterPlan":{"craft":{"scenes":[{"people":[person("林满")],
+        "events":["林满把围裙叠好放进柜子"]}]}}});
+    writer.extend_render_input(&mut with_apron, &[]);
+    assert_eq!(
+        with_apron["ownerCorrections"],
+        json!([
+            {"subject":null,"content":"每章都要写到吃食"},
+            {"subject":"围裙","content":"围裙是姑妈补过三次的那条"}
+        ])
+    );
+    let mut without_apron = json!({"chapterPlan":{"craft":{"scenes":[{"people":[person("林满")],
+        "events":["林满清点货单"]}]}}});
+    writer.extend_render_input(&mut without_apron, &[]);
+    assert_eq!(
+        without_apron["ownerCorrections"],
+        json!([{"subject":null,"content":"每章都要写到吃食"}])
+    );
+
+    command(
+        &state,
+        &project_id,
+        "wm2:g2-revoke-rule",
+        "memory_correction_revoke",
+        json!({"correctionId":rule["correctionId"]}),
+    );
+    let mut plan_input = json!({});
+    ChapterPlanner::for_chapter(&connection, &project_id, &chapter_id, Some(1), true)
+        .unwrap()
+        .extend_input(&mut plan_input);
+    assert_eq!(
+        plan_input["ownerCorrections"],
+        json!([{"subject":"围裙","content":"围裙是姑妈补过三次的那条"}])
+    );
+    let writer_after_revoke =
+        WritingContext::for_chapter(&connection, &project_id, &chapter_id, Some(1), true).unwrap();
+    let mut after_rule_revoke = json!({"chapterPlan":{"craft":{"scenes":[{"people":[person("林满")],
+        "events":["林满把围裙叠好放进柜子"]}]}}});
+    writer_after_revoke.extend_render_input(&mut after_rule_revoke, &[]);
+    assert_eq!(
+        after_rule_revoke["ownerCorrections"],
+        json!([{"subject":"围裙","content":"围裙是姑妈补过三次的那条"}])
+    );
+    command(
+        &state,
+        &project_id,
+        "wm2:g2-revoke-apron",
+        "memory_correction_revoke",
+        json!({"correctionId":apron["correctionId"]}),
+    );
+    let mut plan_after_all = json!({});
+    ChapterPlanner::for_chapter(&connection, &project_id, &chapter_id, Some(1), true)
+        .unwrap()
+        .extend_input(&mut plan_after_all);
+    assert!(plan_after_all.get("ownerCorrections").is_none());
+    let writer_after_all =
+        WritingContext::for_chapter(&connection, &project_id, &chapter_id, Some(1), true).unwrap();
+    let mut render_after_all = json!({"chapterPlan":{"craft":{"scenes":[{"people":[person("林满")],
+        "events":["林满把围裙叠好放进柜子"]}]}}});
+    writer_after_all.extend_render_input(&mut render_after_all, &[]);
+    assert!(render_after_all.get("ownerCorrections").is_none());
+}
+
+#[test]
+fn s2_g2_near_name_or_single_character_subject_fragments_are_refused() {
+    let (_temp, state, project_id) = project();
+    let connection = state.manager.open(&project_id, "", NOW).unwrap();
+    connection
+        .execute(
+            "INSERT INTO canon_entities(entity_id,project_id,canonical_name,entity_type,created_at,updated_at) \
+             VALUES ('entity:wm2:laodong',?1,'老董','CHARACTER',?2,?2)",
+            libsql_rusqlite::params![project_id, NOW],
+        )
+        .unwrap();
+    for subject in ["老董生", "老", "围"] {
+        let error = ai_novel_production_system_core::commands::execute_command_impl(
+            &state,
+            json!({
+                "type":"memory_correction_add","commandId":format!("wm2:g2:{subject}"),
+                "idempotencyKey":format!("wm2:g2:{subject}:key"),"projectId":project_id,
+                "expectedRevision":state.manager.project_revision(&project_id).unwrap(),
+                "requestedAt":NOW,"payload":{"content":"别再这么写","subject":subject}
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("WM2_CORRECTION_SUBJECT_UNKNOWN"),
+            "subject {subject} should be refused, got: {error}"
+        );
+    }
+    // The exact entity name still resolves.
+    command(
+        &state,
+        &project_id,
+        "wm2:g2-exact",
+        "memory_correction_add",
+        json!({"subject":"老董","content":"老董只称林满为掌柜"}),
+    );
+    assert_eq!(listed(&state, &project_id).len(), 1);
 }
 
 #[test]

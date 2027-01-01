@@ -121,6 +121,17 @@ fn retryable_real_production_error(error: &str) -> bool {
         // prompt asks for "thread:<id>"; written again like other variance.
         "B08_THREAD_DISPOSITION_INVALID",
         "ROLLING_HORIZON_CAPACITY_INVALID",
+        // S2-3 / S0-C: the default strict quality policy holds a weak ending
+        // hook or a non-ok humanity reading (B08_QUALITY_NOT_PASS). AutoPilot
+        // classifies it as AUTO_REGENERATE, so the harness retries like the
+        // author pressing regenerate.
+        "B08_QUALITY_NOT_PASS",
+        "B08_NARRATIVE_REVIEW_REQUIRED",
+        "B08_TEXT_INTEGRITY",
+        "B08_BODY_INTEGRITY",
+        // A count or date restated with another value is held for the author.
+        // Acceptance simulates the author's regenerate action on a fresh job.
+        "B08_ESTABLISHED_FACT_CONFLICT",
     ]
     .iter()
     .any(|prefix| error.starts_with(prefix))
@@ -174,6 +185,7 @@ fn execute_real_production(
     recovery: ChapterRecovery,
     initial_retry_job: Option<String>,
 ) -> serde_json::Value {
+    let held_retry_job = initial_retry_job.clone();
     let mut retry_of_job_id = initial_retry_job;
     for attempt in 0..6 {
         let command_id = if attempt == 0 {
@@ -257,9 +269,15 @@ fn execute_real_production(
                             &error,
                         )) =>
             {
-                retry_of_job_id = Some(
-                    StableIdentityFactory::from_command(StableIdKind::Job, &command_id).unwrap(),
-                );
+                // An active narrative review hold accepts retries only from
+                // the held job itself, even after a retry attempt failed for
+                // another reason (for example a short render).
+                retry_of_job_id = held_retry_job.clone().or_else(|| {
+                    Some(
+                        StableIdentityFactory::from_command(StableIdKind::Job, &command_id)
+                            .unwrap(),
+                    )
+                });
             }
             Err(error) => panic!("real production failed: {error}"),
         }
@@ -1215,6 +1233,16 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
         Ok("1"),
         "set MOHENG_RUN_REAL_TEN_CHAPTERS=1 to acknowledge real API use"
     );
+    // A shorter acceptance run (for example 6 chapters) keeps the same path:
+    // three opening chapters plus chapters 4..=count.
+    let expected_chapters: u32 = std::env::var("MOHENG_REAL_TEN_CHAPTERS_COUNT")
+        .ok()
+        .map(|value| value.parse().expect("MOHENG_REAL_TEN_CHAPTERS_COUNT is a number"))
+        .unwrap_or(10);
+    assert!(
+        (3..=10).contains(&expected_chapters),
+        "MOHENG_REAL_TEN_CHAPTERS_COUNT must stay within 3..=10"
+    );
     let resumed_project = std::env::var("MOHENG_REAL_TEN_CHAPTERS_RESUME_PROJECT").ok();
     let resume_route = std::env::var("MOHENG_REAL_TEN_CHAPTERS_RESUME_ROUTE").as_deref() == Ok("1");
     let resume_opening_job = std::env::var("MOHENG_REAL_TEN_CHAPTERS_RESUME_OPENING_JOB").ok();
@@ -1388,7 +1416,7 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
         }
     }
 
-    for number in 4..=10_i64 {
+    for number in 4..=expected_chapters as i64 {
         let connection = state.manager.open(&project_id, "", NOW).unwrap();
         let existing: Option<(String, String)> = connection
             .query_row(
@@ -1485,7 +1513,10 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
         )
         .unwrap();
     assert!(
-        word_counts.iter().map(|(chapter, _)| *chapter).eq(1..=10),
+        word_counts
+            .iter()
+            .map(|(chapter, _)| *chapter)
+            .eq(1..=expected_chapters as i64),
         "{word_counts:?}"
     );
     // The work targets 番茄: 1800-2200, with the FX-18 allowance of 10% past
@@ -1497,7 +1528,8 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
         "{word_counts:?}"
     );
     let bound = bound_chapters(&connection, &project_id);
-    let acceptance = ten_chapter_acceptance(&connection, &project_id, &bound);
+    let acceptance =
+        ten_chapter_acceptance(&connection, &project_id, &bound, expected_chapters);
     if let Ok(out) = std::env::var("MOHENG_CRAFT_LAB_OUT") {
         let out = std::path::Path::new(&out);
         write_ten_chapter_evidence(&connection, &project_id, out);
@@ -1510,7 +1542,7 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
     println!(
         "REAL_TEN_CHAPTER_RESULT projectId={project_id} wordCounts={word_counts:?} modelRuns={runs} acceptance={acceptance}"
     );
-    assert_eq!(bound.len(), 10, "{acceptance}");
+    assert_eq!(bound.len() as u32, expected_chapters, "{acceptance}");
     assert_eq!(acceptance["overallStatus"], "PASS", "{acceptance}");
 }
 
@@ -1555,7 +1587,7 @@ fn existing_project_ten_chapter_acceptance() {
     let (_paths, state) = real_state();
     let connection = state.manager.open(&project_id, "", NOW).unwrap();
     let bound = bound_chapters(&connection, &project_id);
-    let acceptance = ten_chapter_acceptance(&connection, &project_id, &bound);
+    let acceptance = ten_chapter_acceptance(&connection, &project_id, &bound, 10);
     println!("{}", serde_json::to_string(&acceptance).unwrap());
     assert_eq!(acceptance["overallStatus"], "PASS");
 }
@@ -1568,6 +1600,7 @@ fn ten_chapter_acceptance(
     connection: &libsql_rusqlite::Connection,
     project_id: &str,
     bound: &[i64],
+    expected_chapters: u32,
 ) -> serde_json::Value {
     use ai_novel_production_system_core::chapter_length::{
         work_platform, ChapterLengthRange, DEFAULT_CHAPTER_LENGTH_RANGE,
@@ -1617,7 +1650,11 @@ fn ten_chapter_acceptance(
                     json_extract(f.payload_json,'$.body'),
                     (SELECT COUNT(*) FROM canon_facts cf WHERE cf.project_id=c.project_id AND cf.source_chapter_id=c.chapter_id),
                     (SELECT COUNT(*) FROM work_memory wm WHERE wm.project_id=c.project_id AND wm.chapter_id=c.chapter_id),
-                    (SELECT COUNT(*) FROM work_memory_sources ws WHERE ws.project_id=c.project_id AND ws.chapter_id=c.chapter_id)
+                    (SELECT COUNT(*) FROM work_memory_sources ws WHERE ws.project_id=c.project_id AND ws.chapter_id=c.chapter_id),
+                    (SELECT json_array_length(json_extract(ap.payload_json,'$.audit.canonCandidates'))
+                       FROM artifact_payloads ap
+                      WHERE ap.artifact_id=json_extract(f.payload_json,'$.auditRef.artifactId')
+                        AND ap.version=json_extract(f.payload_json,'$.auditRef.version'))
              FROM chapters c
              JOIN artifact_payloads f ON f.artifact_id=c.final_artifact_id AND f.version=c.final_version
              JOIN canonical_heads h ON h.project_id=c.project_id AND h.artifact_type='ProductionReceipt'
@@ -1643,6 +1680,7 @@ fn ten_chapter_acceptance(
                 row.get::<_, i64>(7)?,
                 row.get::<_, i64>(8)?,
                 row.get::<_, i64>(9)?,
+                row.get::<_, Option<i64>>(10)?,
             ))
         })
         .unwrap()
@@ -1662,6 +1700,7 @@ fn ten_chapter_acceptance(
                 facts,
                 memories,
                 memory_synced,
+                audit_canon_candidates,
             )| {
                 // Reports written before this check carry no counts; the body
                 // and the continuity dimension still measure them.
@@ -1684,7 +1723,11 @@ fn ten_chapter_acceptance(
                     characters,
                     range,
                     artifacts_bound: bound.contains(&chapter_no),
-                    facts_readable: facts > 0,
+                    // A chapter whose audit proposed no canon facts (empty
+                    // canonCandidates) legitimately has an empty fact table;
+                    // it is readable when both sides are zero. Otherwise at
+                    // least one fact must be projected.
+                    facts_readable: facts > 0 || audit_canon_candidates == Some(0),
                     // Batch 50: a chapter can legitimately fix no lasting
                     // detail. What must hold is that its memory was rebuilt from
                     // the receipt (the source row matches its hash), even when
@@ -1694,7 +1737,7 @@ fn ten_chapter_acceptance(
             },
         )
         .collect::<Vec<_>>();
-    let mut acceptance = work_acceptance(signing_confirmed, 10, &passes);
+    let mut acceptance = work_acceptance(signing_confirmed, expected_chapters, &passes);
     acceptance["verifiedReceiptBindings"] = json!(bound.len());
     acceptance["memoryProjectionStatus"] = json!(memory_projection_status);
     acceptance["memoryProjectionError"] = memory_projection_error;

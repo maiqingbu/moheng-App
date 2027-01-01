@@ -245,7 +245,17 @@ pub fn normalize_chapter_plan_model_output(
                             .or_else(|| scene.as_f64().map(|number| number.round() as i64))
                     })?;
                     let action = item.get("action").and_then(Value::as_str)?.trim();
-                    (scene >= 1 && !action.is_empty()).then(|| json!({"scene":scene,"action":action}))
+                    let new_consequence = item
+                        .get("newConsequence")
+                        .and_then(Value::as_str)?
+                        .trim();
+                    (scene >= 1 && !action.is_empty() && !new_consequence.is_empty()).then(|| {
+                        json!({
+                            "scene":scene,
+                            "action":action,
+                            "newConsequence":new_consequence
+                        })
+                    })
                 })
                 .collect::<Vec<_>>();
             craft.insert("landmarks".into(), Value::Array(cleaned));
@@ -2682,14 +2692,15 @@ pub fn validate_reservation_actions_with_volume_numbers(
                 .map(|id| (id, item))
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-    for reference in plan
+    let declared_reservations = plan
         .get("reservationRefs")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-    {
-        if !reservation_map.contains_key(reference) {
+        .collect::<std::collections::BTreeSet<_>>();
+    for reference in &declared_reservations {
+        if !reservation_map.contains_key(*reference) {
             return Err("FUTURE_RESERVATION_VIOLATION".into());
         }
     }
@@ -2709,6 +2720,9 @@ pub fn validate_reservation_actions_with_volume_numbers(
             .and_then(Value::as_str)
             .or_else(|| intent.get("reservationId").and_then(Value::as_str));
         let Some(reference) = reference else { continue };
+        if !declared_reservations.contains(reference) {
+            return Err("FUTURE_RESERVATION_VIOLATION".into());
+        }
         let Some(reservation) = reservation_map.get(reference) else {
             return Err("FUTURE_RESERVATION_VIOLATION".into());
         };
@@ -3579,6 +3593,119 @@ pub fn preflight_chapter_plan_owner(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// RV-11: keep the planner's chosen task/reservation scope and reject choices
+/// outside the hard scope. Only when the planner omitted a field (or the model
+/// left it out before normalization) does the hard scope fill that field.
+pub(crate) fn bind_planner_scope_choices(
+    plan: &mut Value,
+    hard_scope: &Value,
+    fallback_tasks: bool,
+    fallback_reservations: bool,
+) -> Result<(), String> {
+    let bind = |key: &str,
+                scope_key: &str,
+                error_code: &str,
+                fallback: bool|
+     -> Result<Value, String> {
+        if fallback {
+            return Ok(hard_scope[scope_key].clone());
+        }
+        let Some(items) = plan.get(key).and_then(Value::as_array) else {
+            return Ok(hard_scope[scope_key].clone());
+        };
+        let allowed = hard_scope[scope_key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        for item in items {
+            let reference = item
+                .as_str()
+                .ok_or_else(|| format!("{error_code}:{key}"))?;
+            if !allowed.contains(reference) {
+                return Err(format!("{error_code}:{reference}"));
+            }
+        }
+        Ok(Value::Array(items.clone()))
+    };
+    let active_tasks = bind(
+        "activeTaskRefs",
+        "taskRefs",
+        "B08_TASK_SCOPE_VIOLATION",
+        fallback_tasks,
+    )?;
+    let reservation_refs = bind(
+        "reservationRefs",
+        "reservationRefs",
+        "FUTURE_RESERVATION_VIOLATION",
+        fallback_reservations,
+    )?;
+    plan["activeTaskRefs"] = active_tasks;
+    plan["entityRefs"] = hard_scope["entityRefs"].clone();
+    plan["reservationRefs"] = reservation_refs;
+    plan["hardScope"] = hard_scope.clone();
+    Ok(())
+}
+
+/// RV-11: deterministic submission-side reservation check. It reloads the
+/// BookPlan/VolumeIntent reservation authority and the chapter plan's declared
+/// reservationRefs, so a scene action cannot reference an undeclared or
+/// out-of-volume reservation even if the authoring side skipped validation.
+pub fn validate_chapter_reservation_authority(
+    connection: &Connection,
+    project_id: &str,
+    chapter_id: &str,
+    plan: &Value,
+) -> Result<(), String> {
+    let volume_id = crate::repositories::narrative::NarrativeRepository::chapter_volume_id(
+        connection, project_id, chapter_id,
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "CHAPTER_NOT_FOUND".to_string())?;
+    let current_volume_no = crate::repositories::narrative::NarrativeRepository::volume_number(
+        connection, project_id, &volume_id,
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "VOLUME_NOT_FOUND".to_string())?;
+    let reservations = [
+        crate::repositories::narrative::NarrativeRepository::latest_artifact_payload(
+            connection, project_id, "BookPlan",
+        )
+        .map_err(|error| error.to_string())?,
+        crate::repositories::narrative::NarrativeRepository::artifact_payload(
+            connection,
+            project_id,
+            "VolumeIntent",
+            &volume_id,
+        )
+        .map_err(|error| error.to_string())?,
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|payload| {
+        payload
+            .get("futureReservations")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    })
+    .collect::<Vec<_>>();
+    let reservation_volume_numbers =
+        crate::repositories::narrative::NarrativeRepository::future_reservation_volume_numbers(
+            connection,
+            project_id,
+            &reservations,
+        )
+        .map_err(|error| error.to_string())?;
+    validate_reservation_actions_with_volume_numbers(
+        plan,
+        &reservations,
+        current_volume_no,
+        &reservation_volume_numbers,
+    )
+}
+
 pub fn recompile_chapter_plan_owner(
     connection: &Connection,
     project_id: &str,
@@ -3723,10 +3850,12 @@ pub fn recompile_chapter_plan_owner_with_decisions(
     };
     let mut bound_plan = plan.clone();
     let hard_scope = crate::narrative::context_hard_scope(&context);
-    bound_plan["activeTaskRefs"] = hard_scope["taskRefs"].clone();
-    bound_plan["entityRefs"] = hard_scope["entityRefs"].clone();
-    bound_plan["reservationRefs"] = hard_scope["reservationRefs"].clone();
-    bound_plan["hardScope"] = hard_scope;
+    bind_planner_scope_choices(
+        &mut bound_plan,
+        &hard_scope,
+        plan.get("activeTaskRefs").and_then(Value::as_array).is_none(),
+        plan.get("reservationRefs").and_then(Value::as_array).is_none(),
+    )?;
     validate_current_chapter_plan(
         &bound_plan,
         chapter_id,
@@ -4269,9 +4398,9 @@ mod tests {
     fn batch74_landmarks_are_kept_and_cleaned() {
         let mut plan = craft_chapter_plan("门禁记录少了一页");
         plan["craft"]["landmarks"] = json!([
-            {"scene":1.0,"action":" 把登记本翻到最后一页 "},
-            {"scene":2,"action":"   "},
-            {"scene":3,"action":"把断掉的封条收进口袋","extra":"drop"}
+            {"scene":1.0,"action":" 把登记本翻到最后一页 ","newConsequence":" 发现缺页的记录指向夜班 "},
+            {"scene":2,"action":"   ","newConsequence":"不该保留"},
+            {"scene":3,"action":"把断掉的封条收进口袋","newConsequence":"确认有人夜里进过档案室","extra":"drop"}
         ]);
         let normalized = normalize_chapter_plan_model_output(
             plan,
@@ -4286,8 +4415,8 @@ mod tests {
         assert_eq!(
             normalized["craft"]["landmarks"],
             json!([
-                {"scene":1,"action":"把登记本翻到最后一页"},
-                {"scene":3,"action":"把断掉的封条收进口袋"}
+                {"scene":1,"action":"把登记本翻到最后一页","newConsequence":"发现缺页的记录指向夜班"},
+                {"scene":3,"action":"把断掉的封条收进口袋","newConsequence":"确认有人夜里进过档案室"}
             ])
         );
         assert!(validate_chapter_plan(&normalized).is_ok());
@@ -4479,6 +4608,71 @@ mod tests {
             ),
             Err("FUTURE_RESERVATION_VIOLATION".into())
         );
+    }
+
+    #[test]
+    fn rv11_binder_keeps_the_planner_scope_and_rejects_out_of_scope_choices() {
+        let hard_scope = json!({
+            "taskRefs":["task:prerequisite","task:actual"],
+            "reservationRefs":["reservation:future:id"],
+            "entityRefs":["entity:actual:linzhou"]
+        });
+        let mut plan = json!({
+            "activeTaskRefs":["task:actual"],
+            "reservationRefs":[]
+        });
+        bind_planner_scope_choices(&mut plan, &hard_scope, false, false).unwrap();
+        assert_eq!(plan["activeTaskRefs"], json!(["task:actual"]));
+        assert_eq!(plan["reservationRefs"], json!([]));
+        assert_eq!(plan["entityRefs"], hard_scope["entityRefs"]);
+        let mut plan = json!({"activeTaskRefs":["task:future"],"reservationRefs":[]});
+        assert_eq!(
+            bind_planner_scope_choices(&mut plan, &hard_scope, false, false),
+            Err("B08_TASK_SCOPE_VIOLATION:task:future".into())
+        );
+        let mut plan = json!({"activeTaskRefs":[],"reservationRefs":["reservation:future:other"]});
+        assert_eq!(
+            bind_planner_scope_choices(&mut plan, &hard_scope, false, false),
+            Err("FUTURE_RESERVATION_VIOLATION:reservation:future:other".into())
+        );
+        // Only an omitted field falls back to the full hard scope.
+        let mut plan = json!({});
+        bind_planner_scope_choices(&mut plan, &hard_scope, true, true).unwrap();
+        assert_eq!(plan["activeTaskRefs"], json!(["task:prerequisite","task:actual"]));
+        assert_eq!(plan["reservationRefs"], json!(["reservation:future:id"]));
+    }
+
+    #[test]
+    fn rv11_scene_reservation_must_be_declared_in_the_plan() {
+        let mut plan = chapter_plan();
+        plan["reservationRefs"] = json!([]);
+        plan["sceneExecution"] = json!([{
+            "action":"REVEAL",
+            "reservationRef":"reservation:future:id"
+        }]);
+        let reservations = [json!({
+            "reservationId":"reservation:future:id",
+            "mayForeshadow":true,
+            "mayReveal":true
+        })];
+        assert_eq!(
+            validate_reservation_actions_with_volume_numbers(
+                &plan,
+                &reservations,
+                1,
+                &BTreeMap::new(),
+            ),
+            Err("FUTURE_RESERVATION_VIOLATION".into())
+        );
+        // Declaring it in reservationRefs makes the same scene action pass.
+        plan["reservationRefs"] = json!(["reservation:future:id"]);
+        assert!(validate_reservation_actions_with_volume_numbers(
+            &plan,
+            &reservations,
+            1,
+            &BTreeMap::new(),
+        )
+        .is_ok());
     }
 
     #[test]

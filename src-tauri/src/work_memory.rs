@@ -403,8 +403,7 @@ pub fn recall(memories: &[Memory], query: &RecallQuery<'_>, limit: usize) -> Vec
 /// WM-G5 (WORK_MEMORY_DESIGN §3.5): `recall` bounded by what the chapter's
 /// context can take, in characters of subject and detail, not only by a
 /// count; what does not fit is counted in `omitted` instead of silently
-/// dropped. The first detail always comes in, so a single long one is not
-/// lost to its own length.
+/// dropped. A long detail can be skipped while shorter ones still fit.
 pub fn recall_within(
     memories: &[Memory],
     query: &RecallQuery<'_>,
@@ -507,7 +506,7 @@ pub fn recall_within(
             continue;
         }
         let size = memory.subject.chars().count() + memory.detail.chars().count();
-        if !selected.is_empty() && used + size > max_chars {
+        if size > max_chars.saturating_sub(used) {
             omitted += 1;
             continue;
         }
@@ -615,10 +614,10 @@ mod tests {
         assert_eq!(bounded.items.len(), 1);
         assert_eq!(bounded.items[0]["chapter"], 8);
         assert_eq!(bounded.omitted, 3);
-        // A budget too small even for one detail still keeps that one.
+        // Even the first detail must fit. All four are counted as omitted.
         let tight = recall_within(&memories, &query, 40, 1);
-        assert_eq!(tight.items.len(), 1);
-        assert_eq!(tight.omitted, 3);
+        assert!(tight.items.is_empty());
+        assert_eq!(tight.omitted, 4);
     }
 
     #[test]

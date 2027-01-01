@@ -103,6 +103,23 @@ function thinkingSettings(){
   }
   return saved
 }
+// RV-10: optional quality mode (off by default). It only changes the writing
+// and rewrite step and can fall back to the default model within its budget.
+const qualityMode=reactive({enabled:false,modelId:'',temperature:'' as number|'',chapterCostLimitCents:'' as number|'',fallbackToDefault:true})
+function loadQualityMode(saved?:SettingsProjection['qualityMode']){
+  qualityMode.enabled=saved?.enabled ?? false
+  qualityMode.modelId=saved?.modelId ?? ''
+  qualityMode.temperature=saved?.temperature ?? ''
+  qualityMode.chapterCostLimitCents=saved?.chapterCostLimitCents ?? ''
+  qualityMode.fallbackToDefault=saved?.fallbackToDefault ?? true
+}
+function qualityModeSettings(){
+  const saved:NonNullable<SettingsProjection['qualityMode']>={enabled:qualityMode.enabled,fallbackToDefault:qualityMode.fallbackToDefault}
+  if(qualityMode.modelId.trim()) saved.modelId=qualityMode.modelId.trim()
+  if(qualityMode.temperature!=='' && Number.isFinite(Number(qualityMode.temperature))) saved.temperature=Number(qualityMode.temperature)
+  if(qualityMode.chapterCostLimitCents!=='' && Number.isFinite(Number(qualityMode.chapterCostLimitCents))) saved.chapterCostLimitCents=Math.max(0,Math.round(Number(qualityMode.chapterCostLimitCents)))
+  return saved
+}
 
 // WM-2a: the owner's writing rules for this work and the reminders kept as corrections.
 const corrections=ref<OwnerCorrection[]>([])
@@ -135,6 +152,7 @@ watchEffect(()=>{
     presetId.value=presetForEndpoint(source.endpoint).id
     loadThinking(source.thinking)
     if(!isProjectSettings.value) {
+      loadQualityMode(source.qualityMode)
       pricingEntries.value=source.modelPricing?.entries.map(entry=>({...entry})) ?? []
       pricingVersion.value=source.modelPricing?.version ?? 0
     }
@@ -150,12 +168,13 @@ const pricingHistory=computed(()=>libraryStore.globalSettings?.modelPricing?.his
 
 function providerSettings(){
   const model=form.model.trim()
-  return {...form,model,modelId:model,renderModelId:(form.renderModelId ?? '').trim(),auditModelId:(form.auditModelId ?? '').trim(),thinking:thinkingSettings(),enabled:Boolean(form.endpoint.trim()),...(apiKey.value ? {apiKey:apiKey.value} : {})}
+  const {qualityMode:_projectQualityMode,...base}=form
+  return {...base,model,modelId:model,renderModelId:(form.renderModelId ?? '').trim(),auditModelId:(form.auditModelId ?? '').trim(),thinking:thinkingSettings(),...(isProjectSettings.value ? {} : {qualityMode:qualityModeSettings()}),enabled:Boolean(form.endpoint.trim()),...(apiKey.value ? {apiKey:apiKey.value} : {})}
 }
 async function save(){
   const settings=providerSettings()
   if(isProjectSettings.value) await projectStore.runCommand('settings-save',{type:'settings_save',payload:{settings}})
-  else { await libraryStore.runCommand('global-settings-save',{type:'global_settings_save',payload:{settings}}); libraryStore.globalSettings={...form,model:settings.model,modelId:settings.modelId,thinking:settings.thinking,enabled:settings.enabled} }
+  else { await libraryStore.runCommand('global-settings-save',{type:'global_settings_save',payload:{settings}}); libraryStore.globalSettings={...form,model:settings.model,modelId:settings.modelId,thinking:settings.thinking,qualityMode:settings.qualityMode,enabled:settings.enabled} }
   apiKey.value=''
 }
 function addPricingEntry(){
@@ -243,6 +262,16 @@ function resetForm(){ const source=isProjectSettings.value ? projectStore.settin
               <select v-model="thinking[item.step].effort" class="select" :disabled="thinking[item.step].mode!=='on'"><option value="">强度：服务商默认</option><option value="high">强度：较高</option><option value="max">强度：最高</option></select>
               <span class="help">开启思考会更慢、花费更高；部分服务商开启后不再保证稳定的输出格式。</span>
             </label>
+          </div>
+          <div v-if="!isProjectSettings" class="setting-grid" data-quality-mode style="margin-top:10px">
+            <label class="field" style="grid-column:1/-1"><span class="field-label">质量模式（可选，默认关闭）</span>
+              <select v-model="qualityMode.enabled" class="select"><option :value="false">关闭（保持成本优先）</option><option :value="true">开启（写正文/改写使用下列设置）</option></select>
+              <span class="help">开启后只影响写章节正文与改写；规划、审核仍按上面的模型设置。使用前请先填写所选模型的价格。</span>
+            </label>
+            <label class="field"><span class="field-label">质量模式写正文/改写模型（可选）</span><input v-model="qualityMode.modelId" class="input" list="provider-models" :disabled="!qualityMode.enabled" /><span class="help">留空则沿用上面的写正文模型。</span></label>
+            <label class="field"><span class="field-label">质量模式温度（可选，0–1.5）</span><input v-model.number="qualityMode.temperature" type="number" min="0" max="1.5" step="0.05" class="input" :disabled="!qualityMode.enabled" /></label>
+            <label class="field"><span class="field-label">单章质量模式费用上限（分，留空不设）</span><input v-model.number="qualityMode.chapterCostLimitCents" type="number" min="0" step="1" class="input" :disabled="!qualityMode.enabled" /><span class="help">本章实际费用达到此上限后，后续正文/改写自动回退默认模型。</span></label>
+            <label class="field"><span class="field-label">质量模型失败时回退默认模型</span><select v-model="qualityMode.fallbackToDefault" class="select" :disabled="!qualityMode.enabled"><option :value="true">回退默认模型（推荐）</option><option :value="false">不回退，直接报错</option></select><span class="help">仅对写正文/改写的服务失败回退；不会掩盖审核或规划错误。</span></label>
           </div>
           <div class="actions" style="margin-top:14px"><button class="btn" @click="test">测试模型连接</button></div><CommandFeedback :state="testState" />
         </section>

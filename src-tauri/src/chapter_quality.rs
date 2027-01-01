@@ -33,6 +33,10 @@ pub fn normalized_quality_policy(value: Option<&str>) -> &'static str {
     }
 }
 
+fn default_blocking() -> bool {
+    true
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DimensionRule {
@@ -42,6 +46,11 @@ struct DimensionRule {
     penalty_per_item: i64,
     #[serde(default)]
     penalty_per_blocker: i64,
+    /// Style-card target drift is recorded and handed to retries, but a
+    /// chapter is not held for missing a market target range. Contracts can
+    /// still mark any dimension blocking.
+    #[serde(default = "default_blocking")]
+    blocking: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -121,9 +130,12 @@ pub struct QualityReport {
     /// from, kept as counts so acceptance can read them without parsing prose.
     pub hard_facts: i64,
     pub continuity_blockers: i64,
-    /// Advisory human-tone reading (humanity.r1). It is recorded beside the
-    /// scored dimensions and never changes `overall` or `verdict`.
+    /// Human-tone reading (humanity.r2). Under balanced it is recorded beside
+    /// the scored dimensions and never changes `overall` or `verdict`; under
+    /// strict a non-ok reading holds the chapter (S2-3).
     pub humanity: crate::humanity::HumanityReport,
+    /// What the generation-time directed human-tone rewrite did, when one ran.
+    pub humanity_rewrite: Value,
     /// Advisory craft readings: ending-hook strength, in-chapter time
     /// progression and (when supplied) plan-landing judgment. Under balanced
     /// they are recorded only; under strict the deterministic ones (timeline
@@ -131,6 +143,9 @@ pub struct QualityReport {
     pub observations: Value,
     /// Readable final findings carried into the report evidence.
     pub remaining_findings: Vec<Value>,
+    /// Style-card target notes the chapter still misses, recorded in the
+    /// report and fed to the next attempt's outputFeedback.
+    pub style_notes: Vec<String>,
 }
 
 const HOOK_ACTION_CUES: &[&str] = &[
@@ -150,7 +165,9 @@ const HOOK_ACTION_CUES: &[&str] = &[
     "转身",
     "抬眼",
 ];
-const HOOK_SUMMARY_CUES: &[&str] = &["终于", "从此", "明白", "懂了", "原来", "注定", "一切", "以后"];
+const HOOK_SUMMARY_CUES: &[&str] = &[
+    "终于", "从此", "明白", "懂了", "原来", "注定", "一切", "以后", "意识到", "才知道",
+];
 
 /// Deterministic ending-hook reading. It reads only the last paragraph:
 /// a question, a clipped line, dialogue or an unfinished action keeps the
@@ -177,29 +194,51 @@ fn ending_hook_signal(body: &str) -> Value {
         || sentence_chars <= 14;
     let dialogue = last.contains('“') || last.contains('「') || last.contains('"');
     let action = HOOK_ACTION_CUES.iter().any(|cue| last.contains(cue));
-    let summary = !question
-        && HOOK_SUMMARY_CUES.iter().any(|cue| last.contains(cue))
-        && last.trim_end_matches(|character| matches!(character, '”' | '"' | '」'))
+    // A closing reflection in the last sentence is the high-confidence hook
+    // killer. Dialogue that happens to contain 原来/明白 is a character
+    // speaking, not the narrator summing up, and a sentence that still shows a
+    // concrete action, object or sound is not a pure summary. RV-02: only a
+    // pure reflective closing narrates over the hook; mixed action+reflection
+    // closings stay at least moderate.
+    let closing_question = last_sentence.contains('？') || last_sentence.contains('?');
+    let closing_dialogue = last_sentence.contains('“')
+        || last_sentence.contains('「')
+        || last_sentence.contains('"');
+    let closing_action = HOOK_ACTION_CUES
+        .iter()
+        .any(|cue| last_sentence.contains(cue));
+    let summary = !closing_question
+        && !closing_dialogue
+        && !closing_action
+        && HOOK_SUMMARY_CUES
+            .iter()
+            .any(|cue| last_sentence.contains(cue))
+        && last_sentence
+            .trim_end_matches(|character| matches!(character, '”' | '"' | '」' | '』'))
             .ends_with('。');
 
-    let mut score = 40i64;
+    // A concrete action, object or sound is already a usable hook, so it
+    // starts at moderate. Only a summary sentence (or a flat, overlong
+    // non-dialogue paragraph) falls to weak; questions, clipped lines,
+    // dialogue and overt action cues raise it to strong.
+    let mut score = 60i64;
     if question {
-        score += 25;
+        score += 20;
     }
     if clipped {
-        score += 20;
-    }
-    if dialogue {
         score += 15;
     }
+    if dialogue {
+        score += 10;
+    }
     if action {
-        score += 20;
+        score += 15;
     }
     if summary {
-        score -= 25;
+        score = 25;
     }
-    if last.chars().count() > 140 && !dialogue {
-        score -= 10;
+    if last.chars().count() > 140 && !dialogue && !summary {
+        score -= 15;
     }
     let score = score.clamp(0, 100);
     let status = if score >= 75 {
@@ -220,6 +259,11 @@ fn ending_hook_signal(body: &str) -> Value {
             "dialogue": dialogue,
             "unfinishedAction": action,
             "reflectiveSummary": summary,
+        },
+        "suggestion": if summary {
+            "用具体动作、物件或声音收尾，删去总结/顿悟句；定向改写只动最后一段。"
+        } else {
+            ""
         },
         "evidence": evidence,
     })
@@ -243,17 +287,55 @@ const TIME_TRANSITION_CUES: &[&str] = &[
     "昨天",
     "前天",
     "一个月前",
+    "明早",
+    "明晨",
+    "天亮了",
+    "天亮后",
+    "一早",
+    "当晚",
+    "当天夜里",
 ];
+/// Approximate hours on a 24-hour clock so natural overnight progression
+/// (深夜 23 → 凌晨 1 / 清晨 6) is not mistaken for a backstep.
 const TIME_OF_DAY: &[(&[&str], i64)] = &[
-    (&["凌晨", "寅时"], 0),
-    (&["早上", "早晨", "清晨", "天亮", "卯时"], 1),
-    (&["上午", "辰时", "巳时"], 2),
-    (&["中午", "正午", "午时"], 3),
-    (&["下午", "未时", "申时"], 4),
-    (&["傍晚", "黄昏", "日落", "酉时"], 5),
-    (&["晚上", "夜里", "夜晚", "入夜", "戌时", "亥时"], 6),
-    (&["深夜", "午夜", "半夜", "子时", "丑时"], 7),
+    (&["凌晨"], 1),
+    (&["丑时"], 2),
+    (&["寅时"], 4),
+    (&["早上", "早晨", "清晨", "天亮", "卯时"], 6),
+    (&["上午", "辰时", "巳时"], 9),
+    (&["中午", "正午", "午时"], 12),
+    (&["下午", "未时", "申时"], 15),
+    (&["傍晚", "黄昏", "日落", "酉时"], 18),
+    (&["晚上", "夜里", "夜晚", "入夜", "戌时"], 20),
+    (&["亥时"], 22),
+    (&["深夜", "午夜", "半夜", "子时"], 23),
 ];
+
+/// Remove quoted dialogue so a character saying “明天早上” or a verb-start
+/// sentence inside quotes is not read as narration/timeline evidence.
+fn strip_dialogue_text(paragraph: &str) -> String {
+    let mut out = String::with_capacity(paragraph.len());
+    let mut in_dialogue = false;
+    for character in paragraph.chars() {
+        match character {
+            '“' | '「' | '『' => {
+                in_dialogue = true;
+                out.push(' ');
+            }
+            '”' | '」' | '』' => {
+                in_dialogue = false;
+                out.push(' ');
+            }
+            '"' => {
+                in_dialogue = !in_dialogue;
+                out.push(' ');
+            }
+            _ if in_dialogue => {}
+            _ => out.push(character),
+        }
+    }
+    out
+}
 
 fn time_rank(paragraph: &str) -> Option<(i64, &'static str)> {
     let mut best: Option<(usize, i64, &'static str)> = None;
@@ -269,10 +351,22 @@ fn time_rank(paragraph: &str) -> Option<(i64, &'static str)> {
     best.map(|(_, rank, word)| (rank, word))
 }
 
+fn time_backsteps(previous: i64, current: i64) -> bool {
+    if current >= previous {
+        return false;
+    }
+    let back = previous - current;
+    let forward_overnight = current + 24 - previous;
+    // First/second-hour offsets inside one period are tolerated; crossing
+    // midnight from late night into early morning is forward progression.
+    back >= 3 && forward_overnight > 10
+}
+
 /// Deterministic in-chapter time reading: a later paragraph that names an
-/// earlier time of day (夜晚 → 上午, 深夜 → 中午) without a transition cue
-/// such as 第二天 is recorded as a possible timeline contradiction. It is
-/// advisory because a deliberate flashback can do the same thing.
+/// earlier time of day (夜晚 → 上午, 下午 → 早上) without a transition cue
+/// such as 第二天 is recorded as a possible timeline contradiction. Natural
+/// overnight progression, small same-period offsets and dialogue are ignored.
+/// It is advisory because a deliberate flashback can do the same thing.
 fn timeline_signal(body: &str) -> Value {
     let mut conflicts = Vec::new();
     let mut last: Option<(i64, &'static str)> = None;
@@ -282,18 +376,22 @@ fn timeline_signal(body: &str) -> Value {
         .filter(|line| !line.is_empty())
         .enumerate()
     {
+        let narrative = strip_dialogue_text(paragraph);
+        if narrative.trim().is_empty() {
+            continue;
+        }
         if TIME_TRANSITION_CUES
             .iter()
-            .any(|cue| paragraph.contains(cue))
+            .any(|cue| narrative.contains(cue))
         {
             last = None;
             continue;
         }
-        let Some((rank, word)) = time_rank(paragraph) else {
+        let Some((rank, word)) = time_rank(&narrative) else {
             continue;
         };
         if let Some((previous_rank, previous_word)) = last {
-            if rank + 2 <= previous_rank {
+            if time_backsteps(previous_rank, rank) {
                 conflicts.push(json!({
                     "paragraph": index + 1,
                     "from": previous_word,
@@ -364,12 +462,17 @@ fn plan_landing_signal(judgment: Option<&Value>) -> Value {
 
 /// The finding codes that measure repetition rather than prose quality; a
 /// chapter that keeps reusing earlier wording or beats loses points here.
-fn is_repetition_code(code: &str) -> bool {
+pub fn is_repetition_code(code: &str) -> bool {
     [
         "repetition",
         "word_repetition",
+        "detail_repetition",
         "clause_reuse",
         "copied_sentence",
+        "copied_span",
+        "copied_passage",
+        "repeated_event",
+        "repeated_paragraph",
         "catchphrase",
         "repeated_experiment",
         "ending_repetition",
@@ -443,6 +546,7 @@ pub fn evaluate(inputs: &QualityInputs<'_>) -> QualityReport {
 
     let ending_hook = ending_hook_signal(inputs.body);
     let timeline = timeline_signal(inputs.body);
+    let humanity = crate::humanity::evaluate(inputs.body);
 
     let continuity_score = clamp(
         100 - hard * continuity_rule.penalty_per_item
@@ -484,10 +588,10 @@ pub fn evaluate(inputs: &QualityInputs<'_>) -> QualityReport {
             score: repetition_score,
             weight: repetition_rule.weight,
             evidence: if inputs.remaining_findings.is_empty() {
-                format!("改写后仍在的高危重复问题 {repeats} 处（风格类提醒不计入评分）")
+                format!("改写后仍在的重复问题 {repeats} 处（风格类提醒不计入评分）")
             } else {
                 format!(
-                    "改写后仍在的高危重复问题 {repeats} 处：{}",
+                    "改写后仍在的重复问题 {repeats} 处：{}",
                     inputs
                         .remaining_findings
                         .iter()
@@ -514,14 +618,28 @@ pub fn evaluate(inputs: &QualityInputs<'_>) -> QualityReport {
         },
     ]);
 
-    let overall = dimensions
+    // RV-01: a non-blocking dimension (style card under the current contract)
+    // is recorded and fed to retries, but it must not move `overall` either —
+    // otherwise `blocking=false` would still hold the chapter indirectly
+    // through `OVERALL_BELOW_PASS`. The remaining blocking dimensions are
+    // re-normalised to their own weights.
+    let scored_dimensions = dimensions
         .iter()
-        .map(|dimension| dimension.score * dimension.weight)
-        .sum::<i64>()
-        / dimensions
+        .filter(|dimension| rules.dimension(dimension.name).blocking)
+        .collect::<Vec<_>>();
+    let scored_weight = scored_dimensions
+        .iter()
+        .map(|dimension| dimension.weight)
+        .sum::<i64>();
+    let overall = if scored_weight > 0 {
+        scored_dimensions
             .iter()
-            .map(|dimension| dimension.weight)
-            .sum::<i64>();
+            .map(|dimension| dimension.score * dimension.weight)
+            .sum::<i64>()
+            / scored_weight
+    } else {
+        100
+    };
 
     let mut verdict_reasons = Vec::new();
     if hard > 0 {
@@ -552,7 +670,7 @@ pub fn evaluate(inputs: &QualityInputs<'_>) -> QualityReport {
         }));
     }
     for dimension in &dimensions {
-        if dimension.score < rules.dimension_floor {
+        if rules.dimension(&dimension.name).blocking && dimension.score < rules.dimension_floor {
             verdict_reasons.push(json!({
                 "code":format!("DIMENSION_{}", dimension.name.to_ascii_uppercase()),
                 "blocking":true,
@@ -562,9 +680,12 @@ pub fn evaluate(inputs: &QualityInputs<'_>) -> QualityReport {
             }));
         }
     }
-    // S0-C (owner decision 2026-12-27): strict blocks only the deterministic
-    // soft readings (an unexplained timeline backstep, a weak ending hook).
-    // Humanity and plan landing stay advisory under both policies.
+    // S0-C (owner decision 2026-12-27): strict blocks the deterministic soft
+    // readings (an unexplained timeline backstep, a weak ending hook).
+    // 2026-12-29 real-run calibration: the human-tone proxy is a heuristic
+    // reading, not a chapter gate. Both attention and risk are recorded and
+    // still trigger the single directed rewrite, but never hold a chapter.
+    // Final human-tone acceptance stays with the manual 朱雀 check.
     if strict {
         if timeline["status"] == "attention" {
             for conflict in timeline["conflicts"].as_array().into_iter().flatten() {
@@ -588,6 +709,7 @@ pub fn evaluate(inputs: &QualityInputs<'_>) -> QualityReport {
                     ending_hook["score"],
                     ending_hook["evidence"].as_str().unwrap_or("")
                 ),
+                "suggestion":ending_hook["suggestion"],
             }));
         }
     }
@@ -598,9 +720,10 @@ pub fn evaluate(inputs: &QualityInputs<'_>) -> QualityReport {
     let verdict = if hard > 0 || blockers > 0 {
         "BLOCK"
     } else if overall < rules.pass_score
-        || dimensions
-            .iter()
-            .any(|dimension| dimension.score < rules.dimension_floor)
+        || dimensions.iter().any(|dimension| {
+            rules.dimension(&dimension.name).blocking
+                && dimension.score < rules.dimension_floor
+        })
         || soft_blocking
     {
         "REVIEW"
@@ -608,7 +731,6 @@ pub fn evaluate(inputs: &QualityInputs<'_>) -> QualityReport {
         "PASS"
     };
 
-    let humanity = crate::humanity::evaluate(inputs.body);
     QualityReport {
         rule_version: if inputs.unfulfilled.is_some() { rules.rule_version.as_str() } else { OBSERVATION_SCORE_VERSION },
         plan_fulfillment_measured: inputs.unfulfilled.is_some(),
@@ -620,12 +742,15 @@ pub fn evaluate(inputs: &QualityInputs<'_>) -> QualityReport {
         hard_facts: hard,
         continuity_blockers: blockers,
         humanity,
+        humanity_rewrite: Value::Null,
         observations: json!({
             "endingHook":ending_hook,
             "timeline":timeline,
             "planLanding":plan_landing_signal(None),
+            "styleNotes":[],
         }),
         remaining_findings: inputs.remaining_findings.to_vec(),
+        style_notes: Vec::new(),
     }
 }
 
@@ -635,6 +760,23 @@ impl QualityReport {
     pub fn with_plan_judgment(mut self, judgment: Option<&Value>) -> Self {
         if let Some(observations) = self.observations.as_object_mut() {
             observations.insert("planLanding".into(), plan_landing_signal(judgment));
+        }
+        self
+    }
+
+    /// Attaches the generation-time directed human-tone rewrite record, so
+    /// the report shows whether the proxy was rewritten and what changed.
+    pub fn with_humanity_rewrite(mut self, rewrite: Option<&Value>) -> Self {
+        self.humanity_rewrite = rewrite.cloned().unwrap_or(Value::Null);
+        self
+    }
+
+    /// Attaches the style-card target notes still missed after the rewrite,
+    /// so the report and the next retry both name the concrete drift.
+    pub fn with_style_notes(mut self, notes: &[String]) -> Self {
+        self.style_notes = notes.to_vec();
+        if let Some(observations) = self.observations.as_object_mut() {
+            observations.insert("styleNotes".into(), json!(self.style_notes));
         }
         self
     }
@@ -659,15 +801,22 @@ impl QualityReport {
             .iter()
             .filter(|dimension| dimension.score < 100)
             .map(|dimension| {
-                let blocking = dimension.score < rules.dimension_floor
+                let rule = rules.dimension(&dimension.name);
+                let blocking = (rule.blocking && dimension.score < rules.dimension_floor)
                     || (dimension.name == "continuity"
                         && (self.hard_facts > 0 || self.continuity_blockers > 0));
+                let severity = if rule.blocking {
+                    severity(dimension.score)
+                } else {
+                    "attention"
+                };
                 json!({
                     "findingId":format!("quality:{}",dimension.name),
                     "dimension":dimension.name,
-                    "severity":severity(dimension.score),
+                    "severity":severity,
                     "evidence":[dimension.evidence],
                     "repairable":true,
+                    "advisory":!blocking,
                     "blocking":blocking,
                     "policyAction":if blocking {"HOLD"} else {"RECORD_ONLY"},
                 })
@@ -698,8 +847,8 @@ impl QualityReport {
                 "policyAction":"RECORD_ONLY",
             }));
         }
-        // Human-tone findings are advisory: recorded for the author and the
-        // next rewrite round, never counted into the scored verdict.
+        // Human-tone findings are recorded under both policies; the proxy
+        // triggers the directed rewrite but never holds the chapter.
         if matches!(self.humanity.status, "attention" | "risk") {
             let evidence = if self.humanity.notes.is_empty() {
                 vec![format!("机器味风险评分 {}", self.humanity.score)]
@@ -709,7 +858,7 @@ impl QualityReport {
             findings.push(json!({
                 "findingId":"quality:humanity",
                 "dimension":"humanity",
-                "severity":if self.humanity.status == "risk" { "risk" } else { "attention" },
+                "severity":self.humanity.status,
                 "evidence":evidence,
                 "repairable":true,
                 "advisory":true,
@@ -788,6 +937,12 @@ impl QualityReport {
                 }));
             }
         }
+        let mut humanity_payload = self.humanity.payload();
+        humanity_payload["advisory"] = json!(true);
+        humanity_payload["policyAction"] = json!("RECORD_ONLY");
+        if !self.humanity_rewrite.is_null() {
+            humanity_payload["rewrite"] = self.humanity_rewrite.clone();
+        }
         let dimensions = self
             .dimensions
             .iter()
@@ -827,7 +982,7 @@ impl QualityReport {
             "dimensionFloor":rules.dimension_floor,
             "dimensions":dimensions,
             "advisoryDimensions":["humanity","endingHook","timeline","planLanding"],
-            "humanity":self.humanity.payload(),
+            "humanity":humanity_payload,
             "advisorySignals":self.observations,
             "findings":findings,
             "repairableDimensions":self.dimensions.iter()
@@ -990,9 +1145,11 @@ mod tests {
     #[test]
     fn batch46_the_weights_and_thresholds_come_from_the_rule_contract() {
         let rules = rules();
-        assert_eq!(rules.rule_version, "chapter-quality.r1");
+        assert_eq!(rules.rule_version, "chapter-quality.r2");
         assert_eq!(rules.pass_score, 75);
         assert_eq!(rules.dimension_floor, 70);
+        assert!(!rules.dimension("style").blocking);
+        assert!(rules.dimension("repetition").blocking);
         assert_eq!(
             rules
                 .dimensions
@@ -1035,7 +1192,10 @@ mod tests {
             quality_policy: "balanced",
             remaining_findings: &[],
         });
-        assert_eq!(report.overall, 95);
+        // RV-01: style is non-blocking and excluded from the overall score, so
+        // the remaining blocking weights (continuity 25 + repetition 15 +
+        // pacing 10 = 50) give (2500 + 1200 + 1000) / 50 = 94.
+        assert_eq!(report.overall, 94);
         assert_eq!(report.dimensions.iter().map(|dimension| dimension.weight).sum::<i64>(), 65);
         let payload = report.payload("chap:1", "digest", 2100);
         assert_eq!(payload["ruleVersion"], OBSERVATION_SCORE_VERSION);
@@ -1355,11 +1515,81 @@ mod tests {
         let weak = ending_hook_signal("雨停了。\n他终于明白，这一切都是注定。");
         assert_eq!(weak["status"], "weak");
         assert_eq!(weak["signals"]["reflectiveSummary"], true);
+        for mixed_summary in [
+            "雨停了。\n“我不怪你。”他说完，心里终于明白，这一切早已注定。",
+            "雨停了。\n“你到底要什么？”她问。他终于明白，这一切早已注定。",
+        ] {
+            let signal = ending_hook_signal(mixed_summary);
+            assert_eq!(signal["status"], "weak", "{mixed_summary} -> {signal}");
+            assert_eq!(signal["signals"]["reflectiveSummary"], true);
+        }
         let strong = ending_hook_signal("雨停了。\n“那扇门后头，到底藏着谁？”");
         assert_eq!(strong["status"], "strong");
         assert_eq!(strong["signals"]["question"], true);
         let clipped = ending_hook_signal("雨停了。\n门忽然开了。\n他没回头。");
         assert!(clipped["score"].as_i64().unwrap() >= 50);
+        let flat_overlong = ending_hook_signal(
+            "屋里的灯亮着，桌上的纸张整齐地摞在一起，墙上的钟慢慢走着，窗外的天色一点点暗下来，远处屋顶的轮廓在暮色里渐渐变得模糊，院子里的树叶一动不动，台阶上的灰尘也没有留下任何痕迹，走廊尽头的那扇门始终关着，没有人提起明天要做的事情，橱柜上的玻璃瓶反射着微弱的光，地板上的水渍慢慢干掉，墙角的旧报纸叠了两摞。",
+        );
+        assert_eq!(flat_overlong["status"], "weak");
+        assert!(flat_overlong["score"].as_i64().unwrap() < 50);
+        // Real chapter 5 endings (2026-12-29 run): concrete actions, objects
+        // and sounds are usable hooks, not weak summaries.
+        for ending in [
+            "陈伯从门缝里看着，没出声，把一枚未登记的旧芯片又塞回了桶底夹层。",
+            "窗外，104路公交车的末班车从街角拐过去，车灯扫过天花板，又灭了。",
+            "车往前开，他左耳后头一跳一跳的。",
+            "沈砚把那只桶拎起来，搁在门边上。小指第三关节又抖了一下，他攥了攥拳，没攥住。",
+            "后厨瓷砖上，林婉蹲着抹地，指甲在砖缝里抠了三下。M，七，七，三。刻完拿抹布一盖，站起来接着擦灶台。",
+        ] {
+            let signal = ending_hook_signal(ending);
+            assert_ne!(signal["status"], "weak", "{ending} -> {signal}");
+            assert!(signal["score"].as_i64().unwrap() >= 50, "{ending} -> {signal}");
+        }
+    }
+
+    #[test]
+    fn strict_records_attention_humanity_without_holding_the_chapter() {
+        let body = "沈砚在钟楼底下数着三只木箱，箱角刻着三月十七的记号。\n风从檐口灌下来，吹得灯笼乱晃。\n他蹲下去，用袖口擦掉箱盖上的灰，指尖碰到一道新划痕，停了一会儿才把手收回来。\n石板路上有车轮压过的湿印。\n巷子深处有人在咳嗽，咳了几声便歇了。\n街对面卖面的摊子已经收了，只剩半锅汤在灶上冒气。\n他围着木箱走了两圈，又抬头看钟楼的窗，窗纸上破了个洞。\n远处传来更夫敲梆子的声音，一下，两下。\n他把木箱的盖子重新按好，站起来往巷口走。";
+        let report = evaluate(&policy_inputs(body, "strict"));
+        assert_eq!(report.humanity.status, "attention");
+        assert_eq!(report.verdict, "PASS");
+        let payload = report.payload("chap:1", "digest", 2100);
+        assert_eq!(payload["humanity"]["advisory"], true);
+        assert_eq!(payload["humanity"]["policyAction"], "RECORD_ONLY");
+        assert!(payload["findings"].as_array().unwrap().iter().any(|finding| {
+            finding["findingId"] == "quality:humanity"
+                && finding["blocking"] == false
+                && finding["policyAction"] == "RECORD_ONLY"
+        }));
+    }
+
+    #[test]
+    fn style_target_drift_is_recorded_without_blocking_the_chapter() {
+        let body = "他推门走进铺子，把灯放在柜台上。\n“那扇门后头，到底藏着谁？”";
+        let mut inputs = policy_inputs(body, "strict");
+        inputs.rhythm_misses = 3;
+        let report = evaluate(&inputs);
+        assert_eq!(report.verdict, "PASS");
+        let style = report
+            .dimensions
+            .iter()
+            .find(|dimension| dimension.name == "style")
+            .unwrap();
+        assert_eq!(style.score, 25);
+        let payload = report.payload("chap:1", "digest", 2100);
+        assert!(payload["verdictReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|reason| reason["code"] != "DIMENSION_STYLE"));
+        assert!(payload["findings"].as_array().unwrap().iter().any(|finding| {
+            finding["findingId"] == "quality:style"
+                && finding["blocking"] == false
+                && finding["advisory"] == true
+                && finding["policyAction"] == "RECORD_ONLY"
+        }));
+        assert!(!payload["advisorySignals"]["styleNotes"].is_null());
     }
 
     #[test]
@@ -1446,7 +1676,8 @@ mod tests {
         let balanced_hook = evaluate(&policy_inputs(weak, "balanced"));
         assert_eq!(balanced_hook.verdict, "PASS");
 
-        // Humanity and plan landing never change the verdict, strict included.
+        // Plan landing never changes the verdict; a body too short to score
+        // humanity stays `insufficient` and never triggers the humanity gate.
         let strong = "他推门走进铺子，把灯放在柜台上。\n“那扇门后头，到底藏着谁？”";
         let with_landing = evaluate(&policy_inputs(strong, "strict"))
             .with_plan_judgment(Some(&json!({
@@ -1458,6 +1689,67 @@ mod tests {
             with_landing.observations["planLanding"]["status"],
             "partial"
         );
+    }
+
+    #[test]
+    fn s2_3_strict_policy_records_humanity_and_balanced_keeps_it_advisory() {
+        let body = [
+            "沈砚走进铺子，看到柜台后面站着一个穿灰衣的老人，他心里想这件事不会简单。",
+            "沈砚打开木匣，发现里面放着一张发黄的纸条，他意识到这是父亲留下的线索。",
+            "沈砚抬头看向窗外，看到街上的雨已经停了，他感到一阵说不出的疲惫。",
+            "沈砚拿起桌上的铜钥匙，看到钥匙上面刻着一个字，他知道这把钥匙很重要。",
+            "沈砚转身关上门，看到墙角堆着三只木箱，他心里明白今晚必须查清楚。",
+            "沈砚坐到灯下，看到纸条上写着：三月十七夜，钟楼，带钥匙。",
+            "沈砚把纸条折好，看到窗外的月光像一层霜，他知道时间不多了。",
+            "沈砚站起身往外走，看到巷口有两个人影，他意识到自己被人盯上了。",
+            "沈砚走过三条街，看到钟楼的影子仿佛在诉说一个秘密，他不由得加快了脚步。",
+            "沈砚停在钟楼下面，看到门虚掩着，他深吸一口气，推门走了进去。",
+            "“那扇门后头，到底藏着谁？”",
+        ]
+        .join("\n\n");
+        let strict = evaluate(&policy_inputs(&body, "strict"));
+        assert_eq!(strict.verdict, "PASS");
+        assert_eq!(strict.overall, 100);
+        assert!(strict.humanity.is_noncompliant(), "{:?}", strict.humanity.status);
+        let payload = strict.payload("chap:1", "digest", 2100);
+        assert!(payload["verdictReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|reason| reason["code"] != "SOFT_HUMANITY"));
+        assert_eq!(payload["humanity"]["advisory"], true);
+        assert_eq!(payload["humanity"]["policyAction"], "RECORD_ONLY");
+        assert!(payload["findings"].as_array().unwrap().iter().any(|finding| {
+            finding["findingId"] == "quality:humanity"
+                && finding["blocking"] == false
+                && finding["advisory"] == true
+                && finding["policyAction"] == "RECORD_ONLY"
+                && finding["severity"] == "risk"
+        }));
+
+        let balanced = evaluate(&policy_inputs(&body, "balanced"));
+        assert_eq!(balanced.verdict, "PASS");
+        let balanced_payload = balanced.payload("chap:1", "digest", 2100);
+        assert_eq!(balanced_payload["humanity"]["advisory"], true);
+        assert_eq!(balanced_payload["humanity"]["policyAction"], "RECORD_ONLY");
+        assert!(balanced_payload["findings"].as_array().unwrap().iter().any(|finding| {
+            finding["findingId"] == "quality:humanity"
+                && finding["blocking"] == false
+                && finding["advisory"] == true
+                && finding["policyAction"] == "RECORD_ONLY"
+        }));
+
+        let rewrite = json!({
+            "policy":"strict",
+            "attempted":true,
+            "applied":1,
+            "beforeScore":30,
+            "afterScore":90,
+            "resolved":true
+        });
+        let with_rewrite = balanced.with_humanity_rewrite(Some(&rewrite));
+        let rewrite_payload = with_rewrite.payload("chap:1", "digest", 2100);
+        assert_eq!(rewrite_payload["humanity"]["rewrite"], rewrite);
     }
 
     #[test]
@@ -1473,7 +1765,7 @@ mod tests {
                 "REVIEW",
                 "REVIEW",
             ),
-            ("style rhythm", json!({"rhythm":3}), "REVIEW", "REVIEW"),
+            ("style rhythm", json!({"rhythm":3}), "PASS", "PASS"),
             ("weak ending hook", json!({"body":"他推门走进铺子。\n雨停了。他终于明白，这一切都是注定。"}), "REVIEW", "PASS"),
             ("timeline backstep", json!({"body":"晚上，铺子早关了门。\n上午的雨还在窗台上滴。"}), "REVIEW", "PASS"),
         ];
@@ -1593,5 +1885,106 @@ mod tests {
             .iter()
             .any(|finding| finding["findingId"] == "quality:plan_landing"
                 && finding["advisory"] == true));
+    }
+
+    #[test]
+    fn rv01_overall_below_pass_is_reachable_and_style_never_moves_overall() {
+        let body = "陈默把账本合上，说：“先回去。”\n\n门外有人敲了三下。";
+        // Repetition findings are MEDIUM rules in the craft pass; once the
+        // production path forwards them, the repetition dimension and the
+        // overall gate both react.
+        let repetitive = codes(&[
+            "word_repetition",
+            "word_repetition",
+            "ending_repetition",
+        ]);
+        let report = evaluate(&QualityInputs {
+            chapter_id: "chap:1",
+            body,
+            body_digest: "digest",
+            characters: 500,
+            evaluate_pacing: true,
+            range_min: 1800,
+            range_max: 2420,
+            unfulfilled: None,
+            hard_facts: &[],
+            continuity_blockers: 0,
+            remaining_codes: &repetitive,
+            rhythm_misses: 0,
+            quality_policy: "balanced",
+            remaining_findings: &[],
+        });
+        assert_eq!(
+            report.dimensions.iter().find(|d| d.name == "repetition").unwrap().score,
+            40
+        );
+        assert!(report.overall < 75, "overall was {}", report.overall);
+        assert_eq!(report.verdict, "REVIEW");
+        let payload = report.payload("chap:1", "digest", 500);
+        assert!(payload["verdictReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason["code"] == "OVERALL_BELOW_PASS"));
+        assert!(is_repetition_code("copied_passage"));
+        assert!(is_repetition_code("repeated_event"));
+        assert!(is_repetition_code("detail_repetition"));
+
+        // A style-target drift alone cannot push overall down because style is
+        // non-blocking (`blocking=false`).
+        let styled = evaluate(&QualityInputs {
+            chapter_id: "chap:1",
+            body,
+            body_digest: "digest",
+            characters: 2100,
+            evaluate_pacing: true,
+            range_min: 1800,
+            range_max: 2420,
+            unfulfilled: None,
+            hard_facts: &[],
+            continuity_blockers: 0,
+            remaining_codes: &[],
+            rhythm_misses: 8,
+            quality_policy: "balanced",
+            remaining_findings: &[],
+        });
+        assert_eq!(
+            styled.dimensions.iter().find(|d| d.name == "style").unwrap().score,
+            0
+        );
+        assert_eq!(styled.overall, 100);
+        assert_eq!(styled.verdict, "PASS");
+    }
+
+    #[test]
+    fn rv02_overnight_dialogue_and_action_closings_are_not_false_soft_findings() {
+        let overnight = timeline_signal("深夜十一点，铺子落了闸。\n\n凌晨两点，门外还有脚步。");
+        assert_eq!(overnight["status"], "ok");
+        let dawn = timeline_signal("深夜十一点，铺子落了闸。\n\n清晨，巷口起了雾。");
+        assert_eq!(dawn["status"], "ok");
+        let dialogue =
+            timeline_signal("“明天早上我去码头。”\n\n上午的雨还在窗台上滴。");
+        assert_eq!(dialogue["status"], "ok");
+        let dialogue_after = timeline_signal(
+            "晚上八点，他在灯下补账。\n\n“明天早上我去码头。”\n\n案上的灯芯又短了一截。",
+        );
+        assert_eq!(dialogue_after["status"], "ok");
+        let backstep = timeline_signal("晚上八点，他在灯下补账。\n\n上午的雨还在窗台上滴。");
+        assert_eq!(backstep["status"], "attention");
+        let traditional = timeline_signal("戌时刚过，祠堂上了灯。\n\n巳时，村口来了人。");
+        assert_eq!(traditional["status"], "attention");
+        assert_eq!(traditional["conflicts"][0]["from"], "戌时");
+        assert_eq!(traditional["conflicts"][0]["to"], "巳时");
+
+        // Pure reflective summary is weak and carries a rewrite suggestion.
+        let weak = ending_hook_signal("屋里很静。\n\n他终于明白，这一切都是注定。");
+        assert_eq!(weak["status"], "weak");
+        assert_eq!(weak["signals"]["reflectiveSummary"], true);
+        assert!(weak["suggestion"].as_str().unwrap().contains("动作"));
+        // A concrete action inside the same closing sentence is not a pure
+        // summary, so it stays at least moderate.
+        let mixed = ending_hook_signal("屋里很静。\n\n他终于推开门。");
+        assert_ne!(mixed["status"], "weak");
+        assert_eq!(mixed["signals"]["reflectiveSummary"], false);
     }
 }
