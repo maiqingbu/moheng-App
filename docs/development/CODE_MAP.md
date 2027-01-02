@@ -394,7 +394,7 @@ FX-17 提供离线回放入口。批次 3 新增按能力、规范化输入摘�
 
 ### 10.2 召回与接线
 
-- 召回函数 `work_memory::recall`：三档（本章人物/地点 → 规划点名的物与事 → 其余按新），上限 `MAX_ESTABLISHED_FACTS = 40`。WM-G5：`recall_within` 同时受 `MAX_ESTABLISHED_FACT_CHARS = 6000` 字符预算约束，裁掉条数由 `RecallSelection.omitted` 返回，输入里记 `establishedFactsOmitted`。
+- 召回函数 `work_memory::recall`：三档（本章人物/地点 → 规划点名的物与事 → 其余按新），上限 `MAX_ESTABLISHED_FACTS = 40`。WM-G5：`recall_within` 同时受 `MAX_ESTABLISHED_FACT_CHARS = 6000` 字符预算约束，裁掉条数由 `RecallSelection.omitted` 返回，输入里记 `establishedFactsOmitted`。同一档内，规划文本真正点名（≥2 组 telling pairs）的细节按重合强度排在前面，其余仍按新；只共享一个语义轴词或单组词的弱向量信号不改变档内顺序（2000 万字规模下防止旧细节被新细节挤出 40 条预算，见 2027-01-02 变更记录）。
 - 两章门槛 `established`：外貌/习惯按 telling pairs 分组；其余同类细节也按 telling pairs 判断换措辞（WM-G2），短细节仍按完全相同措辞，至少两章才召回。
 - 防张冠李戴：不在场人物的 HABIT/APPEARANCE/PREFERENCE/RELATION 不召回；其物件可召回但带原主人。
 - 磨损 `worn`：任意相邻两章都写过的外貌/习惯，之后不再当事实召回，转成写手的 `avoidDetails`。
@@ -961,3 +961,11 @@ cd src-tauri && cargo build --release --features custom-protocol   # 发布版�
 - 质量链路：`chapter_craft.rs` 新增 `duration_span_mismatch` HIGH finding，由 `hard_fact_findings` 统一产出；同段两个带日期+钟点锚点与带“从…到…”等跨度提示句中的精确时长（整整/足足/正好/恰好/刚好/总计/共计/一共/总共 + 小时/分钟）比较，实际跨度相差超过 1 分钟即命中，支持半/分/整、中文数字与 11→1 月跨年。
 - 拦截链路：finding 先进入主改写 `leading_findings`；改写后仍在时沿用既有 `B08_NARRATIVE_REVIEW_REQUIRED` 扣留候选与 `hardFactReview`，不新增表/列/迁移/Engine/错误码。
 - 验证：真模第 3 章原句命中 75 小时 30 分钟 vs 72 小时；正确 75.5 小时、同日 3.5 小时、约数和无跨度提示句不误报；`cargo test --lib` 805、`rv04` 4、`b08_h03` 197、npm/Vitest/typecheck/verify/contracts/product-ux 全 PASS。详见 `REPAIR_PLAN.md` RV-16 执行记录；未调用真实模型复验/朱雀；未 commit/push。
+
+### 2027-01-02 交付整改 B1/B4（20M 规模认证、长程细节召回、发布打包）
+
+- **规模夹具**：`src-tauri/src/repositories/ops.rs` 新增 `FixtureSpec::long_book_20m`（80 卷/8000 章/100 万产物/200 万事实/600 万依赖/20 万运行/2000 万目标字）；依赖夹具生成器的 `c` 取值扩到 0..5 以覆盖 600 万依赖。`tests/b09_h04_scale.rs` 参数化为 `certify_long_book`，新增 ignored 发布级 `b09_h04_long_book_20m_scale_certification_uses_real_shared_database`（evidence `docs/development/verification/2027-01-02-b09_h04_scale_20m.json`）。
+- **读者修复**：`ops::final_version_ordinal` 的 `scope_key` 判定改为 `CASE WHEN json_valid(scope_key) THEN COALESCE(json_extract(scope_key,'$.chapterId'), scope_key) ELSE scope_key END`，兼容生产 JSON 与夹具/旧数据纯章号；回归 `b09_single_chapter_reads_a_plain_scope_key_and_a_json_scope_key`。
+- **召回排序**：`work_memory::recall_within` 在同档内把规划文本真正点名（≥2 组 telling pairs）的细节按重合强度提前，弱向量/单组词不改变按新顺序；新探针 `tests/b14_memory_20m.rs`（8000 章/48,002 条记忆，第 100–101 章细节在第 8001 章召回，release 873ms）。
+- **发布**：release 二进制启用 `custom-protocol` 嵌入前端；手工组装 `墨衡.app`（Info.plist + icon.icns + `creative-skills/v1.2.0` + deployment-manifest，ad-hoc `codesign --deep`）并打 `墨衡_0.1.0_x86_64.dmg`（hdiutil verify + 挂载 codesign 校验 + 启动冒烟通过）。无表/迁移/Engine/错误码变更。
+- **真模回归**：RV-11 规划范围绑定在真模第 5 章因模型把 `reservationRefs` 返回为对象数组而硬失败（`FUTURE_RESERVATION_VIOLATION:reservationRefs`）；`planning::normalize_chapter_plan_model_output` 归一 `activeTaskRefs`/`reservationRefs` 数组项（字符串保留、对象取 ref/reservationId/reservationRef/taskId/id、丢弃其余并去重），回归 `rv11_reference_lists_returned_as_objects_are_kept_as_strings`。

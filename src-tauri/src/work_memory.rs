@@ -472,35 +472,50 @@ pub fn recall_within(
             !known
         })
         .filter_map(|memory| {
+            let combined = format!("{}{}", memory.subject, memory.detail);
+            let lexical = crate::chapter_craft::telling_pairs(&combined)
+                .intersection(&plan_pairs)
+                .count();
+            let vector = query_has_vector
+                && query_axis_words.iter().any(|word| combined.contains(*word))
+                && cosine_similarity(&query_vector, &text_vector(&combined))
+                    >= VECTOR_SIMILARITY_THRESHOLD;
+            let relevant = lexical >= RELEVANT_PAIRS || vector;
             let tier = if in_chapter(&memory.subject) {
                 0
             } else if a_person(&memory.subject) && PERSONAL_KINDS.contains(&memory.kind.as_str()) {
                 return None;
+            } else if relevant {
+                1
             } else {
-                let combined = format!("{}{}", memory.subject, memory.detail);
-                let lexical = crate::chapter_craft::telling_pairs(&combined)
-                    .intersection(&plan_pairs)
-                    .count();
-                let vector = query_has_vector
-                    && query_axis_words.iter().any(|word| combined.contains(*word))
-                    && cosine_similarity(&query_vector, &text_vector(&combined))
-                        >= VECTOR_SIMILARITY_THRESHOLD;
-                if lexical >= RELEVANT_PAIRS || vector {
-                    1
-                } else {
-                    2
-                }
+                2
             };
-            Some((tier, memory))
+            // Only a detail the plan genuinely names (two telling pairs or
+            // more) is promoted above newer ones; a single shared axis word
+            // stays a weak signal and keeps the newest-first order.
+            let named = lexical >= RELEVANT_PAIRS;
+            let strength = if named { lexical } else { 0 };
+            Some((tier, named, strength, memory))
         })
         .collect::<Vec<_>>();
-    // Stable, so each tier stays newest first. WM-2c: within a tier a
-    // relation weighs more than a plain detail, however old it is.
-    ranked.sort_by_key(|(tier, memory)| (*tier, memory_type(&memory.kind) != "RELATION"));
+    // Stable, so each tier stays newest first. A detail the plan brings back
+    // comes before other details of the same tier, and the more strongly the
+    // plan points at it the earlier it comes, so an old detail of a person on
+    // stage is not crowded out by newer or weakly related ones at 2000万字
+    // scale. WM-2c: at the same closeness a relation weighs more than a plain
+    // detail.
+    ranked.sort_by_key(|(tier, named, strength, memory)| {
+        (
+            *tier,
+            !*named,
+            std::cmp::Reverse(*strength),
+            memory_type(&memory.kind) != "RELATION",
+        )
+    });
     let mut selected = Vec::new();
     let mut used = 0usize;
     let mut omitted = 0usize;
-    for (_, memory) in ranked {
+    for (_, _, _, memory) in ranked {
         if selected.len() >= limit {
             omitted += 1;
             continue;

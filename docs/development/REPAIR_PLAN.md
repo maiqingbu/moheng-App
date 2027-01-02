@@ -943,3 +943,54 @@ LIVE-CH01-11 至 14 离线验收完成。旧句范围、原章扣章后重试及
   - `cargo test --test b08_h03`：197 passed；0 failed。
   - `npm test`：Node 410（409 passed / 1 skipped）；Vitest 67 files / 405 passed；`npm run typecheck`、`npm run verify`、`npm run verify:contracts`、`npm run verify:product-ux` 全部 PASS；`git diff --check` PASS。
 - **限制与未执行**：仅拦明确日期-时刻-精确时长的算术矛盾；泛化语义事实冲突仍依赖模型审计与人工复核。未调用真实模型复验、未运行朱雀；未 commit/push。
+
+**2027-01-02 交付整改 B1 登记：20M（2000 万字）规模认证与长程细节召回探针（动工前）**
+
+- **需求编号**：需求 §9 质量通过（数据不丢失、不错乱）/ 用户交付口径“2000 万字以上、不丢细节”；架构 §3 目标 1/6 与 §39 架构级场景 K（10M Bounded Context）。
+- **现状缺口**：规模夹具只有 `long_book_10m`（4000 章/1000 万字/100 万事实/300 万依赖），且为 `#[ignore]` 发布级测试；真实生产最长 55 章/11 万字；记忆规模测试只到 3000 章/18,002 条。
+- **验收条件**：
+  - `FixtureSpec::long_book_20m` 物化 8000 章/80 卷/2000 万字正文/200 万事实/600 万依赖/100 万产物/20 万模型运行；`b09_h04_long_book_20m_scale_certification_uses_real_shared_database` 通过（P95 门槛与 10M 一致，无全表扫描，输出上限与分页不变）。
+  - `b14_memory_recall_keeps_an_early_detail_at_eight_thousand_chapters` 通过：8000 章、48,000+ 条记忆下，第 100 章定下的细节在第 8001 章按需召回，超出 40 条预算的其余记忆记入 omitted，耗时有界。
+- **边界**：仅新增夹具规格、参数化现有规模测试与新增测试；不新增表/列/迁移/Engine/错误码，不改生产语义；不调用真实模型。
+
+**2027-01-02 交付整改 B1 执行记录（离线验证通过；20M 发布级认证重跑中）**
+
+- **改动**：
+  - `src-tauri/src/repositories/ops.rs`：新增 `FixtureSpec::long_book_20m`（1 书/80 卷/8000 章/100 万产物/200 万事实/600 万依赖/20 万模型运行/2000 万目标字）；依赖夹具生成器扩到 6 个 `c` 取值以支持 600 万依赖。
+  - `src-tauri/src/repositories/ops.rs` `final_version_ordinal`：`scope_key` 同时兼容 JSON（`{"chapterId":...}`）与纯章号（夹具/旧数据），不再对非 JSON 调用 `json_extract` 报 `malformed JSON`（由 20M 认证在读者单章查询处暴露）。
+  - `src-tauri/src/work_memory.rs` `recall_within`：同一档内，规划文本真正点名（≥2 组 telling pairs）的细节按重合强度排在前面，其余仍按新；只共享一个语义轴词或单组词的弱信号不改变档内顺序。解决 8000 章规模下本章人物旧细节被新细节挤出 40 条预算的问题。
+  - `src-tauri/tests/b09_h04_scale.rs`：规模认证参数化，新增 `b09_h04_long_book_20m_scale_certification_uses_real_shared_database`（ignored 发布级）与 `b09_single_chapter_reads_a_plain_scope_key_and_a_json_scope_key`（回归）。
+  - `src-tauri/tests/b14_memory_20m.rs`（新增）：8000 章/48,002 条记忆，第 100–101 章定下的细节在第 8001 章按需召回，超预算条数记 `omitted`。
+- **验证**：
+  - `cargo test --test b14_memory_20m -- --nocapture`：PASS，debug 召回 5,621ms（预算 6,000ms）；`cargo test --release --test b14_memory_20m`：PASS，release 873ms（预算 2,000ms）；`chapters=8000 memories=48002 recalled=40 omitted=23617`。
+  - `cargo test --test wm1_work_memory --test b14_memory_3000`：10 + 1 passed；`cargo test --lib work_memory`：13 passed。
+  - `cargo test --test b09_h04_scale b09_single_chapter_reads`：1 passed（纯章号 scope_key 与 JSON scope_key 都可读，版本均 v1）。
+  - 20M 发布级认证：首次在读者单章查询处暴露上述 `malformed JSON` 并失败；修复后重跑中（结果另记）。
+- **边界**：无新表/列/迁移/Engine/错误码；不改生产语义；无真实模型调用。
+
+**2027-01-02 真模十章验收暴露的规划阻断修复登记（动工前，RV-11 实时回归）**
+
+- **需求编号**：需求 §9 质量通过（不丢细节、能持续生产）/ 用户交付口径“2000 万字以上、能正常运行”。
+- **复现**：真模十章隔离运行（`prj:1a70ae203ae38880a6396a99`）第 1–4 章 COMMITTED 后，第 5 章规划返回 `reservationRefs:[{"ref":"loop:rfid-chip","reservedFor":"data-packet-decoding-and-validation","status":"ACTIVE"}]`（对象数组而非字符串数组），`bind_planner_scope_choices` 返回 `FUTURE_RESERVATION_VIOLATION:reservationRefs`，测试 `real chapter plan failed` 直接失败（38 分钟，已提交 4 章）。RV-11（2027-01-01）新增的规划范围绑定没有把模型常见的对象写法归一为引用字符串。
+- **验收条件**：
+  - `normalize_chapter_plan_model_output` 对 `activeTaskRefs`/`reservationRefs` 的数组项做归一：字符串保留；对象取 `ref`/`reservationId`/`reservationRef`/`taskId`/`id` 的第一个非空字符串；其余丢弃并去重；非数组保持原样交给后续默认值逻辑。
+  - 回归测试 `planning::tests::rv11_reference_lists_returned_as_objects_are_kept_as_strings` 通过。
+  - 真模十章从第 5 章续跑通过（另记）。
+- **边界**：只做模型输出归一，不放宽 `bind_planner_scope_choices` 的范围校验语义；无新表/列/迁移/Engine/错误码。
+
+**2027-01-02 交付整改 B1 20M 发布级认证结果（PASS）**
+
+- 命令：`B09_H04_SCALE_EVIDENCE_DIR=docs/development/verification cargo test --release --features scale-bench --test b09_h04_scale b09_h04_long_book_20m -- --ignored --nocapture`
+- 结果：`B09_H04_SCALE_RESULT fixture=LONG_BOOK_20M materializedChars=20000000 books=1 volumes=80 chapters=8000 artifacts=1008005 canonFacts=2000001 dependencies=6000000 modelRuns=200000 b09Samples=30 b09P50Ms=15.784 b09P95Ms=18.218 b09MaxMs=33.965 compilerP95Ms=10.985 dbBytes=5529841664 boundedRead=PASS contextBounded=PASS pagination=PASS serializedOutputCap=PASS fullProjectScan=false webviewFullDump=false status=PASS`；耗时 2159.90s（物化 8000 章/2000 万字/200 万事实/600 万依赖/100 万产物/20 万运行，库 5.53GB）。
+- 证据：`docs/development/verification/2027-01-02-b09_h04_scale_20m.json`（fixtureDigest `28ad67f02daaef42b4e825d12001cc5b1b2722c4b9feede2030cb44a88d1273e`）。
+- 说明：首次运行在读者单章查询处暴露 `final_version_ordinal` 对纯章号 `scope_key` 调用 `json_extract` 报 `malformed JSON`（已修并加回归 `b09_single_chapter_reads_a_plain_scope_key_and_a_json_scope_key`）；20M 规模下章节列表 P95 2.19ms、上下文编译 P95 10.99ms、生命周期查询 P95 18.22ms，均远低于 1s 门槛。
+
+**2027-01-02 交付整改 B2 真模连续十章验收结果（生成与绑定 PASS；朱雀未完成，阻塞如实记录）**
+
+- **运行**：隔离数据目录 `/private/tmp/moheng-real-10ch-rv16-20270102`（真实应用数据副本 + catalog 路径改写），项目 `prj:1a70ae203ae38880a6396a99`，配置模型 `qwen3.8-flash` / `qwen-plus`（审计）/ `deepseek-v4.1-flash`（渲染）。
+- **过程**：第 1–4 章首次运行（2292s）在 第 5 章规划处被 RV-11 回归阻断（`FUTURE_RESERVATION_VIOLATION:reservationRefs`，模型把 `reservationRefs` 返回为对象数组）→ 修复 `normalize_chapter_plan_model_output` 归一引用数组后，按签名路线续跑（`RESUME_ROUTE=1`，跳过重复的方向/卷规划以免触发 `B07_BOOK_DIRECTION_REQUIRED:BUDGET_EXCEEDED`）；第 5 章因默认每章 16 次调用预算用尽（`B08_PRODUCTION_BUDGET_INSUFFICIENT:remaining=2:required=6`）按作者动作重置本章额度后提交；第 6 章被叙事审查扣留（`B08_NARRATIVE_REVIEW_REQUIRED`）且重试被审查扣留拦截，按作者动作对“被扣留作业本身”重置额度重试后提交（测试夹具 `retry_job` 选择顺序修正为优先被扣留作业，其次预算失败作业）；第 7–10 章一次通过。
+- **结果**：`REAL_TEN_CHAPTER_RESULT projectId=prj:1a70ae203ae38880a6396a99 wordCounts=[(1,2245),(2,2139),(3,1821),(4,1925),(5,1888),(6,1856),(7,1880),(8,2085),(9,1956),(10,2227)] modelRuns=175 acceptance={... overallStatus:"PASS"}`，`test result: ok. 1 passed`（续跑 1368.58s；累计约 1 小时 40 分）。
+- **验收口径**：十章连续 COMMITTED、正式 ProductionReceipt 绑定 final/audit/plan 一致、字数均在 1800–2420、`overallStatus=PASS`；证据见交付包 `验收/真模十章/`（chapter-01..10.txt、acceptance.json、summary.json、usage.json）。
+- **用量与预算**：`model_usage` 合计 175 次运行、输入 1,870,737 tokens、输出 208,200 tokens（约 2.08M tokens）。应用未配置模型价格，`cost_cents=0` 不代表免费；按 2026-12-31 记录的同模型折算约 ¥1.6/1M tokens，估算约 **¥3.3–3.5**，在甲方 ¥20 额度内。
+- **朱雀检测（未完成，阻塞）**：本地人味代理不能替代朱雀。尝试（1）Computer Use 主机三次 90s 超时不可用；（2）自动化浏览器访问朱雀检测页无需登录（今日剩余 5 次），提交第 1 章后弹出滑块拼图验证码，检测被阻断；（3）用带远程调试端口的用户 Chrome 配置被安全策略拒绝。因此 **“朱雀连续十章达人工创作特征阈值”未取得结果**，十章正文已导出到交付包，待甲方在已登录朱雀账号（荷序十一·清砚）手动送检或重启 Trae 主机后授权代跑。历史证据（2026-12-24 单章 100% 人工；2026-12-27 六章 0–13%；2026-12-31 第 1 章 0%）仍表明当前默认输出大概率未达阈值。
+- **边界**：仅测试夹具调整（`retry_job` 查询）与上一节归一修复；无生产语义放宽、无新表/列/迁移/Engine/错误码；未 commit/push 前见后续批次提交。

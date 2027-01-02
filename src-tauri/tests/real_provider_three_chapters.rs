@@ -1432,13 +1432,15 @@ fn configured_provider_writes_ten_chapters_and_evaluates_signing() {
             continue;
         }
         // What the author does in the app: a chapter held for narrative
-        // review is produced again from the held job.
+        // review is produced again from the held job itself; otherwise a job
+        // stopped for its rewrite/compression reserve is retried after the
+        // chapter quota is reset.
         let retry_job: Option<String> = existing
             .as_ref()
             .and_then(|(chapter_id, _)| {
                 connection
                     .query_row(
-                        "SELECT job_id FROM jobs WHERE project_id=?1 AND chapter_id=?2 AND job_type='CHAPTER' AND status='BLOCKED' AND error_code='B08_NARRATIVE_REVIEW_REQUIRED' ORDER BY updated_at DESC,rowid DESC LIMIT 1",
+                        "SELECT job_id FROM jobs WHERE project_id=?1 AND chapter_id=?2 AND job_type='CHAPTER' AND ((status='BLOCKED' AND error_code='B08_NARRATIVE_REVIEW_REQUIRED') OR (status='FAILED' AND error_code LIKE 'B08_PRODUCTION_BUDGET_INSUFFICIENT%')) ORDER BY CASE WHEN status='BLOCKED' THEN 0 ELSE 1 END, updated_at DESC, rowid DESC LIMIT 1",
                         libsql_rusqlite::params![project_id, chapter_id],
                         |row| row.get(0),
                     )

@@ -1140,6 +1140,21 @@ impl FixtureSpec {
             target_words: 10_000_000,
         }
     }
+
+    /// 交付验收的 2000 万字规模：8000 章、80 卷、200 万事实、600 万依赖。
+    pub fn long_book_20m(seed: impl Into<String>) -> Self {
+        Self {
+            seed: seed.into(),
+            books: 1,
+            volumes: 80,
+            chapters: 8_000,
+            artifacts: 1_000_000,
+            canon_facts: 2_000_000,
+            dependencies: 6_000_000,
+            model_runs: 200_000,
+            target_words: 20_000_000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1424,7 +1439,7 @@ impl LongBookFixture {
                     return Err(OpsError::InvalidPageRequest);
                 }
                 connection.execute(
-                    "WITH RECURSIVE digits(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM digits WHERE i < 999) INSERT OR IGNORE INTO dependency_edges(edge_id, project_id, source_ref, target_ref, dependency_type, scope, impact_class, source_hash, created_by, created_at) SELECT 'edge:' || ?1 || ':' || (a.i + 1000 * b.i + 1000000 * c.i), ?2, m.artifact_id, ?2, 'EVIDENCE', 'PROJECT', 'EVIDENCE', m.payload_hash, 'B04_FIXTURE', ?5 FROM digits a CROSS JOIN digits b CROSS JOIN (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2) c JOIN fixture_artifact_map m ON m.artifact_index = (a.i + 1000 * b.i + 1000000 * c.i) % ?3 WHERE (a.i + 1000 * b.i + 1000000 * c.i) < ?4",
+                    "WITH RECURSIVE digits(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM digits WHERE i < 999) INSERT OR IGNORE INTO dependency_edges(edge_id, project_id, source_ref, target_ref, dependency_type, scope, impact_class, source_hash, created_by, created_at) SELECT 'edge:' || ?1 || ':' || (a.i + 1000 * b.i + 1000000 * c.i), ?2, m.artifact_id, ?2, 'EVIDENCE', 'PROJECT', 'EVIDENCE', m.payload_hash, 'B04_FIXTURE', ?5 FROM digits a CROSS JOIN digits b CROSS JOIN (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5) c JOIN fixture_artifact_map m ON m.artifact_index = (a.i + 1000 * b.i + 1000000 * c.i) % ?3 WHERE (a.i + 1000 * b.i + 1000000 * c.i) < ?4",
                     libsql_rusqlite::params![spec.seed, project_id, spec.artifacts as i64, spec.dependencies as i64, now],
                 )?;
             }
@@ -2346,7 +2361,7 @@ fn final_version_ordinal(
     version: i64,
 ) -> Result<i64, OpsError> {
     let ordinal: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM artifacts f WHERE f.project_id=?1 AND f.artifact_type='FinalChapter' AND f.scope_level='CHAPTER' AND json_extract(f.scope_key,'$.chapterId')=?2 AND f.created_at<=(SELECT a.created_at FROM artifacts a WHERE a.project_id=?1 AND a.artifact_id=?3 AND a.version=?4)",
+        "SELECT COUNT(*) FROM artifacts f WHERE f.project_id=?1 AND f.artifact_type='FinalChapter' AND f.scope_level='CHAPTER' AND (CASE WHEN json_valid(f.scope_key) THEN COALESCE(json_extract(f.scope_key,'$.chapterId'), f.scope_key) ELSE f.scope_key END)=?2 AND f.created_at<=(SELECT a.created_at FROM artifacts a WHERE a.project_id=?1 AND a.artifact_id=?3 AND a.version=?4)",
         libsql_rusqlite::params![project_id, chapter_id, artifact_id, version],
         |row| row.get(0),
     )?;

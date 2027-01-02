@@ -1,0 +1,53 @@
+{
+  "b09MaxMs": 33.964757999999996,
+  "b09P50Ms": 15.783741000000001,
+  "b09P95Ms": 18.218102,
+  "b09Samples": 30,
+  "boundedRead": true,
+  "chapterListP95Ms": 2.187359,
+  "compilerP95Ms": 10.985404,
+  "contextBounded": true,
+  "counts": {
+    "artifacts": 1008005,
+    "books": 1,
+    "canonFacts": 2000001,
+    "chapters": 8000,
+    "dependencies": 6000000,
+    "modelRuns": 200000,
+    "volumes": 80
+  },
+  "fixture": "LONG_BOOK_20M",
+  "fixtureDigest": "28ad67f02daaef42b4e825d12001cc5b1b2722c4b9feede2030cb44a88d1273e",
+  "fullProjectScan": false,
+  "initialBackfill": true,
+  "manifestCounts": {
+    "artifacts": 1000000,
+    "books": 1,
+    "canon_facts": 2000000,
+    "chapters": 8000,
+    "dependencies": 6000000,
+    "model_runs": 200000,
+    "volumes": 80
+  },
+  "materializedFinalBodyChars": 20000000,
+  "pagination": true,
+  "queryPlans": {
+    "canon": "SEARCH canon_facts USING INDEX idx_canon_facts_current_subject_fact (project_id=? AND subject_id=?)",
+    "chapter": "SEARCH chapters USING INDEX sqlite_autoindex_chapters_2 (project_id=? AND volume_id=?)",
+    "dependency": "SEARCH dependency_edges USING COVERING INDEX sqlite_autoindex_dependency_edges_2 (project_id=?)"
+  },
+  "routeP95Ms": 12.904506,
+  "searchHitCount": 2,
+  "serializedOutputCap": true,
+  "singleChapterP95Ms": 9.881934,
+  "status": "PASS",
+  "thresholdsMs": {
+    "chapterList": 300,
+    "contextCompiler": 1000,
+    "crossVolume": 1000,
+    "singleChapter": 300,
+    "volumeList": 300
+  },
+  "volumeListP95Ms": 207.433175,
+  "webviewFullDump": false
+}

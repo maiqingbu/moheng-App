@@ -99,6 +99,31 @@ pub fn normalize_chapter_plan_model_output(
             )
         });
     }
+    // RV-11 live run: the planner sometimes returns reference lists as objects
+    // (`{"ref":"loop:rfid-chip",...}`) instead of strings; the scope binder
+    // then rejects the whole plan with FUTURE_RESERVATION_VIOLATION. Keep the
+    // reference string and drop the rest.
+    for field in ["activeTaskRefs", "reservationRefs"] {
+        if let Some(items) = plan.get(field).and_then(Value::as_array).cloned() {
+            let mut seen = std::collections::BTreeSet::new();
+            let cleaned = items
+                .iter()
+                .filter_map(|item| {
+                    let reference = item.as_str().map(ToOwned::to_owned).or_else(|| {
+                        ["ref", "reservationId", "reservationRef", "taskId", "id"]
+                            .iter()
+                            .find_map(|key| item.get(key).and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(ToOwned::to_owned)
+                    })?;
+                    seen.insert(reference.clone()).then_some(reference)
+                })
+                .map(Value::String)
+                .collect::<Vec<_>>();
+            plan[field] = Value::Array(cleaned);
+        }
+    }
     if let Some(object) = plan.as_object_mut() {
         let valid_role = object
             .get("chapterRole")
@@ -4392,6 +4417,27 @@ mod tests {
             }),
         );
         assert!(normalized.get("from").is_none());
+    }
+
+    #[test]
+    fn rv11_reference_lists_returned_as_objects_are_kept_as_strings() {
+        let mut plan = craft_chapter_plan("门禁记录少了一页");
+        plan["reservationRefs"] = json!([
+            {"ref":"loop:rfid-chip","reservedFor":"data-packet-decoding","status":"ACTIVE"},
+            "reservation:future:id",
+            {"nothing":true}
+        ]);
+        plan["activeTaskRefs"] = json!([{"taskId":"task:1"}, 7, "task:1"]);
+        let normalized = normalize_chapter_plan_model_output(
+            plan,
+            &[],
+            &json!({"horizonPreviewCapacity":8}),
+        );
+        assert_eq!(
+            normalized["reservationRefs"],
+            json!(["loop:rfid-chip", "reservation:future:id"])
+        );
+        assert_eq!(normalized["activeTaskRefs"], json!(["task:1"]));
     }
 
     #[test]

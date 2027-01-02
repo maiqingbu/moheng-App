@@ -171,24 +171,19 @@ fn explain(connection: &Connection, sql: &str) -> String {
         .join(" | ")
 }
 
-#[test]
-#[ignore = "release-scale certification only"]
-fn b09_h04_long_book_scale_certification_uses_real_shared_database() {
+fn certify_long_book(spec: FixtureSpec, fixture_label: &str, evidence_file: &str) {
     let temp = tempdir().unwrap();
     let paths = AppPaths::new(temp.path());
     let manager = ProjectManager::new(paths.clone());
-    let connection = manager.create("p1", "B09/H04 LONG_BOOK_10M", NOW).unwrap();
+    let connection = manager
+        .create("p1", &format!("B09/H04 {fixture_label}"), NOW)
+        .unwrap();
     connection
         .execute_batch(
             "PRAGMA foreign_keys=OFF; PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF",
         )
         .unwrap();
-    let manifest = LongBookFixture::materialize(
-        &connection,
-        &FixtureSpec::long_book_10m("b09-h04-release-scale"),
-        NOW,
-    )
-    .unwrap();
+    let manifest = LongBookFixture::materialize(&connection, &spec, NOW).unwrap();
     connection
         .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON")
         .unwrap();
@@ -339,7 +334,7 @@ fn b09_h04_long_book_scale_certification_uses_real_shared_database() {
             |row| row.get(0),
         )
         .unwrap();
-    assert!(final_body_chars >= 10_000_000);
+    assert!(final_body_chars >= spec.target_words as i64);
     let first_search = SearchService::search(&connection, "p1", "rareTerm3999", None, 10).unwrap();
     assert!(
         first_search.total > 0,
@@ -424,7 +419,7 @@ fn b09_h04_long_book_scale_certification_uses_real_shared_database() {
             query_volume_list_impl(&state, json!({"projectId":"p1","pageSize":100})).unwrap();
         volume_page_durations.push(started.elapsed().as_secs_f64() * 1000.0);
         pagination_ok &= volume_page["items"].as_array().unwrap().len() <= 100;
-        pagination_ok &= volume_page["items"].as_array().unwrap().len() == 40;
+        pagination_ok &= volume_page["items"].as_array().unwrap().len() == spec.volumes as usize;
 
         let started = Instant::now();
         let chapter_page = query_chapter_list_impl(
@@ -461,7 +456,7 @@ fn b09_h04_long_book_scale_certification_uses_real_shared_database() {
 
     let read = state.manager.read_connection("p1", NOW).unwrap();
     let registry = CapabilityRegistry::read_only_r1();
-    let spec = registry.specs.get("query_plan_route").unwrap().clone();
+    let capability_spec = registry.specs.get("query_plan_route").unwrap().clone();
     let bounded = BoundedCapabilityExecutor { registry }
         .execute(
             &RepositoryReadAdapter {
@@ -470,9 +465,9 @@ fn b09_h04_long_book_scale_certification_uses_real_shared_database() {
             },
             &CapabilityCallEnvelope {
                 call_id: "scale:b09:h04".into(),
-                capability_id: spec.capability_id,
-                capability_version: spec.version,
-                spec_digest: spec.spec_digest,
+                capability_id: capability_spec.capability_id,
+                capability_version: capability_spec.version,
+                spec_digest: capability_spec.spec_digest,
                 mode: "INSPECT".into(),
                 project_id: "p1".into(),
                 project_revision: 0,
@@ -516,17 +511,19 @@ fn b09_h04_long_book_scale_certification_uses_real_shared_database() {
     assert!(percentile(&volume_page_durations, 0.95) <= 300.0);
     assert!(percentile(&chapter_page_durations, 0.95) <= 300.0);
     assert!(percentile(&single_chapter_durations, 0.95) <= 300.0);
-    assert!(counts.0 >= 1 && counts.1 >= 40 && counts.2 >= 4_000 && counts.3 >= 500_000);
-    assert!(counts.4 >= 1_000_000 && counts.5 >= 3_000_000 && counts.6 >= 100_000);
+    assert!(counts.0 >= spec.books as i64 && counts.1 >= spec.volumes as i64);
+    assert!(counts.2 >= spec.chapters as i64 && counts.3 >= spec.artifacts as i64);
+    assert!(counts.4 >= spec.canon_facts as i64 && counts.5 >= spec.dependencies as i64);
+    assert!(counts.6 >= spec.model_runs as i64);
     let scale_digest = sha256_canonical(&json!({
-        "fixture": "LONG_BOOK_10M",
+        "fixture": fixture_label,
         "seed": manifest.seed,
         "counts": {"books":counts.0,"volumes":counts.1,"chapters":counts.2,"artifacts":counts.3,"canonFacts":counts.4,"dependencies":counts.5,"modelRuns":counts.6},
         "materializedFinalBodyChars": final_body_chars,
     }))
     .unwrap();
     let report = json!({
-        "fixture": "LONG_BOOK_10M",
+        "fixture": fixture_label,
         "fixtureDigest": scale_digest,
         "counts": {"books":counts.0,"volumes":counts.1,"chapters":counts.2,"artifacts":counts.3,"canonFacts":counts.4,"dependencies":counts.5,"modelRuns":counts.6},
         "manifestCounts": manifest.counts,
@@ -554,7 +551,7 @@ fn b09_h04_long_book_scale_certification_uses_real_shared_database() {
     });
     if let Some(dir) = std::env::var_os("B09_H04_SCALE_EVIDENCE_DIR") {
         std::fs::write(
-            std::path::Path::new(&dir).join("b09_h04_scale.json"),
+            std::path::Path::new(&dir).join(evidence_file),
             serde_json::to_vec_pretty(&report).unwrap(),
         )
         .unwrap();
@@ -563,7 +560,79 @@ fn b09_h04_long_book_scale_certification_uses_real_shared_database() {
         .map(|metadata| metadata.len())
         .unwrap_or(0);
     println!(
-        "B09_H04_SCALE_RESULT fixture=LONG_BOOK_10M materializedChars={} books={} volumes={} chapters={} artifacts={} canonFacts={} dependencies={} modelRuns={} b09Samples=30 b09P50Ms={:.3} b09P95Ms={:.3} b09MaxMs={:.3} compilerP95Ms={:.3} dbBytes={} boundedRead=PASS contextBounded=PASS pagination=PASS serializedOutputCap=PASS fullProjectScan=false webviewFullDump=false status=PASS",
-        final_body_chars, counts.0, counts.1, counts.2, counts.3, counts.4, counts.5, counts.6, p50, p95, max, compiler_p95, db_bytes
+        "B09_H04_SCALE_RESULT fixture={} materializedChars={} books={} volumes={} chapters={} artifacts={} canonFacts={} dependencies={} modelRuns={} b09Samples=30 b09P50Ms={:.3} b09P95Ms={:.3} b09MaxMs={:.3} compilerP95Ms={:.3} dbBytes={} boundedRead=PASS contextBounded=PASS pagination=PASS serializedOutputCap=PASS fullProjectScan=false webviewFullDump=false status=PASS",
+        fixture_label, final_body_chars, counts.0, counts.1, counts.2, counts.3, counts.4, counts.5, counts.6, p50, p95, max, compiler_p95, db_bytes
+    );
+}
+
+/// B09-H04 20M 认证暴露：夹具与旧数据的 FinalChapter `scope_key` 是纯章号而不是
+/// JSON，`final_version_ordinal` 直接 `json_extract` 会报 `malformed JSON`，
+/// 导致读者单章查询失败。读取必须同时兼容两种写法。
+#[test]
+fn b09_single_chapter_reads_a_plain_scope_key_and_a_json_scope_key() {
+    let temp = tempdir().unwrap();
+    let manager = ProjectManager::new(AppPaths::new(temp.path()));
+    let connection = manager.create("p1", "B09 reader scope", NOW).unwrap();
+    let spec = FixtureSpec {
+        seed: "b09-reader-scope".into(),
+        books: 1,
+        volumes: 1,
+        chapters: 4,
+        artifacts: 8,
+        canon_facts: 8,
+        dependencies: 8,
+        model_runs: 8,
+        target_words: 10_000,
+    };
+    LongBookFixture::materialize(&connection, &spec, NOW).unwrap();
+    let chapter_id: String = connection
+        .query_row(
+            "SELECT chapter_id FROM chapters WHERE project_id='p1' ORDER BY chapter_no LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let chapter = ai_novel_production_system_core::repositories::ops::single_chapter(
+        &connection,
+        "p1",
+        &chapter_id,
+    )
+    .unwrap()
+    .expect("the fixture chapter is readable");
+    assert_eq!(chapter["version"], "v1");
+    assert!(chapter["content"].as_array().unwrap().len() >= 1);
+    connection
+        .execute(
+            "UPDATE artifacts SET scope_key=?1 WHERE project_id='p1' AND artifact_type='FinalChapter' AND artifact_id=(SELECT final_artifact_id FROM chapters WHERE project_id='p1' AND chapter_id=?2)",
+            libsql_rusqlite::params![format!("{{\"chapterId\":\"{chapter_id}\"}}"), chapter_id],
+        )
+        .unwrap();
+    let chapter = ai_novel_production_system_core::repositories::ops::single_chapter(
+        &connection,
+        "p1",
+        &chapter_id,
+    )
+    .unwrap()
+    .expect("a JSON scope key stays readable");
+    assert_eq!(chapter["version"], "v1");
+}
+
+#[test]
+#[ignore = "release-scale certification only"]
+fn b09_h04_long_book_scale_certification_uses_real_shared_database() {
+    certify_long_book(
+        FixtureSpec::long_book_10m("b09-h04-release-scale"),
+        "LONG_BOOK_10M",
+        "b09_h04_scale.json",
+    );
+}
+
+#[test]
+#[ignore = "release-scale certification only"]
+fn b09_h04_long_book_20m_scale_certification_uses_real_shared_database() {
+    certify_long_book(
+        FixtureSpec::long_book_20m("b09-h04-release-scale-20m"),
+        "LONG_BOOK_20M",
+        "b09_h04_scale_20m.json",
     );
 }
